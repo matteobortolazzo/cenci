@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -330,34 +332,397 @@ func TestLaunchFailsForConflictWhenRecordedSessionGone(t *testing.T) {
 	}
 }
 
-// TestLaunchFailsWhenNoSessionRecorded covers the "never recorded at all"
-// branch (armed outside tmux, AC 6): the probe must never even be called,
-// and no `cenci run` call may be made.
-func TestLaunchFailsWhenNoSessionRecorded(t *testing.T) {
-	withFleetAutomergeEnabled(t, true)
-	var calls [][]string
-	withCommands(t, []string{openPR(), `[{"bucket":"fail","name":"test","state":"FAILURE"}]`}, &calls)
-	probeCalled := false
-	originalTmuxHasSession := tmuxHasSession
-	tmuxHasSession = func(socket, session string) (bool, error) { probeCalled = true; return true, nil }
-	t.Cleanup(func() { tmuxHasSession = originalTmuxHasSession })
+// -- #1682: holds instead of launches ----------------------------------------
 
-	s := State{
-		PR: "42", Repo: "o/r", Agent: "codex", IntervalSeconds: 300, CurrentDelaySeconds: 900,
-		// FixAttempts stays below fixCap (ci-repair site); LaunchSession is
-		// deliberately left empty: never recorded.
+// coreState is a supervisor armed on Herdr Core.
+func coreState() State {
+	return State{
+		PR: "42", Repo: "o/r", Agent: "codex", Status: "running", IntervalSeconds: 300, CurrentDelaySeconds: 900,
+		LaunchBackend: refinerun.BackendHerdr, LaunchEndpoint: "/run/core.sock", LaunchDir: "/repo/root",
 	}
-	_, _, err := tick(&s)
-	if err == nil {
-		t.Fatal("tick: err = nil, want an empty recorded session to fail the launch")
-	}
-	if probeCalled {
-		t.Fatal("tmuxHasSession must not be called when no session was ever recorded")
-	}
+}
+
+// requireNoRun fails when any `cenci run` was issued.
+func requireNoRun(t *testing.T, calls [][]string) {
+	t.Helper()
 	for _, c := range calls {
 		if len(c) > 1 && c[1] == "run" {
-			t.Fatalf("no cenci run call must be made when no session was recorded: %#v", calls)
+			t.Errorf("a held supervisor ran %q", c)
 		}
+	}
+}
+
+// All six launch sites of a Core target hold: nothing is run, spent, reserved or
+// marked as sent, and the rest of the tick still happens.
+func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
+	green := []string{openPR(), ciCapGreen, `[]`, `[]`}
+	failing := []string{openPR(), ciCapFailing, `[]`, `[]`}
+	conflicting := []string{conflictingOpenPR("abc"), ciCapGreen, `[]`, `[]`}
+	for _, tc := range []struct {
+		name, workflow string
+		edit           func(*State)
+		responses      []string
+	}{
+		{"ci repair", "ci-repair", func(*State) {}, failing},
+		{"merge repair", "merge-repair", func(*State) {}, conflicting},
+		{"review", "babysit-review", func(*State) {},
+			[]string{openPR(), `[]`, `[{"id":7,"updated_at":"2026-01-02T00:00:00Z","user":{"login":"reviewer"}}]`, `[]`, unresolvedThreadFor(7)}},
+		{"ci cap attention", "babysit-attention", func(s *State) { s.FixAttempts = fixCap }, failing},
+		{"merge repair cap attention", "babysit-attention", func(s *State) { s.ConflictRepairSHA, s.ConflictFixAttempts = "abc", fixCap }, conflicting},
+		{"branch update attention", "babysit-attention", func(s *State) {
+			s.BranchUpdate = &branchUpdate{Outcome: branchUpdateUnsupported, Reason: unsupportedMergeQueue}
+		}, green},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCapHarness(t, 3)
+			withFleetAutomergeEnabled(t, true)
+			var calls [][]string
+			withCommands(t, tc.responses, &calls)
+			reads := stubPanes(t, panesAlways(noWorkerInventory))
+			tmuxHasSession = func(string, string) (bool, error) {
+				t.Error("a Core target was probed on tmux")
+				return false, nil
+			}
+			s := coreState()
+			tc.edit(&s)
+			before := s
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+
+			requireNoRun(t, calls)
+			if s.FixAttempts != before.FixAttempts || s.ConflictFixAttempts != before.ConflictFixAttempts {
+				t.Errorf("attempts = %d/%d, want none spent", s.FixAttempts, s.ConflictFixAttempts)
+			}
+			if len(h.entries()) != 0 || len(h.waits()) != 0 {
+				t.Errorf("ledger = %+v waits %+v, want nothing", h.entries(), h.waits())
+			}
+			if !slices.ContainsFunc(calls, func(c []string) bool { return strings.Contains(strings.Join(c, " "), "pulls/42/comments") }) {
+				t.Errorf("review feedback was not read: %q", calls)
+			}
+			if s.AutomergeDecision == "" {
+				t.Error("no automerge decision recorded")
+			}
+			if s.HoldReason != reasonCoreLaunchUnavailable || s.Status != "needs-input" {
+				t.Errorf("hold = %q status %q, want the Core hold and needs-input", s.HoldReason, s.Status)
+			}
+			if !strings.Contains(s.HoldDetail, tc.workflow) || strings.Contains(s.HoldDetail, "/") {
+				t.Errorf("HoldDetail = %q, want a path-free detail naming %s", s.HoldDetail, tc.workflow)
+			}
+			if s.CICapNotified || s.ConflictNotifiedSHA != "" || len(s.LaunchedKeys) != 0 || s.BranchUpdate != nil && s.BranchUpdate.Notified {
+				t.Errorf("a held notice or key was marked as sent: %+v", s)
+			}
+			// A used-up CI budget is recorded even though its notice is held, so a
+			// restart does not take the notice for sent.
+			if s.CIRepairPaused != (tc.name == "ci cap attention") {
+				t.Errorf("CIRepairPaused = %v", s.CIRepairPaused)
+			}
+			if len(*reads) != 0 {
+				t.Errorf("pane inventory reads = %v, want none", *reads)
+			}
+		})
+	}
+}
+
+// P71: a state with no usable target launches nothing and names the reset.
+func TestSupervisorWithNoRecordedTargetHoldsNamingTheReset(t *testing.T) {
+	for name, edit := range map[string]func(*State){
+		"neither session nor backend": func(*State) {},
+		"unknown backend":             func(s *State) { s.LaunchBackend, s.LaunchSession = "screen", "work" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls [][]string
+			withCommands(t, []string{openPR(), ciCapFailing, `[]`, `[]`}, &calls)
+			s := State{PR: "42", Repo: "o/r", Agent: "codex", IntervalSeconds: 300, CurrentDelaySeconds: 900}
+			edit(&s)
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+
+			requireNoRun(t, calls)
+			if !strings.Contains(s.HoldReason, "cenci babysit reset 42 --backend herdr") || s.Status != "needs-input" {
+				t.Errorf("hold = %q status %q, want one naming the reset command", s.HoldReason, s.Status)
+			}
+		})
+	}
+}
+
+// A hold left by an earlier target is cleared by the first tick of the new one,
+// and a capacity wait inherited from a tmux arm is dropped.
+func TestTargetChangeClearsTheEarlierHoldAndCapacityWait(t *testing.T) {
+	green := []string{openPR(), ciCapGreen, `[]`, `[]`}
+	for _, tc := range []struct {
+		name      string
+		state     func() State
+		responses []string
+		wantHold  string
+	}{
+		{"missing tmux target, re-armed on Core", func() State {
+			s := coreState()
+			s.HoldReason, s.TargetGoneTicks, s.Status = reasonLaunchTargetMissing, targetGoneCap, "needs-input"
+			return s
+		}, green, ""},
+		{"Core hold, moved back to tmux", func() State {
+			s := coreState()
+			s.LaunchBackend, s.LaunchSession = refinerun.BackendTmux, "work"
+			s.HoldReason, s.Status = reasonCoreLaunchUnavailable, "needs-input"
+			return s
+		}, green, ""},
+		{"inherited capacity wait", func() State {
+			s := coreState()
+			s.CapacityWait = &capacityWait{Reason: capacity.ReasonMachineCap}
+			return s
+		}, []string{openPR(), ciCapFailing, `[]`, `[]`}, reasonCoreLaunchUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCapHarness(t, 3)
+			if err := h.ledger.Wait(capacity.WaitRequest{Kind: capacity.KindCIRepair, Repo: "o/r", Ticket: 42, Reason: capacity.ReasonMachineCap, Interval: time.Hour}); err != nil {
+				t.Fatal(err)
+			}
+			var calls [][]string
+			withCommands(t, tc.responses, &calls)
+			s := tc.state()
+			hadWait := s.CapacityWait != nil
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+
+			if s.HoldReason != tc.wantHold {
+				t.Errorf("HoldReason = %q, want %q", s.HoldReason, tc.wantHold)
+			}
+			if tc.wantHold == "" && s.Status != "running" {
+				t.Errorf("status = %q, want running", s.Status)
+			}
+			if hadWait && (s.CapacityWait != nil || len(h.waits()) != 0) {
+				t.Errorf("wait = %+v ledger %+v, want it dropped", s.CapacityWait, h.waits())
+			}
+		})
+	}
+}
+
+// After a move from tmux to Core no pane is read, so a repair entry left in the
+// ledger, or a ledger that cannot be read, counts as a live worker.
+func TestCoreArmedAutomergeHoldsWhileTheLedgerMayHaveARepairWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		seed     func(h *capHarness)
+		wantHold bool
+	}{
+		{"repair entry left by the tmux arm", func(h *capHarness) {
+			p := h.permit(&State{PR: "42", Repo: "o/r", LaunchDir: "/repo/root"}, "ci-repair")
+			if err := h.ledger.Confirm(*p, capacity.Confirmation{Window: "42-ci-repair", Dir: "/repo/root"}); err != nil {
+				h.t.Fatal(err)
+			}
+			h.addWindow("", "42-ci-repair", "/repo/root", false)
+		}, true},
+		{"unreadable ledger", func(h *capHarness) {
+			if err := os.WriteFile(filepath.Join(h.dir, "ledger.json"), []byte("{"), 0o600); err != nil {
+				h.t.Fatal(err)
+			}
+		}, true},
+		{"no entry", func(*capHarness) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFleetAutomergeEnabled(t, true)
+			h := newCapHarness(t, 3)
+			tc.seed(h)
+			script := append(automergeFirstPassScript(), automergeGreenRecheckScript()...)
+			script = append(script,
+				scriptedCall{out: "Merged pull request #42 (o/r)"},
+				scriptedCall{out: strings.Replace(automergeEligiblePR(), `"state":"OPEN"`, `"state":"MERGED"`, 1)},
+				scriptedCall{out: "https://example/pr/42#issuecomment-1"},
+			)
+			var calls [][]string
+			withScriptedCommands(t, script, &calls)
+			s := targetGoneSeed()
+			s.Agent, s.LaunchSession, s.LaunchSocket, s.LaunchBackend = "codex", "", "", refinerun.BackendHerdr
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+
+			if held := s.AutomergeReason == reasonRepairWorkerLive; held != tc.wantHold {
+				t.Errorf("decision = %q (%q), want worker-live hold %v", s.AutomergeDecision, s.AutomergeReason, tc.wantHold)
+			}
+			if n := mergeCallCount(calls); (n == 0) != tc.wantHold {
+				t.Errorf("gh pr merge calls = %d, want hold %v", n, tc.wantHold)
+			}
+		})
+	}
+}
+
+// The same ledger rule keeps an outstanding review launch live, so its head
+// check waits until the entry is freed.
+func TestCoreArmedReviewHeadCheckWaitsForTheLedgerEntry(t *testing.T) {
+	h := newCapHarness(t, 3)
+	p := h.permit(&State{PR: "42", Repo: "o/r", LaunchDir: "/repo/root"}, "babysit-review")
+	if err := h.ledger.Confirm(*p, capacity.Confirmation{Window: "42-babysit-review", Dir: "/repo/root"}); err != nil {
+		t.Fatal(err)
+	}
+	h.addWindow("", "42-babysit-review", "/repo/root", false)
+	s := coreState()
+	s.ReviewLaunch = &reviewLaunchRecord{Nonce: "n", Keys: []string{"comment:5"}, HeadSHA: "old"}
+	var calls [][]string
+	withCommands(t, []string{openPR(), ciCapGreen, `[]`, `[]`}, &calls)
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if s.ReviewLaunch == nil || s.ReviewLaunch.HeadChecked || s.HeadMoveHold != nil {
+		t.Fatalf("launch = %+v hold %+v, want the check still owed while the entry is held", s.ReviewLaunch, s.HeadMoveHold)
+	}
+
+	h.removeWindow("", "42-babysit-review")
+	withCommands(t, []string{openPR(), ciCapGreen, `[]`, `[]`}, &calls)
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if s.HeadMoveHold == nil {
+		t.Error("the head check did not run once the entry was freed")
+	}
+}
+
+// -- #1682: the arm rule -----------------------------------------------------
+
+// stubCurrentSession makes the arm's tmux lookup answer session, or fail when it
+// is "".
+func stubCurrentSession(t *testing.T, session string) {
+	t.Helper()
+	original := currentTmuxSession
+	currentTmuxSession = func() (string, error) {
+		if session == "" {
+			return "", errors.New("tmux gave no answer")
+		}
+		return session, nil
+	}
+	t.Cleanup(func() { currentTmuxSession = original })
+}
+
+func TestResolveLaunchTargetArmRule(t *testing.T) {
+	const core, sock = "/run/core.sock", "/tmp/tmux-1000/default"
+	herdrTarget := launchTarget{backend: refinerun.BackendHerdr, endpoint: core, dir: "/d"}
+	tmuxTarget := func(session, socket string) launchTarget {
+		return launchTarget{backend: refinerun.BackendTmux, session: session, socket: socket, dir: "/d"}
+	}
+	for _, tc := range []struct {
+		name                string
+		o                   Options
+		pane, tmuxPane, hc  string
+		want                launchTarget
+		wantErr, wantStderr string
+	}{
+		{name: "no tmux", hc: core, want: herdrTarget},
+		{name: "a tmux pane", pane: "host", tmuxPane: "%1", hc: core, want: tmuxTarget("host", sock)},
+		{name: "session flag", o: Options{Session: "s"}, hc: core, want: tmuxTarget("s", "")},
+		{name: "socket flag from a pane", o: Options{TmuxSocket: "/s/x"}, pane: "host", hc: core, want: tmuxTarget("host", "/s/x")},
+		{name: "backend herdr from a pane", o: Options{Backend: refinerun.BackendHerdr}, pane: "host", tmuxPane: "%1", hc: core, want: herdrTarget},
+		{name: "recorded endpoint", o: Options{CoreEndpoint: core}, hc: "/run/other.sock", want: herdrTarget},
+		{name: "silent tmux", tmuxPane: "%1", hc: core, want: herdrTarget, wantStderr: "TMUX_PANE"},
+		{name: "unresolved endpoint", hc: "relative.sock", want: launchTarget{backend: refinerun.BackendHerdr, dir: "/d"}, wantStderr: "endpoint"},
+		{name: "socket flag with no session", o: Options{TmuxSocket: "/s/x"}, wantErr: "--session"},
+		{name: "backend tmux with no session", o: Options{Backend: refinerun.BackendTmux}, wantErr: "--session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubCurrentSession(t, tc.pane)
+			t.Setenv("TMUX_PANE", tc.tmuxPane)
+			t.Setenv("TMUX", sock+",1,0")
+			t.Setenv("HC_SOCKET", tc.hc)
+			o := tc.o
+			o.Dir = "/d"
+
+			stderr := captureStderr(t)
+			got, err := resolveLaunchTarget(o)
+			warned := stderr()
+
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "tmux gave no answer") {
+					t.Fatalf("err = %v, want one naming %s and the tmux cause", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("target = %+v, %v; want %+v", got, err, tc.want)
+			}
+			if (tc.wantStderr == "") != (warned == "") || !strings.Contains(warned, tc.wantStderr) {
+				t.Errorf("stderr = %q, want %q", warned, tc.wantStderr)
+			}
+		})
+	}
+}
+
+// The arm writes the target before the child starts and passes only the backend;
+// a refusal writes nothing.
+func TestArmRecordsTheTargetAndPassesTheBackend(t *testing.T) {
+	e := newArmEnv(t)
+	stubCurrentSession(t, "")
+	t.Setenv("TMUX_PANE", "%1")
+	t.Setenv("HC_SOCKET", "relative.sock")
+	var argv []string
+	startSupervisor = func(cmd *exec.Cmd) error { argv = cmd.Args; return nil }
+	awaitConfirmation = confirmingAwait
+	path := statePath(e.dir, "o/r", "42")
+
+	stderr := captureStderr(t)
+	refused := Run(Options{PR: "42", Agent: "claude", StateDir: e.dir, Interval: time.Minute, TmuxSocket: "/s/x"})
+	_ = stderr()
+	if refused == nil || !strings.Contains(refused.Error(), "--session") {
+		t.Fatalf("Run (socket, no session) = %v, want a refusal naming --session", refused)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) || argv != nil {
+		t.Fatalf("a refused arm wrote state (%v) or started %q", err, argv)
+	}
+
+	done := captureStdout(t)
+	stderr = captureStderr(t)
+	err := Run(Options{PR: "42", Agent: "claude", StateDir: e.dir, Interval: time.Minute})
+	_, _ = done(), stderr()
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	s := mustReadState(t, path)
+	if s.LaunchBackend != refinerun.BackendHerdr || s.LaunchEndpoint != "" || s.LaunchSession != "" || s.LaunchDir != "/repo/root" {
+		t.Errorf("state = %+v, want Core with no endpoint in /repo/root", s)
+	}
+	assertFlagValue(t, argv, "--backend", refinerun.BackendHerdr)
+	assertFlagValue(t, argv, "--dir", "/repo/root")
+	if slices.Contains(argv, "--session") {
+		t.Errorf("argv = %q, want no --session", argv)
+	}
+}
+
+// A re-arm that moves a tmux target to Core says so and how to move back.
+func TestCoreArmOverATmuxTargetNamesTheWayBack(t *testing.T) {
+	core := launchTarget{backend: refinerun.BackendHerdr, dir: "/d"}
+	for _, tc := range []struct {
+		name, status string
+		target       launchTarget
+		want         bool
+	}{
+		{"running tmux supervisor", "running", core, true},
+		{"fresh arm", "", core, false},
+		{"stopped state", "stopped", core, false},
+		{"tmux re-arm", "running", launchTarget{backend: refinerun.BackendTmux, session: "work", dir: "/d"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubGh(t, "", errors.New("exit status 1"))
+			path := statePath(t.TempDir(), "owner/repo", "7")
+			if tc.status != "" {
+				writeStateFile(t, path, State{PR: "7", Repo: "owner/repo", Status: tc.status, LaunchSession: "work", LaunchSocket: "/s"})
+			}
+			stderr := captureStderr(t)
+			_, _, err := writeArmingState(Options{PR: "7", Agent: "claude"}, "owner/repo", path, tc.target)
+			warned := stderr()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Contains(warned, `session "work"`) && strings.Contains(warned, "cenci babysit reset 7 --session <name> --tmux-socket <path>")
+			if got != tc.want {
+				t.Errorf("stderr = %q, want the way back named: %v", warned, tc.want)
+			}
+		})
 	}
 }
 
@@ -524,14 +889,14 @@ func TestSupervisorLogFileIs0600Append(t *testing.T) {
 	}
 }
 
-// -- AC 6: outside-tmux arming still succeeds, warns, records "" -----------
+// -- AC 6: outside-tmux arming still succeeds and records Herdr Core -------
 
-// TestArmOutsideTmuxWarnsAndRecordsEmptySession covers AC 6 through the
-// --once/foreground path (extending TestRunWritesStateBeforeFirstTick's
-// pattern): a session-resolution failure must still let arming succeed,
-// must print an explicit warning to stderr, and must persist an empty
-// LaunchSession.
-func TestArmOutsideTmuxWarnsAndRecordsEmptySession(t *testing.T) {
+// TestArmOutsideTmuxRecordsHerdrCore covers AC 6 through the --once/foreground
+// path (#1682): outside tmux the arm succeeds with no warning and persists a
+// Core target with no tmux session.
+func TestArmOutsideTmuxRecordsHerdrCore(t *testing.T) {
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("HC_SOCKET", "/run/core.sock")
 	dir := t.TempDir()
 	var atFirstTick *State
 	originalCommand := command
@@ -561,35 +926,21 @@ func TestArmOutsideTmuxWarnsAndRecordsEmptySession(t *testing.T) {
 		currentTmuxSession = originalCurrentTmuxSession
 	})
 
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	originalStderr := os.Stderr
-	os.Stderr = stderrW
-
+	stderr := captureStderr(t)
 	runErr := Run(Options{PR: "42", Agent: "claude", StateDir: dir, Interval: time.Minute, Once: true})
-
-	os.Stderr = originalStderr
-	_ = stderrW.Close()
-	var buf strings.Builder
-	stderrBytes := make([]byte, 4096)
-	n, _ := stderrR.Read(stderrBytes)
-	buf.Write(stderrBytes[:n])
-	_ = stderrR.Close()
+	warning := stderr()
 
 	if runErr == nil {
-		t.Fatal("Run: want the stubbed gh failure to surface (unrelated to the tmux-outside warning)")
+		t.Fatal("Run: want the stubbed gh failure to surface")
 	}
 	if atFirstTick == nil {
 		t.Fatal("the first tick never ran")
 	}
-	if atFirstTick.LaunchSession != "" {
-		t.Errorf("LaunchSession = %q, want empty when armed outside tmux", atFirstTick.LaunchSession)
+	if atFirstTick.LaunchSession != "" || atFirstTick.LaunchBackend != refinerun.BackendHerdr || atFirstTick.LaunchEndpoint != "/run/core.sock" {
+		t.Errorf("target = %q %q %q, want Herdr Core with no session", atFirstTick.LaunchBackend, atFirstTick.LaunchSession, atFirstTick.LaunchEndpoint)
 	}
-	warning := buf.String()
-	if !strings.Contains(warning, "no repair window") {
-		t.Errorf("stderr = %q, want an explicit warning that no repair window can be opened", warning)
+	if strings.Contains(warning, "tmux") {
+		t.Errorf("stderr = %q, want no tmux warning outside tmux", warning)
 	}
 }
 
@@ -650,7 +1001,7 @@ func TestArmInsideTmuxSupervisionOtherwiseUnchanged(t *testing.T) {
 
 	wantArgs := []string{
 		shimPath, "babysit", "42", "--agent", "claude", "--interval", "1m0s", "--state-dir", dir,
-		"--session", "host-session", "--dir", "/repo/root",
+		"--backend", "tmux", "--session", "host-session", "--dir", "/repo/root",
 	}
 	if !reflect.DeepEqual(captured.Args, wantArgs) {
 		t.Errorf("captured.Args = %v, want %v", captured.Args, wantArgs)
@@ -2093,9 +2444,10 @@ func TestArmedTmuxSupervisorFreshArm(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stubGh(t, tc.view, tc.ghErr)
 			dir := t.TempDir()
-			_, s, err := writeArmingState(Options{PR: "7", Agent: "claude"}, "owner/repo", statePath(dir, "owner/repo", "7"))
-			if err != nil || s.Status != "arming" || s.LaunchSession != "" {
-				t.Fatalf("arming state = %q, session %q, %v; want arming with no session", s.Status, s.LaunchSession, err)
+			target := launchTarget{backend: refinerun.BackendTmux, session: "cenci", dir: "/d"}
+			_, s, err := writeArmingState(Options{PR: "7", Agent: "claude"}, "owner/repo", statePath(dir, "owner/repo", "7"), target)
+			if err != nil || s.Status != "arming" || s.LaunchSession != "cenci" || s.LaunchBackend != refinerun.BackendTmux {
+				t.Fatalf("arming state = %q, session %q, %v; want arming with the tmux target", s.Status, s.LaunchSession, err)
 			}
 
 			got, err := ArmedTmuxSupervisor(dir, "owner/repo", tc.number, tc.byPR)
@@ -2104,6 +2456,23 @@ func TestArmedTmuxSupervisorFreshArm(t *testing.T) {
 				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// #1682: a fresh Core arm is no tmux claim, whatever the PR closes.
+func TestArmedTmuxSupervisorSkipsACoreArm(t *testing.T) {
+	stubGh(t, "", errors.New("exit status 1"))
+	dir := t.TempDir()
+	target := launchTarget{backend: refinerun.BackendHerdr, endpoint: "/run/core.sock", dir: "/d"}
+	_, s, err := writeArmingState(Options{PR: "7", Agent: "claude"}, "owner/repo", statePath(dir, "owner/repo", "7"), target)
+	if err != nil || s.Status != "arming" || s.LaunchBackend != refinerun.BackendHerdr {
+		t.Fatalf("arming state = %q backend %q, %v; want an arming Core state", s.Status, s.LaunchBackend, err)
+	}
+	for _, byPR := range []bool{true, false} {
+		got, err := ArmedTmuxSupervisor(dir, "owner/repo", 7, byPR)
+		if err != nil || got != (TmuxClaim{}) {
+			t.Errorf("byPR=%v claim = %+v, %v; want none", byPR, got, err)
+		}
 	}
 }
 

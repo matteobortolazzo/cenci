@@ -1485,6 +1485,42 @@ func TestBabysitArmJSONConfirmedExitsZero(t *testing.T) {
 	waitForDetachedChildDone(t, "42")
 }
 
+// #1682 P61, P63: a host arm with no tmux records Herdr Core, confirms even with
+// no Core listening, and its supervisor stays live after the arming command ends.
+func TestBabysitHostArmOutsideTmuxRecordsHerdrCore(t *testing.T) {
+	armTestSocketPath(t)
+	ghDir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$1 $2\" in\n\"pr view\") echo '{\"number\":42,\"state\":\"OPEN\"}' ;;\n\"repo view\") echo owner/repo ;;\n*) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	core := filepath.Join(t.TempDir(), "no-core.sock")
+	env := append(armChildEnv(t, ghDir), "CENCI_SANDBOX=", "TMUX=", "TMUX_PANE=", "HOME="+t.TempDir(), "HC_SOCKET="+core)
+
+	stdout, stderr, code := runBabysitCLI(t, env, "babysit", "42", "--agent", "claude", "--json")
+	t.Cleanup(func() { runBabysitCLI(t, env, "babysit", "stop", "42") })
+
+	if code != 0 || decodeArmJSON(t, stdout).Outcome != "confirmed" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want a confirmed arm", code, stdout, stderr)
+	}
+	body, err := os.ReadFile(hostResetStatePath(t, "42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"launchBackend": "herdr"`, `"launchEndpoint": "` + core + `"`, `"launchDir": "`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("state %s lacks %s", body, want)
+		}
+	}
+	if strings.Contains(string(body), `"launchSession"`) {
+		t.Errorf("state %s records a tmux session", body)
+	}
+	status, stderr, code := runBabysitCLI(t, env, "babysit", "status", "42")
+	if code != 0 || !strings.Contains(status, `"supervisorLive":true`) {
+		t.Errorf("status exit %d, stdout %q, stderr %q; want a live supervisor", code, status, stderr)
+	}
+}
+
 // waitForDetachedChildDone waits for the detached child of a confirmed arm to
 // finish its terminal tick: it stops its supervision record, then removes its
 // lock as its last write to the state directory. The child outlives the CLI, so

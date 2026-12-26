@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
 // The fixed reasons and next actions the ticket names (P7, P8, P10, P12), spelled
@@ -1368,6 +1369,58 @@ func TestRecoveryScanLaunchTargetAndNoStateFile(t *testing.T) {
 				got.TmuxSocket != tc.want.TmuxSocket || got.Dir != tc.want.Dir {
 				t.Errorf("supervisor argv options = %+v, want agent, interval, session, socket and dir of %+v", got, tc.want)
 			}
+		})
+	}
+}
+
+// #1682: a recovery start keeps the recorded target. A Core target is restarted
+// with no tmux probe and on its recorded endpoint, as is the child it starts; a
+// tmux session recorded with no backend stays tmux.
+func TestRecoveryRestartsASupervisorOnItsRecordedBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name, backend, endpoint, session string
+		edit                             func(*State)
+	}{
+		{"Herdr Core", refinerun.BackendHerdr, "/run/core.sock", "", func(s *State) {
+			s.LaunchBackend, s.LaunchEndpoint = refinerun.BackendHerdr, "/run/core.sock"
+			s.LaunchSession, s.LaunchSocket = "", ""
+		}},
+		{"tmux session with no backend", refinerun.BackendTmux, "", "work", func(*State) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			t.Setenv("HC_SOCKET", "/run/other.sock")
+			if tc.backend == refinerun.BackendHerdr {
+				r.live = map[string]bool{}
+				r.onTmux = func() { t.Error("a Core target was probed on tmux") }
+			}
+			r.lost("o/r", 42, supConfirmed, tc.edit)
+
+			r.requireEntries(r.scanTree(false), entry42(RecoveryRecovered, wantRestarted))
+
+			if r.started.Load() != 1 {
+				t.Fatalf("supervisors started = %d, want 1", r.started.Load())
+			}
+			child := argvOptions(t, r.cmds[0].Args)
+			if child.Backend != tc.backend || child.Session != tc.session || child.Dir != "/work/o-r" {
+				t.Errorf("argv = %+v, want backend %s session %q in /work/o-r", child, tc.backend, tc.session)
+			}
+			check := func(when string) {
+				s := mustReadState(t, r.stateFile("o/r", 42))
+				if s.LaunchBackend != tc.backend || s.LaunchEndpoint != tc.endpoint || s.LaunchSession != tc.session || s.LaunchDir != "/work/o-r" {
+					t.Errorf("%s state = %q %q %q %q, want %q %q %q", when, s.LaunchBackend, s.LaunchEndpoint, s.LaunchSession, s.LaunchDir, tc.backend, tc.endpoint, tc.session)
+				}
+			}
+			check("arming")
+			// The child, run as one foreground step: its gh reads past the PR fail.
+			child.Once = true
+			done := captureStdout(t)
+			_, err := runWith(child, armStart{repo: "o/r"})
+			_ = done()
+			if err == nil {
+				t.Fatal("want the stubbed gh failure of the child's tick")
+			}
+			check("restarted")
 		})
 	}
 }

@@ -1067,3 +1067,28 @@ func TestForwardedStatus_SupervisionCarriesOnlyStateGenerationReason(t *testing.
 		})
 	}
 }
+
+// #1682 P64: stop and status from a verified paneless Core launch act on a
+// Core-armed supervisor of the launch's repository.
+func TestBabysitControl_PanelessCoreLaunchActsOnACoreArmedSupervisor(t *testing.T) {
+	h := newCtlHarness(t)
+	var gone atomic.Bool
+	h.d.babysitLaunchLookup = placeCoreRun(t, h.records, &gone)
+	sup := h.supervise(t, "o/a", "7")
+	writeBabysitState(t, h.stateHome, "o/a", "7",
+		fmt.Sprintf(`{"schemaVersion":2,"pr":"7","repo":"o/a","pid":%d,"status":"running","launchBackend":"herdr"}`, sup.pid))
+	req := ctlRequest{PR: "7", Repo: "o/a", LaunchID: armCoreRun.launchID}
+
+	st := h.send(t, "status", req)
+	if !st.ok || st.status == nil || !st.status.SupervisorLive || st.status.Repo != "o/a" {
+		t.Fatalf("status: ok=%v reason=%q status=%v, want o/a's live supervisor", st.ok, st.reason, st.status)
+	}
+	if stop := h.send(t, "stop", req); !stop.ok {
+		t.Fatalf("stop: nacked %q, want an ack", stop.reason)
+	}
+	select {
+	case <-sup.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the verified stop did not end the supervisor")
+	}
+}

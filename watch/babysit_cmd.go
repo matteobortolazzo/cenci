@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -19,7 +20,23 @@ import (
 
 // babysitUsage is the one-line usage hint for `cenci babysit <pr> --agent
 // ...`, printed to stderr on a malformed-CLI invocation (exit 2).
-const babysitUsage = "cenci babysit: usage: cenci babysit <pr> --agent <claude|codex> [--interval 15m] [--once | --json] [--session <name>] [--dir <path>] [--tmux-socket <path>]"
+const babysitUsage = "cenci babysit: usage: cenci babysit <pr> --agent <claude|codex> [--interval 15m] [--once | --json] [--backend herdr|tmux] [--session <name>] [--dir <path>] [--tmux-socket <path>]"
+
+// babysitBackendError is the `--backend` rule of arm and reset (#1682), judged by
+// which flags were given: herdr or tmux, and herdr takes neither tmux flag.
+func babysitBackendError(fs *flag.FlagSet, backend string) error {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	switch {
+	case !given["backend"] || backend == refinerun.BackendTmux:
+		return nil
+	case backend != refinerun.BackendHerdr:
+		return fmt.Errorf("--backend must be tmux or herdr, got %q", backend)
+	case given["session"] || given["tmux-socket"]:
+		return errors.New("--session and --tmux-socket conflict with --backend herdr")
+	}
+	return nil
+}
 
 // parseBabysitArgs parses and validates the arguments for the main (non-
 // "stop") `cenci babysit <pr> --agent <agent> ...` invocation. It performs no
@@ -36,6 +53,7 @@ func parseBabysitArgs(args []string) (babysit.Options, bool) {
 	once := fs.Bool("once", false, "run one tick in the foreground")
 	jsonOut := fs.Bool("json", false, "print the arm outcome as one JSON object (not with --once)")
 	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
+	backend := fs.String("backend", "", "launch target: herdr (Herdr Core) or tmux (default: tmux from a tmux pane or with --session, else herdr)")
 	session := fs.String("session", "", "tmux session every launch() call targets (default: resolved from the current tmux pane at arm time)")
 	dir := fs.String("dir", "", "working directory every launch() call's window starts in (default: resolved from the local repo root at arm time)")
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket the --session lives on (absolute path; default: the arming pane's server)")
@@ -58,7 +76,10 @@ func parseBabysitArgs(args []string) (babysit.Options, bool) {
 	if *tmuxSocket != "" && !tmux.ValidSocket(*tmuxSocket) {
 		return babysit.Options{}, false
 	}
-	return babysit.Options{PR: pr, Agent: *agent, Interval: *interval, Once: *once, StateDir: *stateDir, Session: *session, Dir: *dir, TmuxSocket: *tmuxSocket, JSON: *jsonOut}, true
+	if babysitBackendError(fs, *backend) != nil {
+		return babysit.Options{}, false
+	}
+	return babysit.Options{PR: pr, Agent: *agent, Interval: *interval, Once: *once, StateDir: *stateDir, Backend: *backend, Session: *session, Dir: *dir, TmuxSocket: *tmuxSocket, JSON: *jsonOut}, true
 }
 
 // runBabysitArmJSON implements `cenci babysit <pr> --json` (#1739): it arms through
@@ -88,7 +109,8 @@ type babysitResetArgs struct {
 }
 
 // parseBabysitResetArgs parses and validates `cenci babysit reset <pr>
-// [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]` (#1711). Like
+// [--backend herdr|tmux] [--session <name>] [--tmux-socket <path>]
+// [--state-dir <dir>]` (#1711, #1682). Like
 // parseBabysitArgs it has no side effects, so a usage error (the caller prints it
 // with babysitResetUsage and exits 2) happens before any state is read or
 // signalled. --session and --tmux-socket reuse the arm flags' names and
@@ -106,6 +128,7 @@ func parseBabysitResetArgs(args []string) (babysitResetArgs, error) {
 	fs := flag.NewFlagSet("babysit reset", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
+	backend := fs.String("backend", "", "launch target to re-arm on: herdr or tmux (default: the recorded one)")
 	session := fs.String("session", "", "tmux session to re-arm on (default: the recorded session, else the enrolled one)")
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket the session lives on (absolute path; default: the recorded socket)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -122,10 +145,13 @@ func parseBabysitResetArgs(args []string) (babysitResetArgs, error) {
 	if given["tmux-socket"] && !tmux.ValidSocket(*tmuxSocket) {
 		return babysitResetArgs{}, fmt.Errorf("--tmux-socket must be an absolute path with no tab or newline, got %q", *tmuxSocket)
 	}
+	if err := babysitBackendError(fs, *backend); err != nil {
+		return babysitResetArgs{}, err
+	}
 	return babysitResetArgs{
 		PR:       pr,
 		StateDir: *stateDir,
-		Target:   babysit.ResetTarget{Session: strings.TrimSpace(*session), TmuxSocket: *tmuxSocket},
+		Target:   babysit.ResetTarget{Session: strings.TrimSpace(*session), TmuxSocket: *tmuxSocket, Backend: *backend},
 	}, nil
 }
 
@@ -195,13 +221,14 @@ func runBabysitStatus(args []string) {
 
 // babysitResetUsage is the usage line for `cenci babysit reset <pr>`, printed
 // to stderr on a malformed invocation (exit 2).
-const babysitResetUsage = "cenci babysit reset: usage: cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]"
+const babysitResetUsage = "cenci babysit reset: usage: cenci babysit reset <pr> [--backend herdr|tmux] [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]"
 
 // runBabysitReset implements the host-only `cenci babysit reset <pr>` (#1391):
 // zero the PR's retry budget and re-arm with the recorded settings. With
-// --session and/or --tmux-socket (#1711) it re-arms on that launch target; with
-// neither it keeps a live recorded target, takes the live enrolled session when
-// the recorded one is gone, and otherwise refuses naming both flags. A malformed
+// --backend, --session and/or --tmux-socket (#1711, #1682) it re-arms on that
+// launch target; with none it keeps a recorded Herdr Core or a live tmux target,
+// takes the live enrolled session when the recorded one is gone, and otherwise
+// refuses naming both tmux flags. A malformed
 // invocation (a relative --tmux-socket included) or a refused agent exits 2;
 // every runtime refusal or failure (inside a sandbox, no supervisor, unreadable
 // state, no live target, a supervisor that will not stop, a failed re-arm) exits 1.

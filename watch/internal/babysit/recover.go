@@ -29,6 +29,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
 // RecoveryOutcome is the closed set of results a scan entry reports.
@@ -540,22 +541,25 @@ func (p *scanPass) launchOptions(rec supervisionRecord) (Options, string) {
 // errors is not a guess that the target is live. A recorded directory that is not
 // absolute is as gone as an empty one (#1934: an arm records the absolute path, so a
 // relative one is hand-edited or old, and the scan's own working directory is not the
-// arm's). It returns the reason when there is no usable target.
+// arm's). A Herdr Core target (#1682) has no session to probe: only the directory
+// rule applies to it. It returns the reason when there is no usable target.
 func resolveRecoveryTarget(repo string, o *Options) string {
 	if o.Dir == "" || !filepath.IsAbs(o.Dir) {
 		o.Dir = localmode.ReadDir(localPolicyPath(), repo)
 	}
-	session, socket, _, err := liveOrEnrolledTarget(repo, o.Session, o.TmuxSocket)
-	switch {
-	case errors.Is(err, errNoLiveTarget):
-		return recReasonTargetMissing
-	case err != nil:
-		return recReasonTargetUnknown
+	if o.Backend != refinerun.BackendHerdr {
+		session, socket, _, err := liveOrEnrolledTarget(repo, o.Session, o.TmuxSocket)
+		switch {
+		case errors.Is(err, errNoLiveTarget):
+			return recReasonTargetMissing
+		case err != nil:
+			return recReasonTargetUnknown
+		}
+		o.Session, o.TmuxSocket = session, socket
 	}
 	if o.Dir == "" {
 		return recReasonTargetMissing
 	}
-	o.Session, o.TmuxSocket = session, socket
 	return ""
 }
 

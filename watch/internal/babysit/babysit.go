@@ -41,6 +41,12 @@ type Options struct {
 	// lives on (#1431): the `--tmux-socket` flag, which the arming parent and
 	// the daemon-spawned path thread onto the detached supervisor's argv.
 	TmuxSocket string
+	// Backend (#1682) is the `--backend` flag: refinerun.BackendTmux,
+	// refinerun.BackendHerdr, or "" for the arm rule (resolveLaunchTarget).
+	Backend string
+	// CoreEndpoint is a Core socket already recorded for this supervisor, reused
+	// instead of resolving one. It is never a flag.
+	CoreEndpoint string
 	// JSON asks the CLI for the structured arm result (#1739); Run and Arm ignore
 	// it.
 	JSON bool
@@ -524,8 +530,8 @@ var errWindowSpawned = errors.New("window spawned but its post-spawn setup faile
 // launch dispatches workflow via a self-exec of `cenci run`, targeting the
 // tmux session recorded at arm time (#975) rather than inheriting whatever
 // $TMUX_PANE/cwd happen to be live when this tick's launch actually fires --
-// the arming pane can be long gone by then. An empty recorded session (armed
-// outside tmux) fails immediately with no probe and no `cenci run` call; a
+// the arming pane can be long gone by then. An empty recorded session is refused
+// with no probe and no `cenci run` call, a backstop behind holdWorkerLaunch; a
 // recorded session that no longer exists fails with an error naming it,
 // again issuing zero `cenci run` calls -- never falling back to another
 // session, never creating one (ticket Decision). The probe-error and

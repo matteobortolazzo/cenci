@@ -43,8 +43,10 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hostrepo"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/selfexe"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
@@ -1922,7 +1924,7 @@ func TestArmRequest_EmptySocketKeepsTodaysArgv(t *testing.T) {
 		t.Fatalf("nack %q, want an ack", resp.Reason)
 	}
 
-	want := []string{fakeSelfExe, "babysit", req.PR, "--agent", req.Agent, "--interval", req.Interval.String(), "--session", "ambient-session", "--dir", armWorldRepoDir}
+	want := []string{fakeSelfExe, "babysit", req.PR, "--agent", req.Agent, "--interval", req.Interval.String(), "--backend", "tmux", "--session", "ambient-session", "--dir", armWorldRepoDir}
 	if got := w.supervisorArgs(t); !slices.Equal(got, want) {
 		t.Errorf("supervisor argv = %q, want %q", got, want)
 	}
@@ -3338,5 +3340,215 @@ func TestForwardedArm_SeamCounts(t *testing.T) {
 	// 4s budget a wait that ran to its end would take.
 	if elapsed >= 3*time.Second {
 		t.Errorf("wall time to a confirmed reply = %v, want well under the %v budget", elapsed, armSpawnBudget)
+	}
+}
+
+// -- #1682: the paneless forwarded arm ------------------------------------------
+//
+// An empty pane is admitted through the Active refine-run record that carries the
+// request's launch ID. These tests use a real record store with fake probes.
+
+// armCoreRun is an Active Herdr Core run of o/a carrying the request's launch ID.
+var armCoreRun = ctlRun{key: refinerun.Key{Repo: "o/a", Issue: 21, Workflow: refinerun.WorkflowRefine}, backend: refinerun.BackendHerdr,
+	launchID: armTestLaunchID, address: "t5c6", container: "claude-cenci-r-6", runtime: "docker"}
+
+// placeCoreRun places armCoreRun in w, whose probes then answer for it as a live
+// terminal, and returns a launch lookup over the store. gone, once set, makes the
+// launch read as ended.
+func placeCoreRun(t *testing.T, w *ctlRecordWorld, gone *atomic.Bool) func(context.Context, string) (refinerun.LaunchMatch, error) {
+	t.Helper()
+	terminal, processes := w.seams.Terminal, w.seams.LaunchProcesses
+	w.seams.Terminal = func(ctx context.Context, target string) (herdr.Terminal, herdr.Result) {
+		if target != armCoreRun.address || gone.Load() {
+			return terminal(ctx, target)
+		}
+		return herdr.Terminal{Address: target, Name: "21-refine", CreatedMs: ctlCreatedMs, Pid: ctlTermPid, State: "live"}, herdr.Present
+	}
+	w.seams.LaunchProcesses = func(ctx context.Context, rt, container, id string) ([]sandbox.ProcTarget, error) {
+		if id != armCoreRun.launchID || gone.Load() {
+			return processes(ctx, rt, container, id)
+		}
+		return make([]sandbox.ProcTarget, 1), nil
+	}
+	w.place(t, armCoreRun)
+	return refinerun.New(w.dir, refinerun.Options{Seams: w.seams}).LookupLaunch
+}
+
+// paneless is a daemon wired for paneless arms over a store holding armCoreRun.
+type paneless struct {
+	d       *Daemon
+	calls   *armSeamCalls
+	records *ctlRecordWorld
+	lookups atomic.Int32
+	gone    atomic.Bool
+}
+
+func newPaneless(t *testing.T, start func(*exec.Cmd) error) *paneless {
+	t.Helper()
+	p := &paneless{d: newArmSpawnTestDaemon()}
+	p.d.armSpawn = p.d.hostArmSpawn
+	p.calls = installArmSeams(t, failingPane(errArmPaneGone), fixedRepoDir("/repo"), start)
+	p.records = newCtlRecordWorld(t, filepath.Join(t.TempDir(), "cenci", "refine-runs"))
+	lookup := placeCoreRun(t, p.records, &p.gone)
+	p.d.babysitLaunchLookup = func(ctx context.Context, id string) (refinerun.LaunchMatch, error) {
+		p.lookups.Add(1)
+		return lookup(ctx, id)
+	}
+	return p
+}
+
+// request is a paneless arm of o/a PR 42 carrying armCoreRun's launch ID.
+func (p *paneless) request(edit ...func(*ipc.ArmRequest)) ipc.ArmResponse {
+	req := armReqFor("o/a", 42)
+	req.TmuxPane = ""
+	for _, f := range edit {
+		f(&req)
+	}
+	return p.d.handleArmRequest(req)
+}
+
+// requireNothingStarted checks that a refused arm left no trace.
+func (p *paneless) requireNothingStarted(t *testing.T) {
+	t.Helper()
+	if s := p.calls.start.Load(); s != 0 {
+		t.Errorf("starts = %d, want 0", s)
+	}
+	if _, err := os.Stat(babysit.SupervisionRecordPathForTest("o/a", "42")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat of the supervision record = %v, want it not to exist", err)
+	}
+	if n := len(p.d.armReservations.pending); n != 0 {
+		t.Errorf("supervisor-cap reservations = %d, want 0", n)
+	}
+}
+
+// P59 and the daemon TMUX_PANE edge case: one supervisor, confirmed, started on
+// Core with no tmux flag, even with a pane in the daemon's own environment and a
+// socket in the request. No pane is read.
+func TestForwardedArm_PanelessStartsOneCoreSupervisor(t *testing.T) {
+	p := newPaneless(t, okStart())
+	t.Setenv("TMUX_PANE", "%9")
+	socketDir := trustedSocketDir(t, p.d)
+	captureLog(t)
+
+	resp := p.request(func(r *ipc.ArmRequest) { r.TmuxSocket = filepath.Join(socketDir, "a") })
+
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}); resp != want {
+		t.Fatalf("resp = %+v, want %+v", resp, want)
+	}
+	if s, r := p.calls.start.Load(), p.calls.pane.Load(); s != 1 || r != 0 {
+		t.Fatalf("starts = %d, pane reads = %d, want 1 and 0", s, r)
+	}
+	req := armReqFor("o/a", 42)
+	want := []string{fakeSelfExe, "babysit", "42", "--agent", req.Agent, "--interval", req.Interval.String(), "--backend", "herdr", "--dir", "/repo"}
+	if got := p.calls.capturedCmd().Args; !slices.Equal(got, want) {
+		t.Errorf("supervisor argv = %q, want %q", got, want)
+	}
+	if got, want := p.calls.recordedResolves(), []armResolveCall{{armCoreRun.runtime, armCoreRun.container, "o/a"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resolves = %+v, want the record's own container %+v", got, want)
+	}
+}
+
+// P60: a supervisor that has not confirmed is pending, one that cannot start is
+// refused with a fixed reason.
+func TestForwardedArm_PanelessPendingAndSpawnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(*exec.Cmd) error
+		want  ipc.ArmResponse
+	}{
+		{"not confirmed in time", silentStart(), ipc.ArmResponse{Reason: ReasonArmUnconfirmed, Outcome: ipc.ArmOutcomePending, Generation: 1}},
+		{"fails to start", func(*exec.Cmd) error { return errors.New("fork/exec: refused") }, nackGen(ReasonArmSpawnFailed, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPaneless(t, tc.start)
+			captureLog(t)
+
+			if resp := p.request(); resp != tc.want {
+				t.Errorf("resp = %+v, want %+v", resp, tc.want)
+			}
+		})
+	}
+}
+
+// P66 and P67: a launch ID no Active record carries, and a record of another
+// repository, are refused before any inspect and start nothing.
+func TestForwardedArm_PanelessRecordRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(*ipc.ArmRequest)
+		ended bool
+		want  string
+	}{
+		{"no record carries the ID", func(r *ipc.ArmRequest) { r.LaunchID = armOtherLaunchID }, false, ReasonArmLaunchUnverified},
+		{"the run has ended", func(*ipc.ArmRequest) {}, true, ReasonArmLaunchUnverified},
+		{"record of another repository", func(r *ipc.ArmRequest) { r.Repo = "o/b" }, false, ReasonArmHostRepoNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPaneless(t, okStart())
+			p.gone.Store(tc.ended)
+
+			if resp := p.request(tc.edit); resp != nack(tc.want) {
+				t.Errorf("resp = %+v, want %+v", resp, nack(tc.want))
+			}
+			if n := p.calls.resolve.Load(); n != 0 {
+				t.Errorf("container inspects = %d, want 0", n)
+			}
+			p.requireNothingStarted(t)
+		})
+	}
+}
+
+// P69: the launch is verified once. Ending between that and the spawn does not
+// stop the supervisor from confirming.
+func TestForwardedArm_LaunchEndingAfterVerificationStillConfirms(t *testing.T) {
+	p := newPaneless(t, confirmAnd(nil))
+	armResolveContainerRepo = func(context.Context, string, string, string) (string, error) {
+		p.gone.Store(true) // installArmSeams' cleanup restores the seam
+		return "/repo", nil
+	}
+	captureLog(t)
+
+	resp := p.request()
+
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+	if n := p.lookups.Load(); n != 1 || !p.gone.Load() {
+		t.Errorf("lookups = %d, ended = %v, want one lookup before the launch ended", n, p.gone.Load())
+	}
+}
+
+// An unreachable Herdr Core is no match, or the timeout reason when the lookup
+// outlasts the budget. Neither inspects, records, reserves or starts anything.
+func TestForwardedArm_CoreUnreachableIsRefusedAndStartsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		slow bool
+		want string
+	}{
+		{"unreachable", false, ReasonArmLaunchUnverified},
+		{"lookup outlasts the budget", true, ReasonArmResolutionTimedOut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPaneless(t, okStart())
+			p.records.place(t, ctlHerdrUnreachableRun)
+			if tc.slow {
+				p.records.seams.Terminal = func(ctx context.Context, _ string) (herdr.Terminal, herdr.Result) {
+					<-ctx.Done()
+					return herdr.Terminal{}, herdr.Unreachable
+				}
+			}
+			p.d.babysitLaunchLookup = refinerun.New(p.records.dir, refinerun.Options{Seams: p.records.seams}).LookupLaunch
+
+			resp := p.request(func(r *ipc.ArmRequest) { r.LaunchID = ctlHerdrUnreachableRun.launchID })
+
+			if resp != nack(tc.want) {
+				t.Errorf("resp = %+v, want %+v", resp, nack(tc.want))
+			}
+			if n := p.calls.resolve.Load(); n != 0 {
+				t.Errorf("container inspects = %d, want 0", n)
+			}
+			p.requireNothingStarted(t)
+		})
 	}
 }

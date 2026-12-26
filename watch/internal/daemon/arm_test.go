@@ -7,6 +7,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
 )
 
@@ -67,7 +69,7 @@ func editedArmRequest(f func(*ipc.ArmRequest)) ipc.ArmRequest {
 // the generic ReasonArmLaunchUnverified, with or without a tmux pane, before the
 // spawn seam -- so before any tmux, runtime or git call -- and the rejected
 // value never reaches the verbose log. An absent launch_id has its own reason
-// (TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason).
+// (TestHandleArmRequest_AbsentIdentityRefusedWithItsOwnReason).
 func TestHandleArmRequest_InvalidLaunchIDRejectedWithoutInvokingSpawn(t *testing.T) {
 	for _, pane := range []string{"%3", ""} {
 		for _, id := range []string{
@@ -105,38 +107,24 @@ func TestHandleArmRequest_InvalidLaunchIDRejectedWithoutInvokingSpawn(t *testing
 	}
 }
 
-// -- validation: an absent launch_id or tmux pane names its cause (#1601) ----
+// -- validation: an absent launch_id names its cause (#1601) ------------------
 
-// TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason pins the two
-// wire texts that name a cause and a recovery. Clients relay them verbatim, so
-// the literal text is the contract. An absent launch_id wins over an empty pane.
-func TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason(t *testing.T) {
-	const (
-		missingIdentity = "arm request carried no sandbox launch identity; run cenci update on the host, relaunch this sandbox, then arm again"
-		noPane          = "arming from a sandbox terminal with no tmux pane, such as Herdr Core, is not supported yet; run cenci babysit for this PR on the host"
-	)
-	for _, tc := range []struct {
-		name     string
-		pane     string
-		launchID string
-		want     string
-	}{
-		{"pane without launch identity", "%3", "", missingIdentity},
-		{"neither pane nor launch identity", "", "", missingIdentity},
-		{"launch identity without pane", "", armTestLaunchID, noPane},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+// TestHandleArmRequest_AbsentIdentityRefusedWithItsOwnReason pins the wire text
+// that names a cause and a recovery. Clients relay it verbatim, so the literal
+// text is the contract. An empty pane changes nothing about it.
+func TestHandleArmRequest_AbsentIdentityRefusedWithItsOwnReason(t *testing.T) {
+	const missingIdentity = "arm request carried no sandbox launch identity; run cenci update on the host, relaunch this sandbox, then arm again"
+	for _, pane := range []string{"%3", ""} {
+		t.Run(fmt.Sprintf("pane %q", pane), func(t *testing.T) {
 			spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
 			d := newTestDaemon(&tmuxtest.MockClient{})
 			d.armSpawn = spawn.spawn
 			d.cfg.Verbose = true
 			buf := captureLog(t)
 
-			req := validArmRequest()
-			req.TmuxPane, req.LaunchID = tc.pane, tc.launchID
-			resp := d.handleArmRequest(req)
+			resp := d.handleArmRequest(editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane, r.LaunchID = pane, "" }))
 
-			if want := nack(tc.want); resp != want {
+			if want := nack(missingIdentity); resp != want {
 				t.Errorf("resp = %+v, want %+v", resp, want)
 			}
 			if len(spawn.calls) != 0 {
@@ -145,8 +133,35 @@ func TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason(t *testing
 			if buf.Len() == 0 {
 				t.Error("verbose log is empty, want the reject branch to log")
 			}
-			if strings.Contains(resp.Reason, armTestLaunchID) || strings.Contains(buf.String(), armTestLaunchID) {
-				t.Errorf("reply %+v or log %q carries the launch ID", resp, buf.String())
+		})
+	}
+}
+
+// #1682 P68: a request with a non-empty pane is judged by the pane alone. A
+// malformed pane, or a well-formed one that fails its binding, is refused and the
+// run record (which would match) is never consulted.
+func TestHandleArmRequest_PaneFailureNeverFallsBackToTheRunRecord(t *testing.T) {
+	for _, tc := range []struct{ name, pane, want string }{
+		{"malformed pane", "not-a-pane-id", ReasonInvalidTmuxPane},
+		{"gone pane", "%3", ReasonArmPaneUnresolvable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newArmSpawnTestDaemon()
+			d.armSpawn = d.hostArmSpawn
+			calls := installArmSeams(t, failingPane(errArmPaneGone), fixedRepoDir("/repo"), okStart())
+			lookups := 0
+			d.babysitLaunchLookup = func(context.Context, string) (refinerun.LaunchMatch, error) {
+				lookups++
+				return refinerun.LaunchMatch{Matched: true, Repo: "o/r", Container: armTestContainer, Runtime: armTestRuntime}, nil
+			}
+
+			resp := d.handleArmRequest(editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane = tc.pane }))
+
+			if resp != nack(tc.want) {
+				t.Errorf("resp = %+v, want %+v", resp, nack(tc.want))
+			}
+			if s := calls.start.Load(); lookups != 0 || s != 0 {
+				t.Errorf("record lookups = %d, starts = %d, want 0 and 0", lookups, s)
 			}
 		})
 	}
@@ -362,8 +377,8 @@ func TestHandleArmRequest_IntervalAtBoundsAccepted(t *testing.T) {
 // container->host trust-boundary crossing TmuxPane makes (#1094 security
 // review): a non-empty pane ID that doesn't match tmux's own "%<digits>" grammar
 // must nack without invoking the spawn seam -- a missing "%" and a
-// "session:window.pane" form must both be rejected. An empty pane has its own
-// reason (TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason).
+// "session:window.pane" form must both be rejected. An empty pane is valid: a
+// paneless launch (#1682).
 func TestHandleArmRequest_InvalidTmuxPaneRejectedWithoutInvokingSpawn(t *testing.T) {
 	spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
 	d := newTestDaemon(&tmuxtest.MockClient{})
@@ -470,8 +485,6 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 	badLaunchID.LaunchID = "__MALFORMED__"
 	missingIdentity := validArmRequest()
 	missingIdentity.LaunchID = ""
-	noTmuxPane := validArmRequest()
-	noTmuxPane.TmuxPane = ""
 	// Capability categories (#1215): a codex request whose predicate denies
 	// ci-repair, and a daemon whose predicate was never injected (nil).
 	lacksCapability := validArmRequest()
@@ -485,7 +498,6 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 	tmuxPaneReason := d.handleArmRequest(badTmuxPane).Reason
 	launchIDReason := d.handleArmRequest(badLaunchID).Reason
 	missingIdentityReason := d.handleArmRequest(missingIdentity).Reason
-	noTmuxPaneReason := d.handleArmRequest(noTmuxPane).Reason
 	lacksCapabilityReason := d.handleArmRequest(lacksCapability).Reason
 	d.armCapable = nil
 	capabilityUnavailableReason := d.handleArmRequest(validArmRequest()).Reason
@@ -499,7 +511,6 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 		"launch_id": launchIDReason,
 
 		"missing_identity": missingIdentityReason,
-		"no_tmux_pane":     noTmuxPaneReason,
 
 		"lacks_capability":       lacksCapabilityReason,
 		"capability_unavailable": capabilityUnavailableReason,
@@ -539,7 +550,6 @@ func TestHandleArmRequest_EveryNackCarriesTheRefusedOutcome(t *testing.T) {
 		{"bad tmux pane", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane = "not-a-pane-id" }), allowArm, false, ReasonInvalidTmuxPane},
 		{"bad launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.LaunchID = "__MALFORMED__" }), allowArm, false, ReasonArmLaunchUnverified},
 		{"missing launch identity", editedArmRequest(func(r *ipc.ArmRequest) { r.LaunchID = "" }), allowArm, false, ReasonArmLaunchIdentityMissing},
-		{"no tmux pane", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane = "" }), allowArm, false, ReasonArmNoTmuxPane},
 		{"capability unavailable", validArmRequest(), nil, false, ReasonArmCapabilityUnavailable},
 		{"capability denied", editedArmRequest(func(r *ipc.ArmRequest) { r.Agent = "codex" }), denyArmCapability("codex", "ci-repair"), false, ""},
 		{"default seam", validArmRequest(), allowArm, true, ReasonHostRepoResolutionUnavailable},

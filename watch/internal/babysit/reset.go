@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -79,21 +80,25 @@ func Reset(pr, explicit string, refusal func(agent string) string) error {
 }
 
 // ResetTarget is the launch target a reset is asked to take (#1711): the
-// `--session` and `--tmux-socket` flags. Either field may be empty, and an empty
-// one keeps the recorded value.
-type ResetTarget struct{ Session, TmuxSocket string }
+// `--session`, `--tmux-socket` and `--backend` (#1682) flags. Any field may be
+// empty, and an empty one keeps the recorded value.
+type ResetTarget struct{ Session, TmuxSocket, Backend string }
 
 // resolvedTarget is the launch target a reset settled on and where it came from
 // ("from flags", "recorded" or "from enrollment"); source is "" when the reset
 // leaves the recorded target as it is, without probing it.
-type resolvedTarget struct{ session, socket, source string }
+type resolvedTarget struct{ backend, session, socket, endpoint, source string }
 
 // ResetTo is Reset with a launch target (#1711), resolved inside the check that
 // runs before anything is signalled or written, so a refusal changes nothing:
-//   - target flags: taken as given (a missing half keeps the recorded value), never
+//   - `--backend herdr` (#1682): Herdr Core, with the endpoint resolved again.
+//   - no flags, a recorded Core target: that target, never probed ("recorded").
+//   - tmux flags: taken as given (a missing half keeps the recorded value), never
 //     probed, source "from flags". A socket alone needs a recorded session.
-//   - no flags, no recorded session (armed outside tmux): today's reset, with no
-//     probe and no target line.
+//   - `--backend tmux` with no recorded session: the current pane's session, else
+//     a refusal naming `--session`.
+//   - no flags, neither a session nor a backend: no probe and no target line; the
+//     re-arm applies the ordinary arm rule.
 //   - no flags, a recorded session: that target when it is live ("recorded"); else
 //     the repo's enrolled configured-mode session when it is live on the dedicated
 //     socket ("from enrollment"); else a refusal naming `--session` and
@@ -101,7 +106,8 @@ type resolvedTarget struct{ session, socket, source string }
 //     guesses the target is live.
 //
 // The chosen target is saved with the cleared budget and hold, printed as
-// `launch target: session "<s>" on <socket> (<source>)`, and passed to the re-arm.
+// `launch target: session "<s>" on <socket> (<source>)` or `launch target: Herdr
+// Core (<source>)`, and passed to the re-arm.
 func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string) string) error {
 	cleanPR := strings.TrimPrefix(pr, "#")
 	if os.Getenv("CENCI_SANDBOX") == "1" {
@@ -145,6 +151,7 @@ func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string)
 	}
 
 	if chosen.source != "" {
+		s.LaunchBackend, s.LaunchEndpoint = chosen.backend, chosen.endpoint
 		s.LaunchSession, s.LaunchSocket = chosen.session, chosen.socket
 	}
 	s.TargetGoneTicks, s.HoldReason, s.HoldDetail = 0, "", ""
@@ -165,7 +172,11 @@ func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string)
 
 	fmt.Printf("Reset the retry budget for PR #%s.\n", cleanPR)
 	if chosen.source != "" {
-		fmt.Printf("launch target: %s (%s)\n", describeTarget(chosen.session, chosen.socket), chosen.source)
+		where := describeTarget(chosen.session, chosen.socket)
+		if chosen.backend == refinerun.BackendHerdr {
+			where = "Herdr Core"
+		}
+		fmt.Printf("launch target: %s (%s)\n", where, chosen.source)
 	}
 	if err := armedOrErr(reArm(dir, repo, cleanPR, s)); err != nil {
 		return fmt.Errorf("budget reset for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", cleanPR, err, cleanPR, s.Agent)
@@ -178,7 +189,14 @@ func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string)
 // signals nothing; every refusal names both flags.
 func resolveResetTarget(repo, pr string, s State, target ResetTarget) (resolvedTarget, error) {
 	session, socket := s.LaunchSession, s.LaunchSocket
-	if target.Session != "" || target.TmuxSocket != "" {
+	tmuxFlags := target.Session != "" || target.TmuxSocket != ""
+	switch {
+	case target.Backend == refinerun.BackendHerdr:
+		return resolvedTarget{backend: refinerun.BackendHerdr, source: "from flags"}, nil
+	case target.Backend == "" && !tmuxFlags && s.LaunchBackend == refinerun.BackendHerdr:
+		return resolvedTarget{backend: refinerun.BackendHerdr, endpoint: s.LaunchEndpoint, source: "recorded"}, nil
+	}
+	if tmuxFlags {
 		if target.Session != "" {
 			session = target.Session
 		}
@@ -188,10 +206,17 @@ func resolveResetTarget(repo, pr string, s State, target ResetTarget) (resolvedT
 		if session == "" {
 			return resolvedTarget{}, fmt.Errorf("PR #%s recorded no tmux session to pair --tmux-socket with; pass --session <name> as well", pr)
 		}
-		return resolvedTarget{session, socket, "from flags"}, nil
+		return resolvedTarget{backend: refinerun.BackendTmux, session: session, socket: socket, source: "from flags"}, nil
 	}
 	if session == "" {
-		return resolvedTarget{}, nil
+		if target.Backend == "" {
+			return resolvedTarget{}, nil
+		}
+		t, err := resolveLaunchTarget(Options{Backend: refinerun.BackendTmux})
+		if err != nil {
+			return resolvedTarget{}, err
+		}
+		return resolvedTarget{backend: t.backend, session: t.session, socket: t.socket, source: "from flags"}, nil
 	}
 	choose := "pass --session <name> --tmux-socket <path> to choose the target"
 	liveSession, liveSocket, source, err := liveOrEnrolledTarget(repo, session, socket)
@@ -201,7 +226,7 @@ func resolveResetTarget(repo, pr string, s State, target ResetTarget) (resolvedT
 	case err != nil:
 		return resolvedTarget{}, fmt.Errorf("cannot tell whether the recorded launch target (%s) is live: %w; %s", describeTarget(session, socket), err, choose)
 	}
-	return resolvedTarget{liveSession, liveSocket, source}, nil
+	return resolvedTarget{backend: refinerun.BackendTmux, session: liveSession, socket: liveSocket, source: source}, nil
 }
 
 // stoppedFeedbackOnly reports whether s is what `cenci babysit stop` leaves
@@ -216,7 +241,8 @@ func recordedOptions(dir, pr string, s State) Options {
 	if s.IntervalSeconds <= 0 {
 		interval = defaultResetInterval
 	}
-	return Options{PR: pr, Agent: s.Agent, Interval: interval, StateDir: dir, Session: s.LaunchSession, TmuxSocket: s.LaunchSocket, Dir: s.LaunchDir}
+	return Options{PR: pr, Agent: s.Agent, Interval: interval, StateDir: dir, Session: s.LaunchSession, TmuxSocket: s.LaunchSocket, Dir: s.LaunchDir,
+		Backend: s.LaunchBackend, CoreEndpoint: s.LaunchEndpoint}
 }
 
 // reArm starts a supervisor for s's PR in repo, the repository its caller already

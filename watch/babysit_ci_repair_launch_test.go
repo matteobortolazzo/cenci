@@ -700,11 +700,9 @@ func TestCIRepairRefusalsConsumeNothing(t *testing.T) {
 		opts    ciRepairWorldOpts
 		session string
 		setup   func(t *testing.T, w *ciRepairWorld)
-		env     []string
 	}{
 		{name: "codex adapter missing", cell: ciRepairCell{"codex", false}, opts: ciRepairWorldOpts{adapterMissing: true}, session: ciRepairSession},
 		{name: "codex plugin disabled", cell: ciRepairCell{"codex", false}, opts: ciRepairWorldOpts{pluginDisabled: true}, session: ciRepairSession},
-		{name: "no recorded session", cell: ciRepairCell{"claude", false}, env: []string{"TMUX_PANE=", "TMUX="}},
 		{name: "grouped session", cell: ciRepairCell{"claude", false}, session: ciRepairSession,
 			setup: func(t *testing.T, w *ciRepairWorld) { w.touch(t, "grouped") }},
 		{name: "unreadable pane inventory", cell: ciRepairCell{"claude", false}, session: ciRepairSession,
@@ -719,7 +717,7 @@ func TestCIRepairRefusalsConsumeNothing(t *testing.T) {
 				tc.setup(t, w)
 			}
 
-			out, code := w.babysitOnce(t, tc.session, tc.env...)
+			out, code := w.babysitOnce(t, tc.session)
 			if code != 1 {
 				t.Errorf("cenci babysit --once exit = %d, want 1 (a failed launch); output:\n%s", code, out)
 			}

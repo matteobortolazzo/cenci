@@ -1280,6 +1280,17 @@ need tmux, so the hold does not block automerge. To move the supervisor yourself
 a live recorded target and otherwise takes the live enrolled session. A legacy-mode repo
 never switches by itself. See [watch/docs/babysit.md](../watch/docs/babysit.md#launch-target-1711).
 
+**Arming on Herdr Core.** `cenci babysit <pr>` needs no tmux. From a tmux pane, or with
+`--session`, it records tmux; otherwise it records Herdr Core (`--backend herdr|tmux` picks).
+A tracked sandboxed Core terminal with no pane can arm too; one started with `cenci open` has
+no run record and needs a host arm. Until #2046 a Core-armed supervisor watches and merges but
+starts no repair, review or attention worker: it holds as `needs-input` with `Herdr Core worker
+launches are not available yet`. A state with no recorded target holds with `no launch target
+recorded; run cenci babysit reset <pr> --backend herdr`, which moves it to Core. For both holds
+`status` and `list` print the generic `cenci babysit reset <pr> --session <name> --tmux-socket
+<path>`, which moves the supervisor to tmux, where workers launch. After a move from tmux to
+Core, automerge holds while the capacity ledger has a repair entry for the PR or cannot be read.
+
 #### What every supervisor is waiting for
 
 `cenci babysit list` shows, from a host shell, what each armed PR is waiting for and when it is
@@ -1302,7 +1313,8 @@ stage>) | last tick | next check`, and a `needs-input` row adds `clear: <command
 | `state unreadable` | The state file cannot be read; the other rows still print and the command exits 1 |
 
 A PR with merge conflicts and no running merge-repair shows exactly one of eight hold reasons, in the
-words the supervisor logs, with `merge-repair attempts: <n>/3`:
+words the supervisor logs, with `merge-repair attempts: <n>/3`, unless a Herdr Core or
+no-target hold replaces it:
 
 - the local-mode hold (`local mode off`, `codex unattended handoff unverified` or the invalid-policy text);
 - `PR view unreadable` or `CI checks unreadable`, a failed `gh` read;

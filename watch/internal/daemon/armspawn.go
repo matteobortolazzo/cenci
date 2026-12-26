@@ -14,6 +14,10 @@ package daemon
 // and per host, counting the babysit state directory plus this daemon's own
 // in-flight arms (armReservations).
 //
+// Ticket #1682: a request with an empty pane is bound through the Active
+// refine-run record carrying its launch ID (verifyBabysitLaunch, #1835) and its
+// supervisor is started with `--backend herdr` and no tmux flag.
+//
 // Ticket #1786: the reply is no longer a bare ack after the start. The daemon
 // writes the requested supervision record (babysit.RequestForwarded) before it
 // starts the child, waits for the child to confirm within armSpawnBudget and
@@ -48,6 +52,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hostrepo"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/selfexe"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -227,9 +232,9 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 
 // armResolveContainerRepo is the injectable seam over
 // hostrepo.ResolveContainer (#1135): the repo resolution from the one container
-// a verified launch records -- the arm path's pane, and the forwarded babysit
-// stop/status requests' pane or Active refine-run record (#1835,
-// babysitctl.go). No daemon path scans every container (hostrepo.Resolve).
+// a verified launch records -- the pane or Active refine-run record of a
+// forwarded arm, stop or status request (#1835, #1682). No daemon path scans
+// every container (hostrepo.Resolve).
 // Tests substitute a scripted fake so the daemon suite never shells out to a
 // real container runtime or git.
 var armResolveContainerRepo = hostrepo.ResolveContainer
@@ -457,6 +462,32 @@ func bindPaneLaunch(ctx context.Context, socket, pane, launchID string) (armPane
 	return info, paneBound, nil
 }
 
+// bindArmLaunch is hostArmSpawn's launch binding: the pane binding for a request
+// with a pane, else the run record (#1682), whose info carries no session. It
+// returns a non-empty nack reason on failure, with what to write to the host log.
+func (d *Daemon) bindArmLaunch(ctx context.Context, req ipc.ArmRequest) (armPaneInfo, string, error) {
+	if req.TmuxPane == "" {
+		runtime, container, reason, step := d.verifyBabysitLaunch(ctx, "arm", ipc.BabysitStopRequest{Repo: req.Repo, LaunchID: req.LaunchID})
+		switch reason {
+		case "":
+			return armPaneInfo{container: container, runtime: runtime}, "", nil
+		case ReasonBabysitControlLaunchUnverified:
+			reason = ReasonArmLaunchUnverified
+		}
+		return armPaneInfo{}, reason, errors.New(step)
+	}
+	pane, binding, err := bindPaneLaunch(ctx, req.TmuxSocket, req.TmuxPane, req.LaunchID)
+	switch binding {
+	case paneBound:
+		return pane, "", nil
+	case paneTimedOut:
+		return armPaneInfo{}, ReasonArmResolutionTimedOut, err
+	case paneUnresolvable:
+		return armPaneInfo{}, ReasonArmPaneUnresolvable, err
+	}
+	return armPaneInfo{}, ReasonArmLaunchUnverified, err
+}
+
 // hostArmSpawn is the real armSpawn seam Ticket #1095 supplies, installed
 // by daemon.Run as d.armSpawn = d.hostArmSpawn. It executes on the
 // ipc.EventReceiver's connection goroutine, not d.loop -- the only daemon
@@ -473,7 +504,8 @@ func bindPaneLaunch(ctx context.Context, socket, pane, launchID string) (armPane
 //     equal req.LaunchID (constant-time), and its container and runtime must
 //     pass the sandbox validators; every identity failure is the one
 //     ReasonArmLaunchUnverified, so a caller learns nothing about which check
-//     failed.
+//     failed. A paneless request replaces steps 2 and 3 with the run record
+//     lookup (bindArmLaunch, #1682).
 //  4. The repo is resolved from that container alone (ResolveContainer).
 //  5. The live-supervisor caps admit and reserve the arm.
 //  6. The requested supervision record is written (babysit.RequestForwarded,
@@ -510,20 +542,13 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	ctx, cancel := context.WithTimeout(context.Background(), armSpawnBudget)
 	defer cancel()
 
-	pane, binding, err := bindPaneLaunch(ctx, req.TmuxSocket, req.TmuxPane, req.LaunchID)
-	if binding != paneBound {
-		reason := ReasonArmLaunchUnverified
-		switch binding {
-		case paneTimedOut:
-			reason = ReasonArmResolutionTimedOut
-		case paneUnresolvable:
-			reason = ReasonArmPaneUnresolvable
-		}
+	bound, reason, err := d.bindArmLaunch(ctx, req)
+	if reason != "" {
 		d.logArmSpawnReject(req, reason, err)
 		return armRefused(reason)
 	}
 
-	dir, err := armResolveContainerRepo(ctx, pane.runtime, pane.container, req.Repo)
+	dir, err := armResolveContainerRepo(ctx, bound.runtime, bound.container, req.Repo)
 	if err != nil {
 		reason := armHostRepoFailureReason(err)
 		d.logArmSpawnReject(req, reason, err)
@@ -571,11 +596,17 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 		return withGeneration(armRefused(ReasonArmSpawnFailed), arm)
 	}
 
-	args := []string{"babysit", req.PR, "--agent", req.Agent, "--interval", req.Interval.String(), "--session", pane.session, "--dir", dir}
-	// The supervisor records the server its session was found on (#1431); with
-	// no socket the argv is today's.
-	if req.TmuxSocket != "" {
-		args = append(args, "--tmux-socket", req.TmuxSocket)
+	// The backend is always explicit: the child inherits the daemon's own
+	// TMUX_PANE, which must not decide the target (#1682).
+	args := []string{"babysit", req.PR, "--agent", req.Agent, "--interval", req.Interval.String()}
+	if req.TmuxPane == "" {
+		args = append(args, "--backend", refinerun.BackendHerdr, "--dir", dir)
+	} else {
+		args = append(args, "--backend", refinerun.BackendTmux, "--session", bound.session, "--dir", dir)
+		// The supervisor records the server its session was found on (#1431).
+		if req.TmuxSocket != "" {
+			args = append(args, "--tmux-socket", req.TmuxSocket)
+		}
 	}
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = dir

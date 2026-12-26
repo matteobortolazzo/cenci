@@ -115,6 +115,13 @@ type State struct {
 	// window starts in, resolved alongside LaunchSession at arm time
 	// (#975).
 	LaunchDir string `json:"launchDir,omitempty"`
+	// LaunchBackend (#1682) is where workers launch: refinerun.BackendTmux or
+	// refinerun.BackendHerdr, recorded at arm time. Additive `omitempty`, no
+	// stateSchemaVersion bump: a state without it keeps a recorded tmux session.
+	// LaunchEndpoint is the Herdr Core socket of a Core target; empty when it could
+	// not be resolved. It is a host path: it never enters a sandbox.
+	LaunchBackend  string `json:"launchBackend,omitempty"`
+	LaunchEndpoint string `json:"launchEndpoint,omitempty"`
 	// ClosingIssues are the issue numbers the supervised PR closes — the
 	// ticket half of BlocksClose's join key (#787).
 	ClosingIssues []int `json:"closingIssues,omitempty"`
@@ -319,11 +326,13 @@ type State struct {
 	// recorded socket) is gone. It stops at targetGoneCap, where the hold starts,
 	// and goes back to 0 when a launch succeeds or a probe finds the target live.
 	TargetGoneTicks int `json:"targetGoneTicks,omitempty"`
-	// HoldReason is set while the supervisor is held for a reason it can lift
-	// itself: today only reasonLaunchTargetMissing. It keeps the status
-	// needs-input and is what `cenci babysit status` and the daemon read. Only a
-	// tick that finds the target live (or switches to the enrolled session), a
-	// reset or a stop clears it.
+	// HoldReason is set while the supervisor cannot launch a worker: a missing tmux
+	// target (reasonLaunchTargetMissing), a Herdr Core target
+	// (reasonCoreLaunchUnavailable) or no target at all (noLaunchTargetReason). It
+	// keeps the status needs-input and is what `cenci babysit status` and the daemon
+	// read. A tick that finds the tmux target live (or switches to the enrolled
+	// session), a reset or a stop clears it; the last two reasons are raised again
+	// on each tick that needs a worker.
 	HoldReason string `json:"holdReason,omitempty"`
 	// HoldDetail names the recorded session and socket and the recovery command.
 	HoldDetail string `json:"holdDetail,omitempty"`

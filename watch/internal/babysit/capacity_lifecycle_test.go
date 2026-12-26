@@ -720,7 +720,20 @@ func TestRepairAdmission_ARestartedSupervisorAdoptsItsOwnHeldEntry(t *testing.T)
 
 // ---- #1578 item 3: a refused launch restores an adopted entry, never deletes it ----
 
-const noSessionRecorded = "no tmux session was recorded"
+// sessionGone is launch()'s refusal of a recorded session that no longer exists.
+const sessionGone = "no longer exists"
+
+// goneSessionTickErr is tickErr with the recorded tmux session gone, so launch()
+// refuses before `cenci run`.
+func (h *capHarness) goneSessionTickErr(s *State, responses []string) (calls [][]string, err error) {
+	h.t.Helper()
+	withCommands(h.t, responses, &calls)
+	tmuxHasSession = func(string, string) (bool, error) { return false, nil }
+	restore := captureStdout(h.t)
+	_, _, err = tick(s)
+	restore()
+	return calls, err
+}
 
 // A `reserved` predecessor of a dead supervisor is adopted by the next
 // supervisor's admission. When launch() refuses before `cenci run`, the entry
@@ -734,12 +747,11 @@ func TestRepairAdmission_AnAdoptedReservedEntryStaysReservedWhenTheLaunchIsRefus
 	h.invErr[capDefaultSocket] = errors.New("tmux: timed out")
 	original := h.entries()[0]
 	s := ciRepairSeedState()
-	s.LaunchSession = ""
 
-	calls, _, err := h.tickErr(&s, ciRepairTickResponses("sha-new"))
+	calls, err := h.goneSessionTickErr(&s, ciRepairTickResponses("sha-new"))
 
-	if err == nil || !strings.Contains(err.Error(), noSessionRecorded) {
-		t.Fatalf("tick err = %v, want launch()'s %q refusal", err, noSessionRecorded)
+	if err == nil || !strings.Contains(err.Error(), sessionGone) {
+		t.Fatalf("tick err = %v, want launch()'s %q refusal", err, sessionGone)
 	}
 	if n := countWorkflowLaunches(calls, "ci-repair"); n != 0 {
 		t.Errorf("cenci run ci-repair calls = %d, want 0", n)
@@ -767,12 +779,11 @@ func TestRepairAdmission_AnAdoptedReservedEntryStaysReservedWhenTheLaunchIsRefus
 func TestRepairAdmission_ARefusedLaunchOfAFreshReservationIsStillReleased(t *testing.T) {
 	h := newCapHarness(t, 3)
 	s := ciRepairSeedState()
-	s.LaunchSession = ""
 
-	calls, _, err := h.tickErr(&s, ciRepairTickResponses("sha-new"))
+	calls, err := h.goneSessionTickErr(&s, ciRepairTickResponses("sha-new"))
 
-	if err == nil || !strings.Contains(err.Error(), noSessionRecorded) {
-		t.Fatalf("tick err = %v, want launch()'s %q refusal", err, noSessionRecorded)
+	if err == nil || !strings.Contains(err.Error(), sessionGone) {
+		t.Fatalf("tick err = %v, want launch()'s %q refusal", err, sessionGone)
 	}
 	if n := countWorkflowLaunches(calls, "ci-repair"); n != 0 {
 		t.Errorf("cenci run ci-repair calls = %d, want 0", n)

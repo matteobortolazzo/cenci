@@ -1,45 +1,83 @@
 package babysit
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
-// resolveLaunchTarget resolves the tmux session, the tmux server socket it
-// lives on and the start directory every launch() call will target, at arm time
-// (#975): an explicit Options field wins over ambient resolution, mirroring
-// run.Opts's own "flag > current tmux session" precedence -- so a detached
-// child or a `--once` invocation that already carries --session/--dir never
-// re-resolves. Dir falls back from an explicit flag to `git rev-parse
-// --show-toplevel` to os.Getwd(), computed independently of (and stored
-// separately from) RepoRoot. An explicit relative Dir is made absolute here (#1934),
-// where the arming parent and the detached child both resolve it, so the recorded
-// LaunchDir is the directory the arm named and a recovery can use it. When no
-// session can be resolved at all (armed outside tmux), arming must still succeed --
-// this only warns to stderr and returns an empty session, which launch() later gates
-// on (AC 6).
+// launchTarget is where a supervisor launches its workers (#1682). A tmux target
+// has a session and maybe a socket, a Herdr Core target maybe an endpoint; both
+// have a start directory.
+type launchTarget struct{ backend, session, socket, endpoint, dir string }
+
+// record stores t on s, which clears the other backend's fields.
+func (t launchTarget) record(s *State) {
+	s.LaunchBackend, s.LaunchEndpoint = t.backend, t.endpoint
+	s.LaunchSession, s.LaunchSocket, s.LaunchDir = t.session, t.socket, t.dir
+}
+
+// resolveLaunchTarget is the arm rule (#975, #1682). `--backend herdr` is Herdr
+// Core. `--backend tmux`, `--session` or `--tmux-socket` is tmux, with the
+// session of the arming pane when none is given, and is refused when there is
+// none. Otherwise a session resolved from the pane is tmux and anything else is
+// Core, so arming outside tmux succeeds.
 //
 // The socket (#1431) is the explicit --tmux-socket value when given. Otherwise,
 // for a session resolved from the arming pane, it is the first field of $TMUX:
 // the server that bare lookup actually queried (inlined, because this package
 // cannot import internal/run). An explicit --session without a socket stays ""
 // -- the legacy bare behaviour -- since nothing says which server holds it.
-func resolveLaunchTarget(o Options) (session, socket, dir string) {
-	session = strings.TrimSpace(o.Session)
-	socket = o.TmuxSocket
-	if session == "" {
-		if s, err := currentTmuxSession(); err == nil {
-			session = s
-			if socket == "" {
+//
+// A Core target keeps a recorded endpoint, else resolves one; an unresolved one
+// only warns.
+func resolveLaunchTarget(o Options) (launchTarget, error) {
+	if o.Backend != refinerun.BackendHerdr {
+		session := strings.TrimSpace(o.Session)
+		socket := o.TmuxSocket
+		wantTmux := o.Backend == refinerun.BackendTmux || session != "" || socket != ""
+		var paneErr error
+		if session == "" {
+			if session, paneErr = currentTmuxSession(); paneErr != nil {
+				session = ""
+			} else if socket == "" {
 				socket, _, _ = strings.Cut(os.Getenv("TMUX"), ",")
 			}
-		} else {
-			fmt.Fprintf(os.Stderr, "cenci babysit: %v -- no repair window can be opened until you re-arm from inside a tmux pane\n", err)
+		}
+		if session != "" {
+			return launchTarget{backend: refinerun.BackendTmux, session: session, socket: socket, dir: startDir(o.Dir)}, nil
+		}
+		if wantTmux {
+			err := errors.New("no tmux session to record for the tmux backend; pass --session <name>")
+			if paneErr != nil {
+				err = fmt.Errorf("%w: %w", err, paneErr)
+			}
+			return launchTarget{}, err
+		}
+		if paneErr != nil && os.Getenv("TMUX_PANE") != "" {
+			fmt.Fprintf(os.Stderr, "cenci babysit: TMUX_PANE is set but tmux gave no session (%v); arming on Herdr Core\n", paneErr)
 		}
 	}
-	dir = strings.TrimSpace(o.Dir)
+	t := launchTarget{backend: refinerun.BackendHerdr, endpoint: cmp.Or(o.CoreEndpoint, herdr.Endpoint()), dir: startDir(o.Dir)}
+	if t.endpoint == "" {
+		fmt.Fprintln(os.Stderr, "cenci babysit: the Herdr Core endpoint could not be resolved; arming with no endpoint recorded")
+	}
+	return t, nil
+}
+
+// startDir is the directory every launch() call's window starts in: the flag,
+// else `git rev-parse --show-toplevel`, else os.Getwd(), computed independently
+// of RepoRoot. A relative flag is made absolute here (#1934), where the arming
+// parent and the detached child both resolve it, so the recorded LaunchDir is
+// the directory the arm named and a recovery can use it.
+func startDir(flag string) string {
+	dir := strings.TrimSpace(flag)
 	if dir != "" && !filepath.IsAbs(dir) {
 		// #1934: the recorded directory outlives the shell that gave it, and a recovery
 		// start treats one that is not absolute as gone, so a relative --dir is recorded
@@ -57,15 +95,14 @@ func resolveLaunchTarget(o Options) (session, socket, dir string) {
 			}
 		}
 	}
-	return session, socket, dir
+	return dir
 }
 
 // gitToplevel runs `git rev-parse --show-toplevel` via the package's command
 // seam, returning "" on any failure -- the shared implementation behind both
-// localRepoRoot and resolveLaunchTarget's dir fallback, which both need the
-// checkout root and both already tolerate a "" result (localRepoRoot's own
-// documented fail-open contract, and resolveLaunchTarget's further
-// os.Getwd() fallback).
+// localRepoRoot and startDir's fallback, which both need the checkout root and
+// both already tolerate a "" result (localRepoRoot's own documented fail-open
+// contract, and startDir's further os.Getwd() fallback).
 func gitToplevel() string {
 	out, err := command("git", "rev-parse", "--show-toplevel")
 	if err != nil {

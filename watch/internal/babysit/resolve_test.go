@@ -82,6 +82,20 @@ func TestResolve_RefusesInsideASandboxAndLeavesTheStateByteIdentical(t *testing.
 	}
 }
 
+// #1682: the same refusal holds for a Core-armed supervisor, with no change.
+func TestResolve_RefusesACoreStateInsideASandbox(t *testing.T) {
+	e := newResolveEnv(t)
+	t.Setenv("CENCI_SANDBOX", "1")
+	s := resolveState(0)
+	s.LaunchSession, s.LaunchBackend, s.LaunchEndpoint = "", "herdr", "/run/core.sock"
+	writeStateFile(t, e.path, s)
+	before := readFileBytes(t, e.path)
+
+	err := Resolve("42", "discussion:11", e.dir, nil)
+
+	e.requireRefused(t, err, "runs on the host", before)
+}
+
 // An unattended session can never resolve, whatever set CENCI_ATTENDED=0: the
 // origin marker that exempts a host-config value for plan approval does not
 // exempt this gate (fail closed, so a supervisor-launched worker is refused).
@@ -551,7 +565,7 @@ func TestResolve_RecordsAHumanCLIReceiptAndReArmsWithTheRecordedSettings(t *test
 	if len(e.started) != 1 {
 		t.Fatalf("supervisor starts = %d, want 1", len(e.started))
 	}
-	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--session", "work", "--dir", "/repo/work"}
+	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--backend", "tmux", "--session", "work", "--dir", "/repo/work"}
 	if !reflect.DeepEqual(e.started[0], wantArgv) {
 		t.Errorf("supervisor argv = %q, want %q", e.started[0], wantArgv)
 	}
@@ -937,7 +951,7 @@ func TestResolve_HeadWithTheRecordedShaClearsTheHoldAndReArms(t *testing.T) {
 	if len(e.started) != 1 {
 		t.Fatalf("supervisor starts = %d, want 1", len(e.started))
 	}
-	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--session", "work", "--dir", "/repo/work"}
+	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--backend", "tmux", "--session", "work", "--dir", "/repo/work"}
 	if !reflect.DeepEqual(e.started[0], wantArgv) {
 		t.Errorf("supervisor argv = %q, want %q", e.started[0], wantArgv)
 	}
