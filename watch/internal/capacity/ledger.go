@@ -159,6 +159,19 @@ func (k Kind) Repair() bool {
 	return k == KindCIRepair || k == KindMergeRepair || k == KindBabysitReview
 }
 
+// Workflow is the workflow a worker of kind k runs, which names its Herdr Core
+// terminal: a repair runs its own kind, and every dispatch kind runs implement.
+// An unknown kind runs none.
+func (k Kind) Workflow() string {
+	switch {
+	case k.Repair():
+		return string(k)
+	case k.valid():
+		return string(KindImplement)
+	}
+	return ""
+}
+
 // State is an entry's lifecycle state.
 type State string
 
@@ -396,11 +409,11 @@ func (r Request) validate() error {
 	return nil
 }
 
-// coreWindow mirrors refinerun.Key.TerminalName, the only name of a PR run that a
-// probe can resolve.
+// coreWindow mirrors refinerun.Key.TerminalName for the workflow the kind runs,
+// the only name of a PR run that a probe can resolve.
 func coreWindow(r Request) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(r.Repo)))
-	return fmt.Sprintf("%d-%s-%x", r.Ticket, r.Kind, sum[:4])
+	return fmt.Sprintf("%d-%s-%x", r.Ticket, r.Kind.Workflow(), sum[:4])
 }
 
 // badFieldReason is why a request or confirmation field is refused. The identity

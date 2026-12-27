@@ -54,6 +54,7 @@ func runRun(args []string) {
 	model := fs.String("model", "", "model override passed to the agent")
 	session := fs.String("session", "", "target tmux session (default: current session); without --backend it selects the tmux backend")
 	dir := fs.String("dir", "", "working directory for the workflow (default: current)")
+	repo := fs.String("repo", "", "the GitHub repository (<owner>/<name>) this run belongs to, used instead of the checkout's origin remote, which is then never read (cenci babysit sets it)")
 	slug := fs.String("slug", "", "tmux window name or Herdr label for free-text runs (numeric tickets use <number>-<skill>)")
 	configPath := fs.String("config", "", "path to config.json (default: $XDG_CONFIG_HOME/cenci/config.json)")
 	dryRun := fs.Bool("dry-run", false, "print the resolved target and command without spawning")
@@ -93,10 +94,12 @@ func runRun(args []string) {
 		fmt.Fprintln(os.Stderr, "cenci run: --json cannot be combined with --dry-run: a dry run has no run state to report")
 		os.Exit(2)
 	}
-	var backendSet, reservationSet bool
+	var backendSet, reservationSet, repoSet bool
 	var tmuxFlag string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "repo":
+			repoSet = true
 		case "reservation":
 			reservationSet = true
 		case "backend":
@@ -121,6 +124,13 @@ func runRun(args []string) {
 		}
 	default:
 		fmt.Fprintln(os.Stderr, "cenci run: --backend must be tmux or herdr")
+		os.Exit(2)
+	}
+
+	// An explicit empty or malformed repository is refused rather than ignored: an
+	// ignored one would read the checkout's origin. The value is never echoed.
+	if _, ok := run.ParseRepo(*repo); repoSet && !ok {
+		fmt.Fprintln(os.Stderr, "cenci run: --repo needs a GitHub repository written <owner>/<name>")
 		os.Exit(2)
 	}
 
@@ -155,6 +165,7 @@ func runRun(args []string) {
 		Session:    *session,
 		TmuxSocket: *tmuxSocket,
 		Dir:        *dir,
+		Repo:       *repo,
 		Slug:       *slug,
 		ConfigPath: *configPath,
 		DryRun:     *dryRun,

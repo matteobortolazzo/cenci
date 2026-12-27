@@ -39,6 +39,16 @@ show `working` then `done` with the adapter
 The other batch rows run `claude -p` directly, without the formatter, so the
 verdict above still describes the client without it.
 
+Since [#2101](https://github.com/matteobortolazzo/cenci/issues/2101),
+`cenci format-stream --agent codex` reports a Codex batch run's state from its
+`codex exec --json` events
+([the adapter](status-hook-cutover.md#codex-batch-adapter)). The two Codex
+`ci-repair` rows below run that command, on the host and in a container, and
+show `working` then `done` with the adapter
+([`watch-integration` run](https://github.com/matteobortolazzo/cenci/actions/runs/52077483749/job/161026205001)).
+The other batch rows run `codex exec` directly, without the formatter, so the
+verdict above still describes the client without it.
+
 ### Failed checks in attended runs
 
 In both placements, Claude Code passed every attended check. Codex failed three, and no ticket in the [#1677](https://github.com/matteobortolazzo/cenci/issues/1677) series budgets a fix for it reporting `done` while work runs or a question is open:
@@ -69,7 +79,7 @@ does not fail the test.
 
 ### Result rows
 
-Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). The two Claude `ci-repair` rows, host and container, are the exception: they come from the 2026-12-27 run linked under [Batch verdict](#batch-verdict). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
+Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). The Claude and Codex `ci-repair` rows, host and container, are the exception: they come from the two 2026-12-27 runs linked under [Batch verdict](#batch-verdict). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
 
 | Client | Mode | Placement | Check | Versions | Result |
 |---|---|---|---|---|---|
@@ -114,7 +124,7 @@ Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container row
 | Codex | batch | host | background | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | failure | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Codex | batch | host | ci-repair | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | host | ci-repair | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Claude Code | attended | container | session-start | Claude Code 2.1.358, Core 0.1.23 | observed pass |
 | Claude Code | attended | container | active | Claude Code 2.1.358, Core 0.1.23 | observed pass |
 | Claude Code | attended | container | idle-without-completion | Claude Code 2.1.358, Core 0.1.23 | observed pass |
@@ -156,7 +166,7 @@ Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container row
 | Codex | batch | container | background | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | container | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | container | failure | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Codex | batch | container | ci-repair | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | ci-repair | Codex 0.180.0, Core 0.1.23 | observed pass |
 
 [^codex-choice]: The run enables `default_mode_request_user_input`, which
     Codex labels as under development. With `gpt-6.1-terra`, Codex 0.180.0
@@ -188,6 +198,33 @@ package's `vendor/` layout). The container test needs Docker with a local
 permission checks off, so use the versions and checksums that
 [Watch CI](../../.github/workflows/watch-ci.yml) pins. From `watch/`, run
 `go test -tags cenci_testhooks . -run '^TestNative' -v -count=1 -timeout 20m`.
+
+## Notification payload capture
+
+[`claude-notification.json`](../testdata/claude-notification.json) is a real
+`Notification` hook payload from Claude Code 2.1.358 (the
+`claude-code-linux-x64` npm archive, matching the SHA-512 that
+[Watch CI](../../.github/workflows/watch-ci.yml) pins) on Linux x86-64
+([#2127](https://github.com/matteobortolazzo/cenci/issues/2127)).
+
+A temporary test, not committed, ran the client interactively in a
+pseudo-terminal with an isolated home and XDG directories, a scripted loopback
+model and a dummy API key, with `--model sonnet --permission-mode default`.
+Temporary `Notification` and `PermissionRequest` command hooks saved their
+stdin to files. The model asked for a background Bash command, `touch probe`,
+and the permission dialog was left unanswered.
+
+The fixture keeps all seven keys in the order the client sent them, reformatted
+from one line to several. `session_id`, `transcript_path`, `cwd`, `prompt_id`
+and `message` hold placeholders. `hook_event_name` and `notification_type` are
+unchanged. No other kind was captured.
+
+A second run, where the model called `AskUserQuestion`, sent a
+`PermissionRequest` hook with `tool_name` `AskUserQuestion` and also a
+`Notification` of kind `permission_prompt`. For an input tool's
+`PermissionRequest` the daemon records `input-tool:<name>`, the same source as
+that tool's `PreToolUse`, so the question is protected in either hook order. The
+order of that hook relative to `PreToolUse` was not observed.
 
 ## Earlier versions
 
@@ -234,6 +271,41 @@ exited or before stopping the attended terminal.
   and one run that also received `cenci notify` events. The agents, hook client
   and container runtime were fakes, so this is no native Claude Code or Codex
   coverage for [#1757](https://github.com/matteobortolazzo/cenci/issues/1757).
+- Record a client and mode as `simulated` only when a test in the repo drives
+  that exact client and mode through the path being claimed. A client or mode
+  no test exercised is `unavailable`, never `simulated` (a review found a
+  `simulated` row for a client that no test ran).
+
+### Mixed-version result per client
+
+A mixed version is a run that gets hook events while Watch also reads Core
+([#2099](https://github.com/matteobortolazzo/cenci/issues/2099),
+[the rule](herdr-observation.md#order-of-hook-and-core-evidence)). These results
+come from fake agents and reports in the
+[daemon tests](../internal/daemon/herdrowned_test.go) and the `mixed clients`
+step of the [owned-run test](../herdr_observation_test.go), not from native
+clients. Native mixed-version verification is still pending.
+
+A batch run reports to Core only through the formatter's adapter
+([Claude](status-hook-cutover.md#claude-batch-adapter),
+[Codex](status-hook-cutover.md#codex-batch-adapter)), which `cenci run` puts
+around its built-in `ci-repair` and `babysit-review` workers and, for Claude,
+`merge-repair`. No row below covers a Codex batch run with the adapter.
+
+| Client | Mode | Status from | Result | Evidence |
+|---|---|---|---|---|
+| Claude Code | attended | hooks and Core | One row with one status. A question whose follow-up was lost clears on newer Core work, a later question still waits, and an interruption reads `interrupted` | simulated |
+| Claude Code | batch, with the adapter | hooks and Core | One row with one status: `working` until the result, then `turn complete` for Core's `done` or `failed` for its `error` | simulated |
+| Claude Code | batch, without it | hooks alone | The hook's status. Core gets no client report ([batch verdict](#batch-verdict)) | simulated |
+| Codex | attended | hooks and Core | As Claude Code attended. For `choice`, the question is known only from the hook, and Core's `done` does not clear it | simulated |
+| Codex | batch, without the adapter | hooks alone | The hook's status. Core gets no client report | simulated |
+
+Two Codex gaps remain. In `background` and `child`, Core's `done` can still read
+`turn complete` while work runs, unless a hook reports background tasks or a
+helper record says `working`. In `choice`, the daemon reads a question from a
+`request_user_input` or `PermissionRequest` hook, not from
+`request_user_input_async`, the only tool the native run offered. Whether any
+hook shows that wait natively is unverified.
 
 ## Unavailable or still unverified
 

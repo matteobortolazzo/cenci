@@ -86,8 +86,13 @@ func TestRunOnce_SplitClientsReportUnavailableLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	controller := &sessionProbeController{t: t, live: map[string]bool{"chain-session": true}}
+	// The real launcher runs here (#2122): only gh and git resolve, and no daemon
+	// is started.
+	restrictPATHToFakes(t, nil)
+	requireNoLauncherTool(t)
 	stubRunFn(t, func(opts run.Opts, _ run.Controller) error {
 		opts.ConfigPath = runCfg
+		opts.EnsureDaemon = func() {}
 		return run.Run(opts, controller)
 	})
 	_, log, err := chainRunOnceExpectingError(t, cfg, &GHMutator{}, false)

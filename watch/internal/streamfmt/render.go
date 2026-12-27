@@ -1,11 +1,11 @@
-// Package streamfmt renders a Claude Code `--output-format stream-json` run as
-// readable progress lines and supervises the agent process behind it, so a
-// finite worker window shows what the run is doing and closes on its own once
-// the run has reported its result (#1604).
+// Package streamfmt renders a Claude Code `--output-format stream-json` run or a
+// `codex exec --json` run as readable progress lines and supervises the agent
+// process behind it, so a finite worker window shows what the run is doing and
+// closes on its own once the run has reported its result (#1604).
 //
-// render.go turns one stream line into zero or more printable lines; the
-// process supervision lives in supervise.go. The package imports only the
-// standard library, internal/sandbox and internal/tmux.
+// render.go (Claude) and codex.go (Codex) turn one stream line into zero or more
+// printable lines; the process supervision lives in supervise.go. The package
+// imports only the standard library, internal/sandbox and internal/tmux.
 package streamfmt
 
 import (
@@ -68,8 +68,12 @@ var errShape = errors.New("unexpected event shape")
 // object is one decoded JSON object whose values are decoded on demand.
 type object = map[string]json.RawMessage
 
-// consume reads newline-delimited stream lines from r, writes each line's
-// rendering to w and reports every result event to onResult, in order. It reads
+// lineRenderer turns one stream line into its printable lines and, when the
+// line ends a turn, the result it reports.
+type lineRenderer func(line string) ([]string, *resultEvent)
+
+// consume reads newline-delimited stream lines from r, writes what renderLine
+// makes of each to w and reports every result event to onResult, in order. It reads
 // with a bufio.Reader rather than bufio.Scanner so a line longer than 64 KiB (a
 // big tool output) never ends the stream (watch/docs/go-gotchas.md), and it
 // renders a final line that has no trailing newline. A line longer than
@@ -78,7 +82,7 @@ type object = map[string]json.RawMessage
 //
 // It returns when r is exhausted or fails: nil for io.EOF and for a read end
 // that was closed on purpose (os.ErrClosed), otherwise the read error.
-func consume(r io.Reader, w io.Writer, onResult func(resultEvent)) error {
+func consume(r io.Reader, w io.Writer, renderLine lineRenderer, onResult func(resultEvent)) error {
 	br := bufio.NewReader(r)
 	for {
 		line, overflow, unfinished, err := readLine(br)
@@ -91,7 +95,7 @@ func consume(r io.Reader, w io.Writer, onResult func(resultEvent)) error {
 				err = discardLine(br)
 			}
 		case len(line) > 0:
-			lines, res := render(strings.TrimRight(string(line), "\r\n"))
+			lines, res := renderLine(strings.TrimRight(string(line), "\r\n"))
 			if len(lines) > 0 {
 				_, _ = io.WriteString(w, strings.Join(lines, "\n")+"\n")
 			}
@@ -145,28 +149,44 @@ func discardLine(br *bufio.Reader) error {
 	}
 }
 
-// render turns one stream line into its printable lines and, for a well-formed
-// result event, the result it reports. A blank line renders to nothing. A line
-// that is not JSON, not an object, of an unknown or missing type, or of a
-// recognized type with the wrong shape renders to exactly one [raw] line and
-// never reports a result. Every returned line is free of control characters.
+// render turns one Claude stream line into its printable lines and, for a
+// well-formed result event, the result it reports. A blank line renders to
+// nothing. A line that is not JSON, not an object, of an unknown or missing type,
+// or of a recognized type with the wrong shape renders to exactly one [raw] line
+// and never reports a result. Every returned line is free of control characters.
 func render(line string) ([]string, *resultEvent) {
+	return renderWith(line, renderEvent)
+}
+
+// renderWith applies the blank-line and [raw] rules around one client's event
+// decoder.
+func renderWith(line string, decode func(string) ([]string, *resultEvent, error)) ([]string, *resultEvent) {
 	if strings.TrimSpace(line) == "" {
 		return nil, nil
 	}
-	lines, res, err := renderEvent(line)
+	lines, res, err := decode(line)
 	if err != nil {
 		return []string{rawLine(line)}, nil
 	}
 	return lines, res
 }
 
-func renderEvent(line string) ([]string, *resultEvent, error) {
+// decodeEvent decodes a line as a JSON object and returns it with its type,
+// which is empty when the key is absent.
+func decodeEvent(line string) (object, string, error) {
 	var ev object
 	if err := json.Unmarshal([]byte(line), &ev); err != nil || ev == nil {
-		return nil, nil, errShape
+		return nil, "", errShape
 	}
 	typ, _, err := field[string](ev, "type")
+	if err != nil {
+		return nil, "", err
+	}
+	return ev, typ, nil
+}
+
+func renderEvent(line string) ([]string, *resultEvent, error) {
+	ev, typ, err := decodeEvent(line)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -222,13 +242,7 @@ func renderAssistant(ev object) ([]string, error) {
 			if err != nil || !ok {
 				return nil, errShape
 			}
-			text = strings.TrimRight(text, "\r\n")
-			if text == "" {
-				continue
-			}
-			for l := range strings.SplitSeq(text, "\n") {
-				lines = append(lines, clean(l))
-			}
+			lines = append(lines, textLines(text)...)
 		case "tool_use":
 			l, err := renderToolUse(b)
 			if err != nil {
@@ -238,6 +252,20 @@ func renderAssistant(ev object) ([]string, error) {
 		}
 	}
 	return lines, nil
+}
+
+// textLines splits agent text into its sanitized lines, without trailing line
+// breaks; empty text has none.
+func textLines(text string) []string {
+	text = strings.TrimRight(text, "\r\n")
+	if text == "" {
+		return nil
+	}
+	var lines []string
+	for l := range strings.SplitSeq(text, "\n") {
+		lines = append(lines, clean(l))
+	}
+	return lines
 }
 
 func renderToolUse(b object) (string, error) {
@@ -278,11 +306,16 @@ func toolSummary(name string, input object) string {
 	return ""
 }
 
-// summarize flattens line breaks to spaces (a multi-line shell command stays one
-// line), removes control characters and truncates to toolSummaryRunes.
+// summarize flattens a tool summary to one line of at most toolSummaryRunes.
 func summarize(s string) string {
+	return flatten(s, toolSummaryRunes)
+}
+
+// flatten turns line breaks into spaces (a multi-line shell command stays one
+// line), removes control characters and truncates to n runes.
+func flatten(s string, n int) string {
 	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
-	return truncateRunes(clean(s), toolSummaryRunes)
+	return truncateRunes(clean(s), n)
 }
 
 func renderUser(ev object) ([]string, error) {
@@ -396,9 +429,14 @@ func renderResult(ev object) ([]string, *resultEvent, error) {
 	}
 	lines := []string{b.String()}
 	if isErr && text != "" {
-		lines = append(lines, strings.TrimRight("[error] "+firstLineText(text, textErrorRunes), " "))
+		lines = append(lines, errorLine(text))
 	}
 	return lines, &resultEvent{IsError: isErr}, nil
+}
+
+// errorLine is the [error] line for the first line of text.
+func errorLine(text string) string {
+	return strings.TrimRight("[error] "+firstLineText(text, textErrorRunes), " ")
 }
 
 // maxDurationMS keeps the millisecond-to-Duration conversion inside int64.

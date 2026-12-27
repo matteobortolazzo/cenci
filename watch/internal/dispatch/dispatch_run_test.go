@@ -4988,6 +4988,21 @@ var prelaunchCases = []prelaunchCase{
 		},
 		reason: `pre-launch: default hold: label "Host"`,
 	},
+	// #2122: a person claimed the ticket during the pass.
+	{
+		name: "Working was added",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Labels = append(l.Labels, "Working") })
+		},
+		reason: "pre-launch: already Working",
+	},
+	{
+		name: "a held label wins over Working",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Labels = append(l.Labels, "Working", "Manual") })
+		},
+		reason: `pre-launch: default hold: label "Manual"`,
+	},
 	{
 		name: "a second assignee was added",
 		issue: func(tk Ticket) (liveIssue, error) {

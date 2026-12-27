@@ -2017,6 +2017,225 @@ func TestLegacyRecords_CarryingARequesterAreCorrupt(t *testing.T) {
 	}
 }
 
+// ---- the run's recorded Core endpoint (#2124) ----
+
+const (
+	// storedSocket is the Core endpoint a launch records; ambientSocket is the one
+	// a later reader's own environment names.
+	storedSocket  = "/run/user/1000/herdr-core/stored.sock"
+	ambientSocket = "/run/user/1000/herdr-core/ambient.sock"
+)
+
+// coreCalls records which Core each read reached.
+type coreCalls struct {
+	pinned  []string // the socket of each pinned read
+	ambient int
+}
+
+// twoCores are the seams of a host with two Cores: the pinned seams answer from
+// stored, and only for storedSocket, and the ambient ones from ambient.
+// Everything that is not a Core read (processes, clock) reads from stored.
+func twoCores(stored, ambient world) (Seams, *coreCalls) {
+	calls := &coreCalls{}
+	seams, there, here := stored.seams(), stored.seams(), ambient.seams()
+	seams.Terminal = func(ctx context.Context, address string) (herdr.Terminal, herdr.Result) {
+		calls.ambient++
+		return here.Terminal(ctx, address)
+	}
+	seams.Herdr = func(ctx context.Context, target string) herdr.Result {
+		calls.ambient++
+		return here.Herdr(ctx, target)
+	}
+	seams.TerminalAt = func(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result) {
+		calls.pinned = append(calls.pinned, socket)
+		if socket != storedSocket {
+			return herdr.Terminal{}, herdr.Unreachable
+		}
+		return there.Terminal(ctx, address)
+	}
+	seams.HerdrAt = func(ctx context.Context, socket, target string) herdr.Result {
+		calls.pinned = append(calls.pinned, socket)
+		if socket != storedSocket {
+			return herdr.Unreachable
+		}
+		return there.Herdr(ctx, target)
+	}
+	return seams, calls
+}
+
+// assertReadCore fails unless every Core read went to the endpoint the record
+// holds: the pinned seams for socket, or the ambient ones when it is empty.
+func assertReadCore(t *testing.T, calls *coreCalls, socket string) {
+	t.Helper()
+	if socket == "" {
+		if calls.ambient == 0 || len(calls.pinned) != 0 {
+			t.Errorf("ambient reads %d, pinned reads %q; want only ambient reads", calls.ambient, calls.pinned)
+		}
+		return
+	}
+	if calls.ambient != 0 || len(calls.pinned) == 0 || slices.ContainsFunc(calls.pinned, func(s string) bool { return s != socket }) {
+		t.Errorf("ambient reads %d, pinned reads %q; want only reads of %q", calls.ambient, calls.pinned, socket)
+	}
+}
+
+func coreLaunch(socket string) Launch {
+	return Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: BackendHerdr, Socket: socket, LaunchID: testLaunchID}
+}
+
+// coreRun reserves testKey() with socket and confirms it while both Cores and the
+// host are healthy. It returns the store and its directory.
+func coreRun(t *testing.T, socket string) (*Store, string) {
+	t.Helper()
+	seams, _ := twoCores(healthyWorld(), healthyWorld())
+	s, dir := newTestStore(t, seams)
+	k := testKey()
+	gen := mustReserve(t, s, k, coreLaunch(socket)).Record.Generation
+	if err := s.Confirm(k, testLaunchID, gen, containerPlacement); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	return s, dir
+}
+
+func TestReserve_RefusesAnUncleanCoreSocketAndWritesNothing(t *testing.T) {
+	for _, socket := range []string{"/run/user/../core.sock", "/run//core.sock", "/run/./core.sock", "/run/core.sock/", "core.sock"} {
+		t.Run(socket, func(t *testing.T) {
+			s, dir := newTestStore(t, healthyWorld().seams())
+
+			res, err := s.Reserve(context.Background(), testKey(), coreLaunch(socket))
+
+			if res.State != Unknown || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Reserve = %v, %v; want unknown, ErrInvalid", res.State, err)
+			}
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Errorf("Reserve wrote to the store: %v", err)
+			}
+		})
+	}
+	t.Run("a clean Core socket is recorded", func(t *testing.T) {
+		s, dir := newTestStore(t, healthyWorld().seams())
+		mustReserve(t, s, testKey(), coreLaunch(storedSocket))
+		if raw := readRecordKeys(t, recordPath(t, dir, testKey())); raw["socket"] != storedSocket {
+			t.Errorf("record socket = %v; want %q", raw["socket"], storedSocket)
+		}
+	})
+	t.Run("a tmux socket keeps its own rule", func(t *testing.T) {
+		s, _ := newTestStore(t, healthyWorld().seams())
+		l := coreLaunch("/run//tmux.sock")
+		l.Backend, l.Session = BackendTmux, testSession
+		mustReserve(t, s, testKey(), l)
+	})
+}
+
+func TestConfirm_ReadsTheTerminalThroughTheStoredEndpoint(t *testing.T) {
+	// The other Core holds a different terminal at the same address, which must
+	// never be the evidence.
+	other := modified(healthyWorld(), func(w *world) { w.term.CreatedMs++ })
+	for _, tc := range []struct {
+		name, socket    string
+		stored, ambient world
+	}{
+		{"stored endpoint", storedSocket, healthyWorld(), other},
+		{"an empty stored value is the ambient Core", "", other, healthyWorld()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seams, calls := twoCores(tc.stored, tc.ambient)
+			s, dir := newTestStore(t, seams)
+			k := testKey()
+			gen := mustReserve(t, s, k, coreLaunch(tc.socket)).Record.Generation
+
+			if err := s.Confirm(k, testLaunchID, gen, containerPlacement); err != nil {
+				t.Fatalf("Confirm: %v", err)
+			}
+
+			raw := readRecordKeys(t, recordPath(t, dir, k))
+			if raw["terminalCreatedMs"] != float64(testCreatedMs) || raw["socket"] != tc.socket {
+				t.Errorf("record createdMs %v socket %v; want %d, %q", raw["terminalCreatedMs"], raw["socket"], int64(testCreatedMs), tc.socket)
+			}
+			assertReadCore(t, calls, tc.socket)
+		})
+	}
+}
+
+func TestLookup_ReadsARunThroughItsStoredEndpoint(t *testing.T) {
+	name := "42-refine"
+	gone := modified(healthyWorld(), func(w *world) { w.core, w.procs = herdr.Absent, 0 })
+	silent := modified(healthyWorld(), func(w *world) { w.core, w.procs = herdr.Unreachable, 0 })
+	probe := func(r herdr.Result) world { return world{herdr: map[string]herdr.Result{name: r}} }
+	cases := []struct {
+		name            string
+		socket          string
+		confirmed       bool
+		stored, ambient world
+		want            State
+	}{
+		{"confirmed run, another ambient Core", storedSocket, true, healthyWorld(), gone, Active},
+		{"confirmed run, no stored endpoint", "", true, modified(healthyWorld(), func(w *world) { w.core = herdr.Absent }), healthyWorld(), Active},
+		{"confirmed run, stored Core says gone", storedSocket, true, gone, healthyWorld(), Exited},
+		{"confirmed run, stored Core unreachable, ambient says absent", storedSocket, true, silent, gone, Unknown},
+		{"dead reserver, stored Core says absent", storedSocket, false, probe(herdr.Absent), probe(herdr.Present), Exited},
+		{"dead reserver, no stored endpoint", "", false, probe(herdr.Present), probe(herdr.Absent), Exited},
+		{"dead reserver, stored Core unreachable, ambient says absent", storedSocket, false, probe(herdr.Unreachable), probe(herdr.Absent), Unknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				s   *Store
+				dir string
+			)
+			if tc.confirmed {
+				s, dir = coreRun(t, tc.socket)
+			} else {
+				s, dir = newTestStore(t, Seams{})
+				mustReserve(t, s, testKey(), coreLaunch(tc.socket))
+			}
+			seams, calls := twoCores(tc.stored, tc.ambient)
+			s.seams = seams.withDefaults()
+
+			res, err := s.Lookup(context.Background(), testKey())
+
+			if err != nil || res.State != tc.want {
+				t.Fatalf("Lookup = %v (%q), %v; want %v", res.State, res.Reason, err, tc.want)
+			}
+			assertReadCore(t, calls, tc.socket)
+			_, statErr := os.Lstat(recordPath(t, dir, testKey()))
+			if kept := statErr == nil; kept != (tc.want != Exited) {
+				t.Errorf("record kept = %v after %v", kept, tc.want)
+			}
+		})
+	}
+}
+
+func TestStop_ActsOnTheRunsStoredEndpoint(t *testing.T) {
+	for _, tc := range []struct{ name, socket, want string }{
+		{"stored endpoint, another ambient Core", storedSocket, storedSocket},
+		{"an empty stored value is the ambient Core", "", stopSocket},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateStop(t)
+			s, dir := coreRun(t, tc.socket)
+			gen := generationOf(t, recordPath(t, dir, testKey()))
+			f := attach(t, s, dir, wantHandle(gen), gen, healthyWorld())
+			if tc.socket != "" {
+				// The fake Core answers only at the stored endpoint, and the reader's
+				// environment names another.
+				f.endpoint = tc.socket
+				s.seams.Endpoint = func() string { return ambientSocket }
+			}
+
+			res, err := f.stop()
+
+			assertStop(t, res, err, OutcomeStopped, "")
+			if want := []killCall{{tc.want, testAddress}}; !slices.Equal(f.log.kills, want) {
+				t.Errorf("kills = %v; want %v", f.log.kills, want)
+			}
+			if len(f.log.terminalSockets) == 0 || f.log.plainTerminal != 0 ||
+				slices.ContainsFunc(f.log.terminalSockets, func(s string) bool { return s != tc.want }) {
+				t.Errorf("pinned reads %q, ambient reads %d; want only reads of %q", f.log.terminalSockets, f.log.plainTerminal, tc.want)
+			}
+		})
+	}
+}
+
 // TestPackageImportsOnlyAllowedPackages keeps refinerun a leaf: the stdlib plus
 // the four packages it builds on, never internal/run, internal/dispatch,
 // internal/daemon or internal/ipc (import cycles, and no daemon snapshot field).

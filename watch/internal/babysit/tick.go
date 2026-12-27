@@ -35,8 +35,9 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 // ends the tick says so in its result; this function owns the defer and the
 // clearWait, so they cover every exit.
 func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) (bool, time.Duration, error) {
-	// The pre-step's has-session answer (#1711) is good for this tick only.
-	defer func() { s.probe = nil }()
+	// The pre-step's has-session answer (#1711) and Core's refusal (#2046) are good
+	// for this tick only.
+	defer func() { s.probe, s.coreDown = nil, nil }()
 	// #1713: this tick records its own wait, so one that ends with no hold leaves
 	// none (P30).
 	clearWait(s)
@@ -81,8 +82,12 @@ type tickRun struct {
 	capWaiting              bool
 	repairStarted           bool
 	updateIssued            bool
+	// writerBlocked: another run holds the PR, so no further writer starts.
+	// mergeCapped: the merge-repair budget is used up, sent or unsent notice.
+	writerBlocked, mergeCapped bool
 
-	// observed is the tick's pane inventory, read lazily by live and memoized here.
+	// observed is the tick's view of the repair workers: the pane inventory, read
+	// lazily by live and memoized here, or a Core target's ledger entries.
 	observed *workerLiveness
 	// workerNotes carries this tick's recovery instructions into AutomergeDetail.
 	workerNotes []string
@@ -103,15 +108,15 @@ type tickRun struct {
 	fleetEnabled bool
 }
 
-// live is the tick's one pane inventory (#1457): branch-writer liveness comes from
-// one pane inventory per tick, read lazily the first time a decision needs it and
-// memoized in t.observed, so a quiet green tick never probes. With no tmux
-// target there is nothing to read: t.observed stays nil and the ledger answers
-// instead (ledgerWorkerLive). An unreadable inventory fails the tick
-// (watch/docs/error-handling.md), never "no worker".
+// live is the tick's one view of the repair workers (#1457), read lazily and
+// memoized in t.observed, so a quiet green tick never probes panes. A Core
+// target's view is the ledger's, filled by selectRepairWriter (#2046). A state
+// with no recorded target can launch nothing, so it answers no worker and the
+// launch site records its hold; automerge still reads t.observed. An unreadable
+// inventory fails the tick (watch/docs/error-handling.md), never "no worker".
 func (t *tickRun) live() (workerLiveness, error) {
 	s := t.s
-	if !usableTmuxTarget(s) {
+	if !usableTmuxTarget(s) && !coreArmed(s) {
 		return workerLiveness{}, nil
 	}
 	if t.observed == nil {
@@ -124,13 +129,6 @@ func (t *tickRun) live() (workerLiveness, error) {
 		t.observed = &w
 	}
 	return *t.observed, nil
-}
-
-// ledgerWorkerLive is the liveness answer of a target whose panes are not read
-// (#1682): a repair entry left by an earlier tmux arm may still have a worker
-// pushing, and a ledger that cannot be read cannot say it has none.
-func (t *tickRun) ledgerWorkerLive() bool {
-	return !usableTmuxTarget(t.s) && (t.ledgerHeld || !t.ledgerKnown)
 }
 
 // handleTerminalPR is the first step: it reads the PR and ends the tick for one
@@ -235,7 +233,12 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 	// #1469: every live tick lets the shared admission ledger release the
 	// reservations a complete tmux inventory proves gone, whoever made them, so the
 	// next admitter sees the freed slots.
-	t.ledgerHeld, t.ledgerKnown = reconcileCapacity(s)
+	held, known := reconcileCapacity(s)
+	t.ledgerHeld, t.ledgerKnown = len(held) > 0, known
+	if !usableTmuxTarget(s) {
+		w := ledgerWorkers(held, known)
+		t.observed = &w
+	}
 	// Publish the close guard's join key from data this tick already fetched
 	// — no extra API calls (#787) -- before the checks fetch runs, so a
 	// checks failure still leaves it populated (#923).
@@ -289,8 +292,12 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 		if err != nil {
 			return 0, false, err
 		}
-		if w.mergeLive {
-			fmt.Printf("PR #%s reports no merge conflicts, but merge-repair window %s-merge-repair is still running; keeping the conflict episode until it ends\n", s.PR, s.PR)
+		if w.merging() {
+			running := "merge-repair window " + s.PR + "-merge-repair is still running"
+			if !w.mergeLive {
+				running = w.describe(s.PR)
+			}
+			fmt.Printf("PR #%s reports no merge conflicts, but %s; keeping the conflict episode until it ends\n", s.PR, running)
 		} else {
 			s.ConflictNotifiedSHA = ""
 			s.ConflictRepairSHA = ""
@@ -348,6 +355,8 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 		}
 		t.capWaiting = outcome == repairWaiting
 		t.repairStarted = outcome == repairLaunched
+		t.writerBlocked = outcome == repairBlocked
+		t.mergeCapped = outcome == repairCapped
 	case !t.conflictHeld && len(failing) > 0:
 		if !s.CIRepairTracked && s.LastRepairedSHA != "" && s.LastRepairedSHA == pr.HeadRefOID {
 			// Legacy hold: a state written before #1457 recorded this head's
@@ -368,6 +377,9 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 			// No launch and no attempt consumed, at this head or a new one:
 			// an ended worker is retried on the first tick after it ends.
 			fmt.Printf("PR #%s has failing CI checks at head commit %s; %s, no new window opened\n", s.PR, pr.HeadRefOID, w.describe(s.PR))
+			if w.unknown || len(w.held) > 0 {
+				recordWait(s, w.describe(s.PR), "", "") // a dead Core must not look like quiet polling
+			}
 			break
 		}
 		workflow := "ci-repair"
@@ -414,6 +426,11 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 			// repair is retried on the next poll.
 			t.capWaiting = true
 			t.actionable = true
+			break
+		}
+		if outcome == repairBlocked {
+			// #2046: another run holds the PR; nothing is consumed.
+			t.writerBlocked, t.actionable = true, true
 			break
 		}
 		// Consume the CI retry budget only for work dispatched.
@@ -474,7 +491,7 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 	}
 	var updateInFlight bool
 	updateInFlight, t.updateIssued, err = branchUpdateStep(s, pr, branchUpdateTick{
-		conflictHeld: t.conflictHeld, launched: launchedWriter, waiting: t.capWaiting, live: t.live, checkpoint: t.checkpoint,
+		conflictHeld: t.conflictHeld, launched: launchedWriter, waiting: t.capWaiting, blocked: t.writerBlocked, live: t.live, checkpoint: t.checkpoint,
 	})
 	if err != nil {
 		return 0, false, err
@@ -665,7 +682,7 @@ func reviewLaunchStep(t *tickRun) error {
 			return err
 		}
 	}
-	reviewWindowLive := t.observed != nil && t.observed.reviewLive || t.ledgerWorkerLive()
+	reviewWindowLive := t.observed != nil && t.observed.reviewing()
 	launchedNow := false
 	// #1539: the head-move check runs once per launch, on the first tick that sees
 	// its window ended with a known live head, before this tick's own launch and
@@ -718,7 +735,7 @@ func reviewLaunchStep(t *tickRun) error {
 	// excluded until the thread reappears or the attestation is dropped: it already
 	// holds under reasonReviewStateUnknown and a worker has nothing to act on.
 	heldKeys := slices.Concat(s.HeldUntrustedKeys, slices.Collect(maps.Keys(s.ActorHeldKeys)), slices.Collect(maps.Keys(s.ActorAttestations)))
-	if toLaunch := removeKeys(removeKeys(s.PendingKeys, s.LaunchedKeys), heldKeys); t.discussionComplete && !t.conflictHeld && !t.ciLaunched && !t.capWaiting && !t.updateIssued && len(toLaunch) > 0 {
+	if toLaunch := removeKeys(removeKeys(s.PendingKeys, s.LaunchedKeys), heldKeys); t.discussionComplete && !t.conflictHeld && !t.ciLaunched && !t.capWaiting && !t.writerBlocked && !t.updateIssued && len(toLaunch) > 0 {
 		w, err := t.live()
 		if err != nil {
 			return err
@@ -808,7 +825,9 @@ func handOffToAutomerge(t *tickRun) time.Duration {
 	// #1711: a recorded launch-target hold keeps it needs-input too, and keeps the
 	// tick actionable, so a held supervisor polls at its armed interval with no
 	// backoff and notices its target returning within one interval.
-	if len(needsHuman) > 0 || len(leadingNotes) > 0 || s.HoldReason != "" {
+	// #2046: a used-up merge-repair budget whose notice is unsent is needs-input
+	// too.
+	if len(needsHuman) > 0 || len(leadingNotes) > 0 || s.HoldReason != "" || t.mergeCapped {
 		s.Status = "needs-input"
 	} else if s.Status == "needs-input" && !s.CIRepairPaused && s.ConflictNotifiedSHA == "" {
 		s.Status = "running"
@@ -823,8 +842,7 @@ func handOffToAutomerge(t *tickRun) time.Duration {
 	// unknown-ownership notes lead the recorded AutomergeDetail, after the
 	// human-recovery notes above.
 	workerLive := t.observed != nil && t.observed.any()
-	if t.ledgerWorkerLive() {
-		workerLive = true
+	if workerLive && !usableTmuxTarget(s) {
 		t.workerNotes = append(t.workerNotes, "a repair entry of this PR is in the capacity ledger, or the ledger cannot be read")
 	}
 	t.actionable = t.actionable || workerLive
@@ -858,9 +876,16 @@ func handOffToAutomerge(t *tickRun) time.Duration {
 			fmt.Printf("PR #%s: pruned %d consumed review nonce(s) no current receipt comment carries\n", s.PR, pruned)
 		}
 	}
-	if t.actionable {
+	switch {
+	case s.HoldReason == reasonCoreOutage:
+		// #2046: only the operator can start Core, so an outage backs off like a
+		// quiet tick even when the PR is otherwise actionable.
+		s.CurrentDelaySeconds *= 2
+		capDelay(s, t.settings.ceiling)
+		fmt.Printf("PR #%s: %s — next check in ~%dm (backing off); run cenci babysit wake %s to check now.\n", s.PR, s.HoldReason, s.CurrentDelaySeconds/60, s.PR)
+	case t.actionable:
 		s.CurrentDelaySeconds = s.IntervalSeconds
-	} else {
+	default:
 		s.CurrentDelaySeconds *= 2
 		capDelay(s, t.settings.ceiling)
 		// #1712 P15: the quiet line says what ends the wait early.
@@ -890,10 +915,6 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 	if err != nil {
 		return repairNone, err
 	}
-	workflow := "merge-repair"
-	if s.ConflictFixAttempts >= fixCap {
-		workflow = "babysit-attention"
-	}
 	switch {
 	case w.any():
 		if s.ConflictRepairSHA == "" {
@@ -903,18 +924,21 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 		held := "repair already dispatched or " + w.describe(s.PR) + ", no new window opened"
 		fmt.Printf("PR #%s has merge conflicts at head commit %s; %s\n", s.PR, pr.HeadRefOID, held)
 		recordWait(s, held, mergeRepairDetail(s), "")
-	case holdWorkerLaunch(s, workflow):
-		// Held (#1682): repairNone, so the rest of the tick still runs.
 	case s.ConflictFixAttempts >= fixCap:
+		// #2046: the cap and needs-input are recorded before the hold is asked, so a
+		// notice that is held back still shows them.
 		recordWait(s, reasonMergeRepairRetryCap, mergeRepairDetail(s), resetCommand(s.PR))
-		if s.ConflictNotifiedSHA != pr.HeadRefOID {
+		s.Status = "needs-input"
+		if !holdWorkerLaunch(s, "babysit-attention") && s.ConflictNotifiedSHA != pr.HeadRefOID {
 			if err := launch(s, "babysit-attention", s.PR+" "+reasonMergeRepairRetryCap, nil); err != nil {
 				recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
 				return repairNone, err
 			}
 			s.ConflictNotifiedSHA = pr.HeadRefOID
 		}
-		s.Status = "needs-input"
+		return repairCapped, nil
+	case holdWorkerLaunch(s, "merge-repair"):
+		// Held (#1682): repairNone, so the rest of the tick still runs.
 	default:
 		// #1738: merge-repair always runs Claude, so check Claude's workflow before
 		// anything is admitted. Held here, no permit exists, no attempt is counted
@@ -931,6 +955,10 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 			return repairWaiting, nil
 		}
 		if err := launch(s, "merge-repair", s.PR, permit); err != nil {
+			if errors.Is(err, errCoreRunElsewhere) {
+				noteRunElsewhere(s, "merge-repair", mergeRepairDetail(s))
+				return repairBlocked, nil
+			}
 			recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
 			recordFailureWait(s, reasonWorkflowLaunchFailed, err, mergeRepairDetail(s))
 			return repairNone, err
@@ -961,6 +989,10 @@ func dispatchCIRepair(s *State, pr prView, failing []string, w workerLiveness) (
 	}
 	prompt := fmt.Sprintf("%s PR #%s (%s) has failing CI checks: %s. Diagnose, fix, test, commit, and push without force-pushing.", s.PR, s.PR, pr.HeadRefName, strings.Join(failing, ", "))
 	if err := launch(s, "ci-repair", prompt, permit); err != nil {
+		if errors.Is(err, errCoreRunElsewhere) {
+			noteRunElsewhere(s, "ci-repair", "")
+			return repairBlocked, nil
+		}
 		if !errors.Is(err, errWindowSpawned) {
 			return repairNone, err
 		}
@@ -1154,11 +1186,15 @@ func launchBabysitReview(s *State, pr prView, keys, trusted []string, w workerLi
 	}
 	nonce, err := newReviewNonce()
 	if err != nil {
-		settlePermit(s, "babysit-review", permit, false, nil)
+		settlePermit(s, "babysit-review", permit, launchNotRun)
 		return repairNone, err
 	}
 	launchedAt := launchClock()
 	if err := launch(s, "babysit-review", reviewLaunchArg(s, nonce, keys, trusted), permit); err != nil {
+		if errors.Is(err, errCoreRunElsewhere) {
+			noteRunElsewhere(s, "babysit-review", "")
+			return repairBlocked, nil
+		}
 		if !errors.Is(err, errWindowSpawned) {
 			return repairNone, err
 		}

@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
@@ -699,6 +701,171 @@ func TestDaemon_StalePostToolUseDoesNotClearNeedInput(t *testing.T) {
 
 	if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
 		t.Errorf("expected StatusRunning after PostToolUse(AskUserQuestion), got %v", got)
+	}
+}
+
+// notificationSession starts a paneless session and applies events to it.
+func notificationSession(d *Daemon, events ...ipc.HookEvent) {
+	for _, e := range append([]ipc.HookEvent{{EventType: "UserPromptSubmit"}}, events...) {
+		e.SessionID = "sess1"
+		d.handleEvent(e)
+	}
+}
+
+func notification(kind string) ipc.HookEvent {
+	return ipc.HookEvent{EventType: "Notification", NotificationType: kind}
+}
+
+// The late permission_prompt Notification of an open question must not drop the
+// input-tool source that protects it from another tool's PostToolUse (#2127).
+func TestDaemon_NotificationKeepsInputToolSource(t *testing.T) {
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	notificationSession(d,
+		ipc.HookEvent{EventType: "PreToolUse", ToolName: "AskUserQuestion"},
+		notification("permission_prompt"),
+		ipc.HookEvent{EventType: "PostToolUse", ToolName: "Bash"})
+
+	if got := d.sessions["sess1"].Status; got != detect.StatusNeedInput {
+		t.Fatalf("after another tool's PostToolUse: status = %v, want need-input", got)
+	}
+	d.handleEvent(ipc.HookEvent{EventType: "PostToolUse", SessionID: "sess1", ToolName: "AskUserQuestion"})
+	if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
+		t.Errorf("after the question's own PostToolUse: status = %v, want running", got)
+	}
+}
+
+// A source left behind by an interrupted question must not be kept, or a later
+// wait could never clear.
+func TestDaemon_NotificationDropsStaleInputToolSource(t *testing.T) {
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	notificationSession(d,
+		ipc.HookEvent{EventType: "PreToolUse", ToolName: "AskUserQuestion"},
+		ipc.HookEvent{EventType: "PostToolUseFailure", IsInterrupt: true},
+		notification("agent_needs_input"),
+		ipc.HookEvent{EventType: "PostToolUse", ToolName: "Bash"})
+
+	if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
+		t.Errorf("status = %v, want running", got)
+	}
+}
+
+// An open question also sends a PermissionRequest naming its tool. Whichever of
+// the two hooks arrives first, another tool's late PostToolUse must not end the
+// wait (#2132).
+func TestDaemon_InputToolPermissionRequestKeepsQuestionOpen(t *testing.T) {
+	preToolUse := ipc.HookEvent{EventType: "PreToolUse", ToolName: "AskUserQuestion"}
+	request := ipc.HookEvent{EventType: "PermissionRequest", ToolName: "AskUserQuestion"}
+
+	for _, tc := range []struct {
+		name string
+		open []ipc.HookEvent
+	}{
+		{"PreToolUse first", []ipc.HookEvent{preToolUse, request}},
+		{"PermissionRequest first", []ipc.HookEvent{request, preToolUse}},
+		{"then permission_prompt Notification", []ipc.HookEvent{preToolUse, request, notification("permission_prompt")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDaemon(&tmuxtest.MockClient{})
+			notificationSession(d, tc.open...)
+
+			if got := d.sessions["sess1"].Status; got != detect.StatusNeedInput {
+				t.Fatalf("with the question open: status = %v, want need-input", got)
+			}
+			d.handleEvent(ipc.HookEvent{EventType: "PostToolUse", SessionID: "sess1", ToolName: "Bash"})
+			if got := d.sessions["sess1"].Status; got != detect.StatusNeedInput {
+				t.Fatalf("after another tool's PostToolUse: status = %v, want need-input", got)
+			}
+			d.handleEvent(ipc.HookEvent{EventType: "PostToolUse", SessionID: "sess1", ToolName: "AskUserQuestion"})
+			if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
+				t.Errorf("after the question's own PostToolUse: status = %v, want running", got)
+			}
+		})
+	}
+}
+
+// A declined question has no PostToolUse, so the main agent's next tool call
+// must end the wait.
+func TestDaemon_MainAgentResumeClearsInputToolPermissionRequest(t *testing.T) {
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	notificationSession(d,
+		ipc.HookEvent{EventType: "PreToolUse", ToolName: "AskUserQuestion"},
+		ipc.HookEvent{EventType: "PermissionRequest", ToolName: "AskUserQuestion"})
+
+	if got := d.sessions["sess1"].Status; got != detect.StatusNeedInput {
+		t.Fatalf("with the question open: status = %v, want need-input", got)
+	}
+	d.handleEvent(ipc.HookEvent{EventType: "PreToolUse", SessionID: "sess1", ToolName: "Bash"})
+	if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
+		t.Errorf("after the main agent's PreToolUse: status = %v, want running", got)
+	}
+}
+
+// An ordinary tool's approval ends when that tool completes.
+func TestDaemon_OrdinaryPermissionRequestClearsOnPostToolUse(t *testing.T) {
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	notificationSession(d, ipc.HookEvent{EventType: "PermissionRequest", ToolName: "Bash"})
+
+	if got := d.sessions["sess1"].Status; got != detect.StatusNeedInput {
+		t.Fatalf("with the approval open: status = %v, want need-input", got)
+	}
+	d.handleEvent(ipc.HookEvent{EventType: "PostToolUse", SessionID: "sess1", ToolName: "Bash"})
+	if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
+		t.Errorf("after the approved tool's PostToolUse: status = %v, want running", got)
+	}
+}
+
+func TestDaemon_IdlePromptAfterStopLeavesDone(t *testing.T) {
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	notificationSession(d, ipc.HookEvent{EventType: "Stop"}, notification("idle_prompt"))
+
+	if got := d.sessions["sess1"].Status; got != detect.StatusDone {
+		t.Errorf("status = %v, want done", got)
+	}
+}
+
+func TestDaemon_PermissionPromptAfterStopWaitsUntilNextPrompt(t *testing.T) {
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	notificationSession(d, ipc.HookEvent{EventType: "Stop"}, notification("permission_prompt"))
+
+	if got := d.sessions["sess1"].Status; got != detect.StatusNeedInput {
+		t.Fatalf("status = %v, want need-input", got)
+	}
+	d.handleEvent(ipc.HookEvent{EventType: "UserPromptSubmit", SessionID: "sess1"})
+	if got := d.sessions["sess1"].Status; got != detect.StatusRunning {
+		t.Errorf("after the next prompt: status = %v, want running", got)
+	}
+}
+
+func TestDaemon_DroppedNotificationIsLogged(t *testing.T) {
+	for _, tc := range []struct{ kind, quoted string }{
+		{"", `""`},
+		{"made_up", `"made_up"`},
+		{"two\nlines", `"two\nlines"`},
+	} {
+		for _, verbose := range []bool{true, false} {
+			t.Run(fmt.Sprintf("kind=%q verbose=%v", tc.kind, verbose), func(t *testing.T) {
+				d := newTestDaemon(&tmuxtest.MockClient{})
+				d.cfg.Verbose = verbose
+				logs := captureLog(t)
+				d.handleEvent(ipc.HookEvent{EventType: "Notification", SessionID: "sess1", NotificationType: tc.kind})
+
+				var dropped []string
+				for _, line := range strings.Split(logs.String(), "\n") {
+					if strings.Contains(line, "dropping Notification") {
+						dropped = append(dropped, line)
+					}
+				}
+				if !verbose {
+					if len(dropped) != 0 {
+						t.Errorf("lines = %q, want none without verbose logging", dropped)
+					}
+					return
+				}
+				if len(dropped) != 1 || !strings.Contains(dropped[0], `"sess1"`) || !strings.HasSuffix(dropped[0], tc.quoted) {
+					t.Errorf("lines = %q, want one naming \"sess1\" and ending %s", dropped, tc.quoted)
+				}
+			})
+		}
 	}
 }
 

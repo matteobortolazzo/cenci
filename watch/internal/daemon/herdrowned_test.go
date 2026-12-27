@@ -44,6 +44,8 @@ type ownedWorld struct {
 	store *refinerun.Store
 	view  herdr.Observation
 	clock time.Time
+	// client is the agent of later launches and of hook events.
+	client string
 
 	mu sync.Mutex
 	// core is what a Core get answers, gets how often it was asked per address.
@@ -77,8 +79,8 @@ func newOwnedWorld(t *testing.T) *ownedWorld {
 	isolateModelSwitchEnv(t)
 	w := &ownedWorld{
 		t: t, d: newTestDaemon(&tmuxtest.MockClient{}), dir: filepath.Join(t.TempDir(), "refine-runs"),
-		clock: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
-		core:  map[string]herdr.Terminal{}, gets: map[string]int{}, dead: map[string]bool{}, restarted: map[int]bool{},
+		clock: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC), client: "claude",
+		core: map[string]herdr.Terminal{}, gets: map[string]int{}, dead: map[string]bool{}, restarted: map[int]bool{},
 		gone: map[int]bool{},
 		view: herdr.Observation{
 			Endpoint: ownedCore, Epoch: 1, Updated: time.Now().UTC(),
@@ -167,7 +169,7 @@ func (w *ownedWorld) reserveAt(n int, workflow, address string, pid, launch int)
 	w.mu.Unlock()
 	w.view.Terminals[l.address] = herdr.ObservedTerminal{
 		Address: l.address, Name: name, CreatedMS: ctlCreatedMs, PID: uint32(l.pid), State: "live", Reported: true,
-		Labels: herdr.Labels{Agent: "claude", Repo: ownedRepoKey}, Status: &herdr.Report{App: "claude-code", State: "working"},
+		Labels: herdr.Labels{Agent: w.client, Repo: ownedRepoKey}, Status: &herdr.Report{App: reportApp(w.client), State: "working"},
 	}
 	return l, func() {
 		w.t.Helper()
@@ -224,15 +226,25 @@ func (w *ownedWorld) report(address string, change func(*herdr.ObservedTerminal)
 	w.observe()
 }
 
+// reportApp is the app Core reports for a client launched as agent.
+func reportApp(agent string) string {
+	if agent == "codex" {
+		return "codex"
+	}
+	return "claude-code"
+}
+
 func program(state string) func(*herdr.ObservedTerminal) {
-	return func(t *herdr.ObservedTerminal) { t.Status = &herdr.Report{App: "claude-code", State: state} }
+	return func(t *herdr.ObservedTerminal) {
+		t.Status = &herdr.Report{App: reportApp(t.Labels.Agent), State: state}
+	}
 }
 
 // hook sends one raw hook event of a session in the run's terminal.
 func (w *ownedWorld) hook(l ownedLaunch, session, event, extra string) {
 	w.t.Helper()
-	newRawFeeder(w.t, w.d)(fmt.Sprintf(`{"event_type":%q,"session_id":%q,"agent":"claude","task_name":"hook-%s","herdr_terminal":%q,"herdr_scope":%q%s}`,
-		event, session, session, l.address, herdr.TerminalScope(ownedCore), extra))
+	newRawFeeder(w.t, w.d)(fmt.Sprintf(`{"event_type":%q,"session_id":%q,"agent":%q,"task_name":"hook-%s","herdr_terminal":%q,"herdr_scope":%q%s}`,
+		event, session, w.client, session, l.address, herdr.TerminalScope(ownedCore), extra))
 	w.drain()
 }
 
@@ -296,12 +308,19 @@ func TestDeriveOwned_FirstMatchingRuleWins(t *testing.T) {
 	ended := func(l herdr.Lifecycle, prior ownedStatus) ownedEvidence {
 		return bound(func(e *ownedEvidence) { e.lifecycle, e.prior = l, prior })
 	}
+	// idle is a client at its prompt whose last turn ended in turnEnd.
+	idle := func(app, turnEnd string, hook detect.Status) ownedEvidence {
+		return bound(func(e *ownedEvidence) { e.program, e.app, e.turnEnd, e.hook = herdr.ProgramIdle, app, turnEnd, hook })
+	}
 	const none = detect.StatusUnknown
 	for _, tt := range []struct {
 		name   string
 		e      ownedEvidence
 		status string
-		window string // "" means not published
+		// window is the status's own row value, "" for not published. An
+		// interrupted run that may still be at its prompt publishes unknown
+		// instead (see rowStatus).
+		window string
 	}{
 		{"unknown verdict", ownedEvidence{lifecycle: herdr.LifecycleLive, program: herdr.ProgramWorking}, "unknown", ""},
 		{"reverify", ownedEvidence{verdict: herdr.Reverify, lifecycle: herdr.LifecycleLive, program: herdr.ProgramWorking}, "unknown", ""},
@@ -326,7 +345,15 @@ func TestDeriveOwned_FirstMatchingRuleWins(t *testing.T) {
 		{"hook running, nothing reported", live(herdr.ProgramNone, detect.StatusRunning), "working", "running"},
 		{"hook running, report unreadable", live(herdr.ProgramUnknown, detect.StatusRunning), "working", "running"},
 		{"program done", live(herdr.ProgramDone, none), "turn complete", "done"},
-		{"idle after a turn", bound(func(e *ownedEvidence) { e.program, e.turn = herdr.ProgramIdle, 1 }), "turn complete", "done"},
+		{"idle after a completed turn", idle("claude-code", "done", none), "turn complete", "done"},
+		{"interrupted claude-code", idle("claude-code", "idle", none), "interrupted", "stopped"},
+		{"interrupted claude", idle("claude", "idle", none), "interrupted", "stopped"},
+		{"interrupted codex", idle("codex", "idle", none), "interrupted", "stopped"},
+		{"client that does not separate the two", idle("gemini", "idle", none), "unknown", "unknown"},
+		{"idle, turn ending not seen", idle("claude-code", "", none), "unknown", "unknown"},
+		{"hook done over an interrupted idle", idle("claude-code", "idle", detect.StatusDone), "turn complete", "done"},
+		{"lost after an interruption", ended(herdr.LifecycleLost, ownedInterrupted), "interrupted", "stopped"},
+		{"finished after an interruption", ended(herdr.LifecycleFinished, ownedInterrupted), "interrupted", "stopped"},
 		{"hook done", live(herdr.ProgramNone, detect.StatusDone), "turn complete", "done"},
 		{"idle before any turn", live(herdr.ProgramIdle, none), "unknown", "unknown"},
 		{"cleared", live(herdr.ProgramCleared, detect.StatusRunning), "unknown", "unknown"},
@@ -761,7 +788,7 @@ func TestOwnedRun_AttentionFollowsQuestionAnswerResumeRestartAndChildren(t *test
 	w.hook(l, "s1", "PostToolUse", `,"tool_name":"AskUserQuestion"`)
 	w.want("answer", "working", "running", oneRunning)
 	w.hook(l, "s1", "Interrupt", "")
-	w.want("interrupt", "interrupted", "stopped", oneStopped)
+	w.want("interrupt", "interrupted", "unknown", oneStopped)
 	w.hook(l, "s1", "UserPromptSubmit", "")
 	w.want("resume", "working", "running", oneRunning)
 	w.hook(l, "s1", "Stop", `,"background_tasks_active":true`)
@@ -1006,4 +1033,554 @@ func TestOwnedRun_WorkflowCompleteSurvivesAReverificationButNotANewRun(t *testin
 		t.Fatal("fixture premise broken: the new run kept the old handle")
 	}
 	w.want("a new run", "turn complete", "done", oneDone)
+}
+
+// -- hook events and Core's own times (#2099) ---------------------------------
+
+const askUser = `,"tool_name":"AskUserQuestion"`
+
+func unixMS(t time.Time) uint64 {
+	if t.IsZero() {
+		return 0
+	}
+	return uint64(t.UnixMilli())
+}
+
+// coreSays publishes a root report as the observer does: the state, when it last
+// changed, when work last started and how the last turn ended. A zero time is one
+// Core did not send.
+func coreSays(state string, at, working time.Time, turnEnd string) func(*herdr.ObservedTerminal) {
+	return func(t *herdr.ObservedTerminal) {
+		program(state)(t)
+		t.StatusMS, t.WorkingMS, t.TurnEnd = unixMS(at), unixMS(working), turnEnd
+	}
+}
+
+func coreWorking(at time.Time) func(*herdr.ObservedTerminal) {
+	return coreSays("working", at, at, "")
+}
+
+// idleRun is a published run whose client has reported only its idle prompt, as
+// an older client behind a wrapper does.
+func idleRun(t *testing.T) (*ownedWorld, ownedLaunch) {
+	t.Helper()
+	return idleRunOf(t, "claude")
+}
+
+// idleRunOf is idleRun for a run and hook events of the given agent.
+func idleRunOf(t *testing.T, agent string) (*ownedWorld, ownedLaunch) {
+	t.Helper()
+	w := newOwnedWorld(t)
+	w.client = agent
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(l.address, coreSays("idle", w.clock, time.Time{}, ""))
+	return w, l
+}
+
+func TestOwnedRun_NewerCoreWorkClearsALostQuestion(t *testing.T) {
+	// asked is a run with an open question and the time it was asked.
+	asked := func(t *testing.T) (*ownedWorld, ownedLaunch, time.Time) {
+		t.Helper()
+		w, l := idleRun(t)
+		w.hook(l, "s1", "PreToolUse", askUser)
+		w.want("question", "waiting for input", "need-input", oneWaiting)
+		at := w.clock
+		w.clock = w.clock.Add(5 * time.Second)
+		return w, l, at
+	}
+	t.Run("work, then done, resync and a subagent's event", func(t *testing.T) {
+		w, l, _ := asked(t)
+		working := w.clock
+		w.report(l.address, coreWorking(working))
+		w.want("newer work", "working", "running", oneRunning)
+
+		// Its suppressed event is not evidence about the question's age.
+		w.clock = w.clock.Add(time.Second)
+		w.hook(l, "s1", "PreToolUse", `,"tool_name":"Bash","agent_id":"child"`)
+		w.want("after a subagent's event", "working", "running", oneRunning)
+
+		w.report(l.address, coreSays("done", w.clock, working, "done"))
+		w.want("done", "turn complete", "done", oneDone)
+		w.view.Epoch++
+		w.observe()
+		w.want("after a resync", "turn complete", "done", oneDone)
+	})
+	t.Run("work and done in one flush", func(t *testing.T) {
+		w, l, at := asked(t)
+		w.report(l.address, coreSays("done", w.clock, at.Add(time.Second), "done"))
+		w.want("done after unseen work", "turn complete", "done", oneDone)
+	})
+	t.Run("work, then an interruption", func(t *testing.T) {
+		w, l, _ := asked(t)
+		working := w.clock
+		w.report(l.address, coreWorking(working))
+		w.report(l.address, coreSays("idle", working.Add(time.Second), working, "idle"))
+		w.want("interrupted", "interrupted", "unknown", oneStopped)
+	})
+}
+
+// Every other hook status is as outdated as a question once Core reports newer
+// work. Reported background tasks still hold the run.
+func TestOwnedRun_NewerCoreWorkOutdatesOtherHookStates(t *testing.T) {
+	for _, tt := range []struct {
+		name, event, extra, end string
+		state                   string
+		owned, window           string
+		sum                     watch.StatusSummary
+	}{
+		{"interrupt, then a completed turn", "Interrupt", "", "done", "idle", "turn complete", "done", oneDone},
+		{"done, then an interruption", "Stop", "", "idle", "idle", "interrupted", "unknown", oneStopped},
+		{"running, then an unseen ending", "UserPromptSubmit", "", "", "idle", "unknown", "unknown", watch.StatusSummary{}},
+		{"background tasks", "Stop", `,"background_tasks_active":true`, "done", "done", "working", "running", oneRunning},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, l := idleRun(t)
+			w.hook(l, "s1", tt.event, tt.extra)
+			working := w.clock.Add(time.Second)
+			w.clock = w.clock.Add(5 * time.Second)
+			w.report(l.address, coreWorking(working))
+			w.report(l.address, coreSays(tt.state, w.clock, working, tt.end))
+			w.want(tt.name, tt.owned, tt.window, tt.sum)
+		})
+	}
+}
+
+func TestOwnedRun_AQuestionAfterCoresLastWorkStillWaits(t *testing.T) {
+	t.Run("work before the question", func(t *testing.T) {
+		w, l := idleRun(t)
+		working := w.clock
+		w.report(l.address, coreWorking(working))
+		w.clock = w.clock.Add(time.Second)
+		w.hook(l, "s1", "PreToolUse", askUser)
+		w.want("question", "waiting for input", "need-input", oneWaiting)
+		w.view.Epoch++
+		w.observe()
+		w.want("after a resync", "waiting for input", "need-input", oneWaiting)
+		// Codex reports done while its question is still open.
+		w.report(l.address, coreSays("done", w.clock.Add(time.Second), working, "done"))
+		w.want("after done", "waiting for input", "need-input", oneWaiting)
+		w.report(l.address, coreSays("idle", w.clock.Add(2*time.Second), working, "done"))
+		w.want("after idle", "waiting for input", "need-input", oneWaiting)
+	})
+	t.Run("work that reaches the daemon after the question", func(t *testing.T) {
+		w, l := idleRun(t)
+		working := w.clock
+		w.clock = w.clock.Add(time.Second)
+		w.hook(l, "s1", "PreToolUse", askUser)
+		w.report(l.address, coreWorking(working))
+		w.want("older work", "waiting for input", "need-input", oneWaiting)
+	})
+}
+
+// The clock can step back further than the turn is old. The question then reads
+// as older than the work that was already running when it was asked, so the
+// daemon's own order keeps it: it had seen that work first.
+func TestOwnedRun_AClockStepAfterTheWorkIsSeenKeepsTheQuestion(t *testing.T) {
+	w, l := idleRun(t)
+	turn := w.clock
+	w.report(l.address, coreWorking(turn))
+	w.want("turn", "working", "running", oneRunning)
+
+	w.clock = turn.Add(-10 * time.Second)
+	w.hook(l, "s1", "PreToolUse", askUser)
+	w.want("question after the step", "waiting for input", "need-input", oneWaiting)
+	w.view.Epoch++
+	w.observe()
+	w.want("after a resync", "waiting for input", "need-input", oneWaiting)
+	w.report(l.address, coreSays("done", turn.Add(time.Second), turn, "done"))
+	w.want("done", "waiting for input", "need-input", oneWaiting)
+
+	// Work that starts after the question still clears it.
+	w.clock = turn.Add(2 * time.Second)
+	w.report(l.address, coreWorking(w.clock))
+	w.want("newer work", "working", "running", oneRunning)
+}
+
+// A change already there when the daemon first sees the terminal was not seen
+// after the question, however the clock has stepped since Core stamped it.
+func TestOwnedRun_AFirstSightingNeverOutdatesAQuestion(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	turn := w.clock
+	w.clock = turn.Add(-10 * time.Second)
+	w.hook(l, "s1", "PreToolUse", askUser)
+	w.report(l.address, coreWorking(turn))
+	w.want("first sighting", "waiting for input", "need-input", oneWaiting)
+
+	// A further change, seen after the question, still clears it.
+	w.clock = turn.Add(2 * time.Second)
+	w.report(l.address, coreWorking(turn.Add(time.Second)))
+	w.want("newer work", "working", "running", oneRunning)
+}
+
+// Known limit: the order needs the daemon to have seen the work. When Core
+// stamps the work, the clock then steps back and the question arrives before the
+// daemon has seen that work, the work reads as newer and hides a real question.
+// This pins the current behavior, which is not the wanted one.
+func TestOwnedRun_KnownLimit_AClockStepBeforeTheWorkIsSeenHidesAQuestion(t *testing.T) {
+	w, l := idleRun(t)
+	stamped := w.clock.Add(time.Second) // Core's time for work not yet published
+	w.clock = stamped.Add(-10 * time.Second)
+	w.hook(l, "s1", "PreToolUse", askUser)
+	w.want("question", "waiting for input", "need-input", oneWaiting)
+	w.report(l.address, coreWorking(stamped))
+	w.want("the unseen work hides it", "working", "running", oneRunning)
+}
+
+// A subagent's question is not answered by newer work of the run: the parent can
+// work on while the child waits. Only an applied main-agent event clears it.
+func TestOwnedRun_ASubagentsQuestionIsNotOutdatedByCoresWork(t *testing.T) {
+	for _, question := range []struct{ event, extra string }{
+		{"PermissionRequest", `,"tool_name":"Bash","agent_id":"child"`},
+		{"PreToolUse", `,"tool_name":"AskUserQuestion","agent_id":"child"`},
+	} {
+		t.Run(question.event, func(t *testing.T) {
+			w, l := idleRun(t)
+			w.hook(l, "s1", "UserPromptSubmit", "") // only the main agent carries the hint
+			w.hook(l, "s1", question.event, question.extra)
+			w.want("question", "waiting for input", "need-input", oneWaiting)
+			// The notification that follows names no agent.
+			w.hook(l, "s1", "Notification", `,"notification_type":"permission_prompt"`)
+
+			working := w.clock.Add(time.Second)
+			w.clock = w.clock.Add(5 * time.Second)
+			w.report(l.address, coreWorking(working))
+			w.want("newer work", "waiting for input", "need-input", oneWaiting)
+			w.report(l.address, coreSays("done", w.clock, working, "done"))
+			w.want("done", "waiting for input", "need-input", oneWaiting)
+			w.hook(l, "s1", "PostToolUse", `,"tool_name":"Bash","agent_id":"child"`)
+			w.want("the subagent's own event", "waiting for input", "need-input", oneWaiting)
+
+			clearing := "PostToolUse"
+			if question.event == "PreToolUse" {
+				// The notification keeps the input tool's source (#2127), so
+				// another tool's result cannot clear the question; its start does.
+				w.hook(l, "s1", clearing, `,"tool_name":"Bash"`)
+				w.want("another tool's result", "waiting for input", "need-input", oneWaiting)
+				clearing = "PreToolUse"
+			}
+
+			w.hook(l, "s1", clearing, `,"tool_name":"Bash"`)
+			w.want("a main-agent event", "turn complete", "done", oneDone)
+
+			// The next question is the main agent's, so newer work outdates it again.
+			w.hook(l, "s1", "PreToolUse", askUser)
+			w.want("main question", "waiting for input", "need-input", oneWaiting)
+			w.clock = w.clock.Add(time.Second)
+			w.report(l.address, coreWorking(w.clock))
+			w.want("newer work over it", "working", "running", oneRunning)
+		})
+	}
+}
+
+// cenci's Claude repair and review workers run `claude -p` behind format-stream,
+// which reports working, then done or error, to Core beside the hooks (#2100).
+func TestOwnedRun_AClaudeBatchWorkerHasOneStatusFromCoreAndHooks(t *testing.T) {
+	for _, tt := range []struct {
+		result, owned, window string
+		sum                   watch.StatusSummary
+	}{
+		{"done", "turn complete", "done", oneDone},
+		{"error", "failed", "failed", watch.StatusSummary{Failed: 1}},
+	} {
+		t.Run(tt.result, func(t *testing.T) {
+			w := newOwnedWorld(t)
+			l := w.launch(42, refinerun.WorkflowCIRepair)
+			started := w.clock
+			w.report(l.address, coreWorking(started))
+			w.want("the formatter's start", "working", "running", oneRunning)
+			w.clock = w.clock.Add(time.Second)
+			for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"} {
+				w.hook(l, "s1", event, `,"tool_name":"Bash"`)
+			}
+			w.want("the hook's stop before the result", "working", "running", oneRunning)
+
+			w.report(l.address, coreSays(tt.result, w.clock.Add(time.Second), started, tt.result))
+			w.want("the result", tt.owned, tt.window, tt.sum)
+			w.hook(l, "s1", "SessionEnd", "")
+			w.want("the session's end", tt.owned, tt.window, tt.sum)
+		})
+	}
+}
+
+// The same order guards the other states: a time the daemon had already seen
+// before the hook event is not newer, whatever the stepped clock says.
+func TestOwnedRun_ABackwardClockStepKeepsALaterHookStateOverSeenWork(t *testing.T) {
+	t.Run("a completed turn over work already seen", func(t *testing.T) {
+		w, l := idleRun(t)
+		turn := w.clock
+		w.report(l.address, coreWorking(turn))
+		w.clock = turn.Add(-10 * time.Second)
+		w.hook(l, "s1", "Stop", "")
+		w.report(l.address, coreSays("idle", turn.Add(time.Second), turn, "idle"))
+		w.want("hook done", "turn complete", "done", oneDone)
+	})
+	t.Run("a prompt over an interrupted idle already seen", func(t *testing.T) {
+		w, l := idleRun(t)
+		idle := w.clock.Add(time.Second)
+		w.report(l.address, coreSays("idle", idle, time.Time{}, "idle"))
+		w.want("interrupted", "interrupted", "unknown", oneStopped)
+		w.clock = idle.Add(-10 * time.Second)
+		w.hook(l, "s1", "UserPromptSubmit", "")
+		w.want("the next prompt", "working", "running", oneRunning)
+	})
+}
+
+func TestOwnedRun_ATiedOrUnstampedReportKeepsTheQuestion(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// later is how far into the millisecond of Core's report the hook event
+		// was applied.
+		later   time.Duration
+		stamped bool
+	}{
+		{"the same instant", 0, true},
+		{"the same millisecond", 400 * time.Microsecond, true},
+		{"no status_ms", 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, l := idleRun(t)
+			var at time.Time
+			if tt.stamped {
+				at = w.clock.Add(time.Second)
+			}
+			w.clock = w.clock.Add(time.Second + tt.later)
+			w.hook(l, "s1", "PreToolUse", askUser)
+			w.report(l.address, coreWorking(at))
+			w.want("tied or unstamped work", "waiting for input", "need-input", oneWaiting)
+			// One millisecond later is newer.
+			w.report(l.address, coreWorking(w.clock.Add(time.Millisecond)))
+			w.want("newer work", "working", "running", oneRunning)
+		})
+	}
+}
+
+// Hook events are never merged by time: each call in one second counts.
+func TestOwnedRun_TwoToolCallsInTheSameSecondAreBothApplied(t *testing.T) {
+	w, l := idleRun(t)
+	w.hook(l, "s1", "PreToolUse", askUser)
+	w.want("first question", "waiting for input", "need-input", oneWaiting)
+	w.hook(l, "s1", "PostToolUse", askUser)
+	w.want("answer", "working", "running", oneRunning)
+	w.hook(l, "s1", "PreToolUse", askUser)
+	w.want("second question", "waiting for input", "need-input", oneWaiting)
+
+	// Core's work of the answered call, stamped in the second question's millisecond.
+	w.report(l.address, coreWorking(w.clock))
+	w.want("tied work", "waiting for input", "need-input", oneWaiting)
+	w.report(l.address, coreWorking(w.clock.Add(time.Millisecond)))
+	w.want("newer work", "working", "running", oneRunning)
+}
+
+func TestOwnedRun_InterruptionIsReportedOnlyWhereTheClientSeparatesIt(t *testing.T) {
+	for _, client := range []struct {
+		app       string
+		separates bool
+	}{{"claude-code", true}, {"claude", true}, {"codex", true}, {"gemini", false}, {"opencode", false}} {
+		for _, end := range []string{"idle", "done", "", "blocked"} {
+			owned, window, sum := "unknown", "unknown", watch.StatusSummary{}
+			switch {
+			case end == "done":
+				owned, window, sum = "turn complete", "done", oneDone
+			case end == "idle" && client.separates:
+				owned, window, sum = "interrupted", "unknown", oneStopped
+			}
+			t.Run(fmt.Sprintf("%s after %q", client.app, end), func(t *testing.T) {
+				w := newOwnedWorld(t)
+				l := w.launch(42, refinerun.WorkflowRefine)
+				w.observe()
+				w.report(l.address, func(t *herdr.ObservedTerminal) {
+					coreSays("idle", w.clock, w.clock.Add(-time.Second), end)(t)
+					// A turn count rises on every exit from working: no proof.
+					t.Status.App, t.Turn = client.app, 1
+				})
+				w.want("idle", owned, window, sum)
+			})
+		}
+	}
+}
+
+func TestOwnedRun_HookAndCoreAgreeOnHowATurnEnded(t *testing.T) {
+	// started is a hook session whose prompt Core then reports as work.
+	started := func(t *testing.T) (*ownedWorld, ownedLaunch, time.Time) {
+		t.Helper()
+		w, l := idleRun(t)
+		w.hook(l, "s1", "UserPromptSubmit", "")
+		working := w.clock.Add(time.Second)
+		w.clock = working
+		w.report(l.address, coreWorking(working))
+		w.clock = w.clock.Add(time.Second)
+		return w, l, working
+	}
+	t.Run("a completed turn of a client that reports idle", func(t *testing.T) {
+		w, l, working := started(t)
+		w.hook(l, "s1", "Stop", "")
+		w.report(l.address, coreSays("idle", w.clock.Add(time.Second), working, "idle"))
+		w.want("hook done", "turn complete", "done", oneDone)
+	})
+	t.Run("an interruption the hooks did not report", func(t *testing.T) {
+		w, l, working := started(t)
+		w.report(l.address, coreSays("idle", w.clock, working, "idle"))
+		w.want("interrupted", "interrupted", "unknown", oneStopped)
+
+		w.clock = w.clock.Add(time.Second)
+		w.hook(l, "s1", "UserPromptSubmit", "")
+		w.want("the next prompt", "working", "running", oneRunning)
+	})
+	t.Run("a prompt in the same millisecond as the idle report", func(t *testing.T) {
+		w, l, working := started(t)
+		w.hook(l, "s1", "UserPromptSubmit", "")
+		w.report(l.address, coreSays("idle", w.clock, working, "idle"))
+		w.want("tied", "working", "running", oneRunning)
+	})
+}
+
+// Codex asks through either of the hooks its plugin registers.
+func TestOwnedRun_ACodexHookQuestionFollowsCoresOrder(t *testing.T) {
+	for _, question := range []struct{ event, extra string }{
+		{"PreToolUse", `,"tool_name":"request_user_input"`},
+		{"PermissionRequest", `,"tool_name":"Bash"`},
+	} {
+		t.Run(question.event+" lost its follow-up", func(t *testing.T) {
+			w, l := idleRunOf(t, "codex")
+			w.hook(l, "s1", question.event, question.extra)
+			if row := w.want("question", "waiting for input", "need-input", oneWaiting); row.Agent != "codex" {
+				t.Fatalf("agent = %q, want a codex run", row.Agent)
+			}
+			working := w.clock.Add(time.Second)
+			w.clock = w.clock.Add(5 * time.Second)
+			w.report(l.address, coreWorking(working))
+			w.want("newer work", "working", "running", oneRunning)
+			w.report(l.address, coreSays("done", w.clock, working, "done"))
+			w.want("done", "turn complete", "done", oneDone)
+		})
+		t.Run(question.event+" after the last work", func(t *testing.T) {
+			w, l := idleRunOf(t, "codex")
+			working := w.clock
+			w.report(l.address, coreWorking(working))
+			w.clock = w.clock.Add(time.Second)
+			w.hook(l, "s1", question.event, question.extra)
+			w.want("question", "waiting for input", "need-input", oneWaiting)
+			// Codex reports done while its question is still open.
+			w.report(l.address, coreSays("done", w.clock.Add(time.Second), working, "done"))
+			w.want("after done", "waiting for input", "need-input", oneWaiting)
+			w.view.Epoch++
+			w.observe()
+			w.want("after a resync", "waiting for input", "need-input", oneWaiting)
+		})
+	}
+}
+
+func TestOwnedRun_ACodexHookTurnEndsAsItDid(t *testing.T) {
+	for _, tt := range []struct {
+		name, hook, state, end string
+		owned, window          string
+		sum                    watch.StatusSummary
+	}{
+		{"interrupt hook", "Interrupt", "idle", "idle", "interrupted", "unknown", oneStopped},
+		{"interruption only Core saw", "", "idle", "idle", "interrupted", "unknown", oneStopped},
+		{"stop hook and Core done", "Stop", "done", "done", "turn complete", "done", oneDone},
+		{"stop hook over an idle report", "Stop", "idle", "idle", "turn complete", "done", oneDone},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, l := idleRunOf(t, "codex")
+			w.hook(l, "s1", "UserPromptSubmit", "")
+			working := w.clock.Add(time.Second)
+			w.clock = working
+			w.report(l.address, coreWorking(working))
+			w.want("turn", "working", "running", oneRunning)
+			w.clock = w.clock.Add(time.Second)
+			if tt.hook != "" {
+				w.hook(l, "s1", tt.hook, "")
+			}
+			w.report(l.address, coreSays(tt.state, w.clock.Add(time.Second), working, tt.end))
+			w.want("ended", tt.owned, tt.window, tt.sum)
+		})
+	}
+}
+
+// A client that sends Core no report (Codex batch, or a Claude batch run that
+// format-stream does not wrap) has its hooks as the only status source.
+func TestOwnedRun_WithoutACoreReportTheStatusIsTheHooks(t *testing.T) {
+	for _, agent := range []string{"claude", "codex"} {
+		t.Run(agent, func(t *testing.T) {
+			w := newOwnedWorld(t)
+			w.client = agent
+			l := w.launch(42, refinerun.WorkflowRefine)
+			w.report(l.address, func(t *herdr.ObservedTerminal) { t.Status, t.Reported = nil, false })
+			w.want("no report", "unknown", "unknown", watch.StatusSummary{})
+			w.hook(l, "s1", "UserPromptSubmit", "")
+			w.want("prompt", "working", "running", oneRunning)
+			w.hook(l, "s1", "PermissionRequest", `,"tool_name":"Bash"`)
+			w.want("question", "waiting for input", "need-input", oneWaiting)
+			w.hook(l, "s1", "PostToolUse", `,"tool_name":"Bash"`)
+			w.want("answer", "working", "running", oneRunning)
+			w.hook(l, "s1", "Stop", "")
+			if row := w.want("turn over", "turn complete", "done", oneDone); row.Agent != agent {
+				t.Errorf("agent = %q, want %q", row.Agent, agent)
+			}
+		})
+	}
+}
+
+func TestOwnedRun_AHelperDoneNeverCompletesItsParentsTurn(t *testing.T) {
+	for _, tt := range []struct {
+		name, state, end string
+		owned, window    string
+		sum              watch.StatusSummary
+	}{
+		{"working parent", "working", "", "working", "running", oneRunning},
+		{"idle parent before any turn", "idle", "", "unknown", "unknown", watch.StatusSummary{}},
+		{"interrupted parent", "idle", "idle", "interrupted", "unknown", oneStopped},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newOwnedWorld(t)
+			l := w.launch(42, refinerun.WorkflowRefine)
+			w.observe()
+			w.report(l.address, func(t *herdr.ObservedTerminal) {
+				coreSays(tt.state, w.clock, time.Time{}, tt.end)(t)
+				t.Records = herdr.Records{"child": {App: "claude-code", State: "done"}}
+			})
+			w.want(tt.name, tt.owned, tt.window, tt.sum)
+		})
+	}
+}
+
+// Dispatch reads a "stopped" row as a dead worker. An interrupted client still
+// sits at its prompt, so its row reads "stopped" only once its process is proven
+// to have finished.
+func TestOwnedRun_AnInterruptedRunReadsStoppedOnlyOnceItsTerminalFinished(t *testing.T) {
+	for source, interrupt := range map[string]func(*ownedWorld, ownedLaunch){
+		"Core idle": func(w *ownedWorld, l ownedLaunch) {
+			w.report(l.address, coreSays("idle", w.clock, w.clock.Add(-time.Second), "idle"))
+		},
+		"hook Interrupt": func(w *ownedWorld, l ownedLaunch) { w.hook(l, "s1", "Interrupt", "") },
+	} {
+		for ended, window := range map[string]string{"finished": "stopped", "lost": "unknown"} {
+			t.Run(source+" then "+ended, func(t *testing.T) {
+				w, l := idleRun(t)
+				interrupt(w, l)
+				w.want("interrupted", "interrupted", "unknown", oneStopped)
+				term := w.core[l.address]
+				term.State = ended
+				w.core[l.address] = term
+				w.report(l.address, func(t *herdr.ObservedTerminal) { t.State = ended })
+				w.want("ended", "interrupted", window, oneStopped)
+				w.view.Epoch++
+				w.observe()
+				w.want("after a resync", "interrupted", window, oneStopped)
+				w.view.Stale = true
+				w.observe()
+				// A hook session gets its own row back meanwhile.
+				if rows := w.ownedRows(); len(rows) != 0 {
+					t.Fatalf("stale view: owned rows = %+v, want none", rows)
+				}
+				w.view.Stale = false
+				w.view.Epoch++
+				w.observe()
+				w.want("after the outage", "interrupted", window, oneStopped)
+			})
+		}
+	}
 }

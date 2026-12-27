@@ -338,6 +338,89 @@ func TestHookHealthGoWritersRecordThroughRealHookCommand(t *testing.T) {
 	}
 }
 
+// TestHookHealthNotificationKind drives the real Claude Notification hook to a
+// live socket: a Notification with no usable kind is still delivered and leaves
+// a malformed-input record; every other event leaves none (#2127).
+func TestHookHealthNotificationKind(t *testing.T) {
+	const notification = `{"hook_event_name":"Notification","session_id":"hh-session"`
+	cases := []struct {
+		name, event, payload, wantType string
+		malformed                      bool
+	}{
+		{"no type", "Notification", notification + `}`, "", true},
+		{"nested type only", "Notification", notification + `,"notification":{"type":"permission_prompt"}}`, "", true},
+		{"non-string type", "Notification", notification + `,"notification_type":5}`, "", true},
+		{"unknown type", "Notification", notification + `,"notification_type":"brand_new_kind"}`, "brand_new_kind", false},
+		{"UserPromptSubmit", "UserPromptSubmit", hookHealthValidPayload, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFleetConfig(t, "")
+			stateHome := t.TempDir()
+			socket, receiver := hookHealthSocketLive(t)
+			hook := newHookHealthHook(t, hookHealthClients[0], tc.event, socket, stateHome)
+
+			hook.requireSilentExitZero(t, hook.run(hookHealthStdin{text: tc.payload}))
+
+			select {
+			case event := <-receiver.Events():
+				if event.EventType != tc.event || event.NotificationType != tc.wantType {
+					t.Errorf("delivered %q with type %q, want %q with type %q", event.EventType, event.NotificationType, tc.event, tc.wantType)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("the event never reached the receiver")
+			}
+			if !tc.malformed {
+				requireOnlyRecords(t, hookHealthStore(t, stateHome), "claude", hookhealth.LastOK)
+				return
+			}
+			requireOnlyRecords(t, hookHealthStore(t, stateHome), "claude", hookhealth.MalformedInput, hookhealth.LastOK)
+			out, _, exit := hookHealthCLI(t, stateHome)
+			if exit != 0 || hookHealthFirstLine(out) != "hook health: current-failure" {
+				t.Errorf("exit %d, output %q, want current-failure", exit, out)
+			}
+			for _, want := range []string{"could not parse", "a Notification had no type"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output %q does not contain %q", out, want)
+				}
+			}
+		})
+	}
+}
+
+func TestHookHealthNotificationWithoutTypeAndListener(t *testing.T) {
+	writeFleetConfig(t, "")
+	stateHome := t.TempDir()
+	hook := newHookHealthHook(t, hookHealthClients[0], "Notification", hookHealthSocketNoListener(t), stateHome)
+
+	hook.requireSilentExitZero(t, hook.run(hookHealthStdin{text: `{"hook_event_name":"Notification","session_id":"hh-session"}`}))
+
+	requireOnlyRecords(t, hookHealthStore(t, stateHome), "claude", hookhealth.MalformedInput, hookhealth.SocketUnavailable)
+}
+
+func TestHookHealthExcludedNotificationLeavesNoRecord(t *testing.T) {
+	writeFleetConfig(t, excludeConfig(t, "/excluded/project"))
+	stateHome := t.TempDir()
+	socket, receiver := hookHealthSocketLive(t)
+	hook := newHookHealthHook(t, hookHealthClients[0], "Notification", socket, stateHome)
+
+	hook.requireSilentExitZero(t, hook.run(hookHealthStdin{text: `{"hook_event_name":"Notification","session_id":"excluded","cwd":"/excluded/project"}`}))
+
+	if store := hookHealthStore(t, stateHome); len(store) != 0 {
+		t.Errorf("store = %v, want no record for an excluded event", store)
+	}
+	// A following visible event arriving first proves the excluded one was never sent.
+	hook.requireSilentExitZero(t, hook.run(hookHealthStdin{text: `{"hook_event_name":"Notification","session_id":"visible","notification_type":"idle_prompt"}`}))
+	select {
+	case event := <-receiver.Events():
+		if event.SessionID != "visible" {
+			t.Errorf("first delivered session = %q, want visible", event.SessionID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the visible event never reached the receiver")
+	}
+}
+
 // TestHookHealthRecordsHoldNoPayloadOrEnvironmentSecrets covers AC3: prompt,
 // tool-argument and transcript-path sentinels in the payload and API-key and
 // token sentinels in the environment never reach the store, and every record

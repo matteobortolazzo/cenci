@@ -166,15 +166,30 @@ The status is the first row that applies:
 |---|---|---|
 | not `bound`, or the start check failed | `unknown` | not published |
 | `lost` or `finished` after `turn complete` or `failed` | unchanged | `done` or `failed` |
+| `finished` after `interrupted` | unchanged | `stopped` |
+| `lost` after `interrupted` | unchanged | `unknown` |
 | `lost` or `finished` while working or waiting | `interrupted` | `stopped` |
 | `lost` or `finished` otherwise | `unknown` | `unknown` |
 | program `failed` | `failed` | `failed` |
 | program or helper `blocked`, or the hook needs input | `waiting for input` | `need-input` |
 | program or helper `working`, or active background tasks | `working` | `running` |
-| hook stopped | `interrupted` | `stopped` |
+| hook stopped | `interrupted` | `unknown` |
 | hook running, program `idle`, `none` or `unknown` | `working` | `running` |
-| program `done`, `idle` after a turn, or hook done | `turn complete` | `done` |
+| program `done`, hook done, or `idle` whose turn ended in `done` | `turn complete` | `done` |
+| `idle` straight after `working`, client `claude-code`, `claude` or `codex` | `interrupted` | `unknown` |
 | anything else, `cleared` included | `unknown` | `unknown` |
+
+In this table, a hook status is one that Core has not outdated (see
+[Order of hook and Core evidence](#order-of-hook-and-core-evidence)).
+
+**An interrupted run does not read `stopped` while it may still run.** Dispatch
+reads a `stopped` row as a dead worker and recovers the ticket (new labels, a
+counted retry). A run seen interrupted while its terminal was live therefore
+publishes `status` `unknown`, also after its terminal is `lost`, and keeps
+`owned_status` `interrupted`. It reads `stopped` once the terminal is
+`finished`. A run whose terminal ends while working or waiting reads `stopped`,
+so a crashed worker is still recovered. `summary.stopped` and the widget's count
+include every `interrupted` run, whatever its row reads.
 
 The order is deliberate where two rows match: a Core `failed` report outranks an
 open hook question, so the run counts in `summary.failed` and not in
@@ -201,6 +216,102 @@ session without a current hint no longer affects the status. A hint never create
 or binds a run. With several linked sessions, a hint can add attention to a bound
 run but not clear another session's wait. An ended run keeps its row across
 resyncs, although it cannot be verified again.
+
+### Order of hook and Core evidence
+
+A client can send hook events while Core also reports on it (#2099). Events are
+never merged or dropped for this. Core's change times only decide whether a
+linked session's hook status still says something about the run.
+
+The observer keeps three facts for each local terminal: when the root state last
+changed (Core's `status_ms`), when work last started (the `status_ms` of the
+latest `working`) and how the last turn ended. It carries them across a `missed`
+snapshot and a new subscription for the same address, `created_ms` and pid, the
+turn ending only while `status_ms` is unchanged. A helper's report changes none
+of them.
+
+A change on Core is newer than a hook status only when both hold:
+
+- its `status_ms` is later than the time the daemon applied the hook event, on
+  the host clock that Core and the daemon share, and
+- the daemon first saw that time after it applied the event.
+
+Neither is enough alone, because the clock can step back and a report can arrive
+late. A tie or a missing time keeps the hook status.
+
+- Newer `working` outdates a hook status: a question, running, stopped and
+  done. A question whose follow-up event was lost therefore clears, and one asked
+  after the last `working` stays.
+- A newer interruption (`idle` straight after `working`) also outdates a running
+  hook status.
+- A subagent's question is not outdated, because the parent can work on while the
+  child waits. The daemon knows a subagent asked from the event's agent id, and
+  remembers it while the session waits, so a later `Notification` without one
+  does not drop it.
+- Active background tasks are not outdated. They still hold the run at `working`.
+
+**Interruption.** Claude Code and Codex report `done` after a completed turn, so
+`idle` straight after `working` is an interruption for `claude-code`, `claude`
+and `codex` only ([observed](status-hook-evidence.md#result-rows)). Any other
+client reads `unknown`. So does `blocked` then `idle`. A linked hook session
+that says done still reads `turn complete`.
+
+**A real question can be hidden.** With no Core `blocked` report, the order
+above still hides an open question in these cases:
+
+- A subagent's question whose events carry no agent id. The daemon cannot tell it
+  from the main agent's, so newer root `working` outdates it. A `Notification`
+  (`permission_prompt`, `agent_needs_input`, `elicitation_dialog`,
+  `elicitation_url_dialog`, `quota_auto_resume_stale`) is not known to carry
+  one: no test or recorded run shows that it does.
+- A Codex question followed by any newer turn. Codex reports `done` with the
+  question unanswered, so the next `working` reads as newer work.
+- Core stamps new work, the clock then steps back, and the question arrives
+  before the daemon has seen that work
+  ([pinned as a known limit](../internal/daemon/herdrowned_test.go)).
+
+Apart from that order, a main-agent hook event can clear a question (below), a
+Core `failed` report outranks it, and a session that expires or a row that is
+removed (a stale view) takes it along.
+
+**A wait can be false.** Core's `done` and `idle` never clear a hook question, so
+an answered question whose follow-up event was lost stays when Core starts no
+newer work. This includes work already present when the daemon first saw the
+terminal, which never outdates a hook status. Such a wait clears only on:
+
+- a newer root `working`,
+- an applied main-agent hook event,
+- the session ending or expiring, or no longer being linked to the terminal, or
+- the terminal ending, after which the run reads `interrupted` (`stopped`).
+
+A single-turn worker can therefore show a false wait until it exits, and counts
+toward the [need-input pause](dispatch-reconcile.md) until then.
+
+A subagent's question has the same list **without** newer `working`. After it is
+answered, the wait lasts until the next applied main-agent event, because the
+subagent's own later events are ignored. That can be the subagent's whole
+remaining runtime, as before #2099. The run counts toward the need-input pickup
+pause meanwhile, and at the default `dispatch.needInputThreshold` of 1 it can stop
+all pickups. A main-agent question asked while that wait is still held inherits
+the subagent mark, so newer root `working` does not clear it either.
+
+Other limits:
+
+- A turn ending the daemon did not see reads `unknown`: a first report of `idle`,
+  a state that changed while Watch was not subscribed, or a daemon restart. Core's
+  turn count does not prove completion, because it rises on every exit from
+  `working`.
+- An older Claude Code or Codex that reports `idle` after completed turns reads
+  `interrupted`, unless its `Stop` hook reports done.
+- The observer publishes after 50 ms of coalescing. What changed within that time
+  before a resync or a dropped connection is lost. The run can then read
+  `unknown`, or keep the hook status it had, an open question included.
+- A hook question can be cleared by a main-agent hook event, even when a
+  subagent raised it (this predates #2099). Any main-agent event that reports
+  activity or the end of a turn does so, except a `PostToolUse` of another tool
+  while the question came from an input tool. A subagent's activity and end
+  events do not clear it. A Core `blocked` report, of the root or a helper, still
+  reads `waiting for input`.
 
 **Kept shell.** When the run's process has ended and Core reopened its tab,
 `Bind` reports `restarted`. The daemon marks the run `keptShell`, publishes no row
@@ -230,8 +341,9 @@ above) from these:
 | Core lifecycle (`Bind`) | whether the verified terminal is still the run's and its process is running | no |
 | Program status | `working`, `blocked`, `idle`, `done`, `failed`, cleared | `blocked` |
 | Helper records | a helper `blocked` or `working`; its `done` is ignored | `blocked` |
-| Turn count | `idle` after a turn reads `turn complete` | no |
-| Hook hint (optional) | a linked, current hook session: needs input, stopped, running, done, background tasks | needs input |
+| Turn ending | what came before `idle`: `done` reads `turn complete`, `working` reads `interrupted` for Claude Code and Codex. Core's turn count is not used | no |
+| Core change times (`status_ms`) | whether Core's work or interruption is newer than a hook status | no |
+| Hook hint (optional) | a linked, current hook session: needs input, stopped, running, done, background tasks | needs input, unless Core has newer work than the main agent's question |
 | Babysit launch-target hold | `escalated` | no |
 | Ticket reader | `workflow complete` | no |
 
@@ -248,6 +360,11 @@ they outlast anything the daemon stops showing. A row the daemon still lists
 also holds its ticket's worktree, unless the run of that same terminal is proven
 exited ([After a proven exit](#degraded-cases-and-recovery)).
 
+The worker slot of a dispatch Core entry is separate from the row. Dispatch hands
+it off only while the run's row reads `done` (`turn complete` or
+`workflow complete`), so a finished worker that reads `interrupted` or `unknown`
+keeps its slot until its run is proven exited.
+
 | Case | What you see | Need-input pause | Worktrees | Recovery |
 |---|---|---|---|---|
 | Stale view | `herdr.stale` is true and owned rows are gone. `owned_incomplete` does not report it | the run stops counting | kept | automatic: Watch resubscribes and verifies again |
@@ -258,7 +375,25 @@ exited ([After a proven exit](#degraded-cases-and-recovery)).
 | `removed` (no terminal at the address) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
 | Missed event (a sequence gap) | the old status until the gap shows; then the view goes stale and rows are gone until the new subscription is verified | the lost change is not counted, and other waiting runs stop counting, until then | kept | automatic: a later event or Core's heartbeat (about 15 seconds on a quiet stream) exposes the gap |
 | No report and no hook hint | no owned row until the next epoch, then `unknown`. `herdr` lists the terminal only if Core names a client for it | not counted | kept | the next epoch, at most five minutes later |
-| Terminal lost, process survives (for example `herdr-core kill`) | a working or waiting run shows `interrupted` (`stopped`); `cenci runs ls` says `unknown` | not counted | kept, `in use (... run on #N; see cenci runs ls)` | end the process (`cenci runs ls` says `exited`), which releases the worktree; `herdr-core rm <address>` only removes the listed terminal |
+| Interrupted, client idle at its prompt | `interrupted`, `status` `unknown` | not counted | kept | resume the client, or end it. The run [holds its ticket](#an-interrupted-run-holds-its-ticket) meanwhile |
+| Terminal lost, process survives (for example `herdr-core kill`) | a working or waiting run shows `interrupted` (`stopped`), an already interrupted one `interrupted` (`unknown`); `cenci runs ls` says `unknown` | not counted | kept, `in use (... run on #N; see cenci runs ls)` | end the process (`cenci runs ls` says `exited`), which releases the worktree; `herdr-core rm <address>` only removes the listed terminal |
+
+#### An interrupted run holds its ticket
+
+A run published as `interrupted` with `status` `unknown` counts as live, so
+reconcile does not recover its ticket. Either of these releases it:
+
+- its terminal is reported `finished`, so the row reads `stopped`, or
+- the ticket has a recorded sandbox launch ID and that launch is dead. This
+  releases the recovery of a `Working` ticket, whatever the row reads. The plan
+  heals read only the row.
+
+After either one, the usual grace period applies, and a dispatch Core entry or
+handoff mark still in the capacity ledger defers recovery until it is freed.
+
+**Residual:** a host launch has no recorded launch ID. If Core leaves its terminal
+`lost`, the run holds its ticket until `herdr-core rm <address>` removes the
+terminal, and the operator sees only `interrupted` (`unknown`).
 
 A `missed` notification is different from a sequence gap: it replaces the
 snapshot in place. The real-Core test recovered a dropped event in about one

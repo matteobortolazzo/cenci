@@ -12,14 +12,16 @@ package main_test
 // `codex exec` -- so "the process exited" is evidence of a one-shot template,
 // not of a fake that always exits. In the sandbox cells `cenci` is the built
 // binary on PATH and `cenci open` runs against the scripted runtime; a thin
-// docker/podman wrapper turns the final attach (`exec -it`, or `exec -i` for a
-// Claude print passthrough) into the fake client, which records the
-// container-side argv.
+// docker/podman wrapper turns the final attach (`exec -it`, `exec -i` for a
+// Claude print passthrough, or a bare `exec` for a Codex `exec` passthrough) into
+// the fake client, which records the container-side argv.
 //
-// Ticket #1604: the built-in Claude workers (host and sandbox) run under `cenci
-// format-stream`, so `cenci` is on PATH in every cell; the fake Claude emits a
-// stream-json `result` line when asked for `--output-format`, and the tests
-// assert the formatter rendered it and the worker exited. Codex keeps its argv.
+// Tickets #1604 and #2101: the built-in Claude and Codex workers (host and
+// sandbox) run under `cenci format-stream`, so `cenci` is on PATH in every cell;
+// the fake Claude emits a stream-json `result` line when asked for
+// `--output-format`, the fake Codex emits `exec --json` events when asked for
+// `--json`, and the tests assert the formatter rendered them and the worker
+// exited.
 //
 // Isolation (watch/docs/test-isolation.md): openTestEnv supplies the isolated
 // HOME/XDG_CONFIG_HOME, the asset fixture, the scripted runtime and a live event
@@ -80,47 +82,44 @@ func (c ciRepairCell) name() string {
 
 // wantClientArgv is the argv the fake client must receive: the host template
 // verbatim, or, in the sandbox, the launcher's permission and model flags
-// followed by the passthrough -- after `exec` for Codex. The Claude cells carry
-// the stream-json flags the formatter reads (#1604); Codex keeps its old argv.
+// followed by the passthrough -- after `exec` for Codex. Each cell carries the
+// flags the formatter reads: stream-json for Claude (#1604), `--json` for Codex
+// (#2101).
 func (c ciRepairCell) wantClientArgv() []string {
 	model := launcher.DefaultModel(c.agent)
 	switch {
 	case c.agent == "claude" && !c.sandbox:
 		return []string{"--print", "--output-format", "stream-json", "--verbose", "--", "/cenci:ci-repair " + ciRepairArg}
 	case c.agent == "codex" && !c.sandbox:
-		return []string{"exec", "$cenci:ci-repair " + ciRepairArg}
+		return []string{"exec", "--json", "$cenci:ci-repair " + ciRepairArg}
 	case c.agent == "claude":
 		return []string{"--dangerously-skip-permissions", "--model", model, "--print", "--output-format", "stream-json", "--verbose", "/cenci:ci-repair " + ciRepairArg}
 	default:
-		return []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", model, "$cenci:ci-repair " + ciRepairArg}
+		return []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", model, "--json", "$cenci:ci-repair " + ciRepairArg}
 	}
 }
 
-// assertFormatterOutput asserts the worker went through (Claude) or around
-// (Codex) the `cenci format-stream` wrapper (#1604): a Claude worker's window
-// command is wrapped, and its output carries the rendered `[result]` line for the
-// client's exit, in the host and the sandbox alike; a Codex worker is unwrapped
-// and renders nothing.
+// assertFormatterOutput asserts the worker went through the `cenci
+// format-stream` wrapper (#1604, #2101): its window command is wrapped for its
+// client, and its output carries the rendered `[result]` line for the client's
+// exit, in the host and the sandbox alike.
 func (c ciRepairCell) assertFormatterOutput(t *testing.T, shellCommand, out string, exit int) {
 	t.Helper()
-	wrapped := strings.Contains(shellCommand, "format-stream")
-	hasResult := strings.Contains(out, "[result]")
-	if c.agent != "claude" {
-		if wrapped || hasResult {
-			t.Errorf("%s: window command wrapped = %v, output has [result] = %v, want neither (Codex keeps its argv)\ncommand: %s\noutput:\n%s", c.name(), wrapped, hasResult, shellCommand, out)
-		}
-		return
+	wantMode, success, failure := "format-stream ", "[result] success", "[result] error_during_execution (error)"
+	if c.agent == "codex" {
+		wantMode += "--agent codex "
+		success, failure = "[result] completed", "[result] failed (error)"
 	}
-	wantMode := "format-stream -- "
 	if c.sandbox {
-		wantMode = "format-stream --sandbox -- "
+		wantMode += "--sandbox "
 	}
+	wantMode += "-- "
 	if !strings.Contains(shellCommand, wantMode) {
 		t.Errorf("%s: window command %q lacks %q", c.name(), shellCommand, wantMode)
 	}
-	want := "[result] success"
+	want := success
 	if exit != 0 {
-		want = "[result] error_during_execution (error)"
+		want = failure
 	}
 	if !strings.Contains(out, want) {
 		t.Errorf("%s: worker output lacks %q (the rendered result); output:\n%s", c.name(), want, out)
@@ -178,7 +177,15 @@ func writeCIRepairFakeTmux(t *testing.T, binDir, ctlDir, logPath string) {
 // adapter probe's `plugin list --json` from pluginList, without recording it.
 func writeCIRepairFakeClients(t *testing.T, binDir, logPath, pluginList string) {
 	t.Helper()
-	finish := `if [ "${FAKE_CLIENT_DENY:-}" = 1 ]; then echo 'permission denied: Bash(git push) was not approved' >&2; exit 1; fi` + "\n" +
+	// Under `--json` (#2101: the built-in Codex workers) the fake reports its turn
+	// as `codex exec --json` events: completed on exit 0, failed otherwise. A
+	// denial stops before any event, like a run that never completed.
+	codexFinish := `if [ "${FAKE_CLIENT_DENY:-}" = 1 ]; then echo 'permission denied: Bash(git push) was not approved' >&2; exit 1; fi` + "\n" +
+		`if [ -n "$streaming" ]; then` + "\n" +
+		`  echo '{"type":"thread.started","thread_id":"t"}'; echo '{"type":"turn.started"}'` + "\n" +
+		`  if [ "${FAKE_CLIENT_EXIT:-0}" = 0 ]; then echo '{"type":"turn.completed"}'` + "\n" +
+		`  else echo '{"type":"turn.failed","error":{"message":"the model request was refused"}}'; fi` + "\n" +
+		"fi\n" +
 		`exit "${FAKE_CLIENT_EXIT:-0}"` + "\n"
 	record := `printf '%s\000' "$#" "$@" >> ` + exectest.ShellQuote(logPath) + "\n"
 	// Under `--output-format` (#1604: the built-in Claude workers stream JSON to
@@ -196,17 +203,20 @@ func writeCIRepairFakeClients(t *testing.T, binDir, logPath, pluginList string) 
 		"[ -n \"$finite\" ] || exec sleep 300\n"+claudeFinish)
 	exectest.WriteExecutable(t, filepath.Join(binDir, "codex"), "#!/bin/sh\n"+
 		`if [ "$1 $2 $3" = "plugin list --json" ]; then cat `+exectest.ShellQuote(pluginList)+"; exit 0; fi\n"+record+
-		"[ \"$1\" = exec ] || exec sleep 300\n"+finish)
+		"[ \"$1\" = exec ] || exec sleep 300\n"+
+		"streaming=\nfor a do [ \"$a\" = --json ] && streaming=1; done\n"+codexFinish)
 }
 
 // writeCIRepairRuntimeWrapper puts a docker/podman wrapper in binDir over the
 // scripted runtime in rtDir: every call goes to the scripted runtime except the
 // final attach, which becomes the fake client named by the agent binary token,
 // receiving exactly the container-side argv that follows it. The attach is
-// `exec -it`, or `exec -i` for a Claude print passthrough (#1604). A bare
-// `exec -i` is not the attach: the host-preferences helper issues a non-attach
+// `exec -it`, `exec -i` for a Claude print passthrough (#1604), or `exec` with
+// neither for a Codex `exec` passthrough (#2101). A bare `exec -i` is not the
+// attach: the host-preferences helper issues a non-attach
 // `exec -i -u dev <container> /bin/sh -c ...`, so the `-i` form must also carry
-// the attach-only `-e DISABLE_UPDATES=1` env.
+// the attach-only `-e DISABLE_UPDATES=1` env. The flagless form is recognised by
+// the Codex binary followed by `exec`.
 func writeCIRepairRuntimeWrapper(t *testing.T, binDir, rtDir string) {
 	t.Helper()
 	callLog := filepath.Join(rtDir, "calls.txt")
@@ -218,6 +228,7 @@ func writeCIRepairRuntimeWrapper(t *testing.T, binDir, rtDir string) {
 			`  case "$2" in`+"\n"+
 			`    -it) attach=1 ;;`+"\n"+
 			`    -i) case " $* " in *' -e DISABLE_UPDATES=1 '*) attach=1 ;; esac ;;`+"\n"+
+			`    *) case " $* " in *' /opt/cenci-agent/current/node_modules/.bin/codex exec '*) attach=1 ;; esac ;;`+"\n"+
 			"  esac\nfi\n"+
 			`if [ -n "$attach" ]; then`+"\n"+
 			`  while [ "$#" -gt 0 ]; do`+"\n"+
@@ -263,7 +274,7 @@ func newCIRepairWorld(t *testing.T, cell ciRepairCell, opts ciRepairWorldOpts) *
 	ciRepairWrite(t, pluginList, adapterLaunchPluginList(!opts.pluginDisabled))
 	writeCIRepairFakeClients(t, w.binDir, w.clientLog, pluginList)
 	// `cenci` is on PATH in every cell: the sandbox template runs `cenci open`,
-	// and the Claude windows run under `cenci format-stream` in both modes (#1604).
+	// and the windows run under `cenci format-stream` in both modes (#1604, #2101).
 	if err := os.Symlink(binaryPath, filepath.Join(w.binDir, "cenci")); err != nil {
 		t.Fatal(err)
 	}
@@ -831,5 +842,40 @@ func TestCIRepairEndedWorkersRetryToCapAttention(t *testing.T) {
 	}
 	if got := w.fields(t).FixAttempts; got != 3 {
 		t.Errorf("FixAttempts at the cap = %d, want 3", got)
+	}
+}
+
+// #2124 (P177): a tmux worker started from a checkout whose origin names another
+// repository receives the supervisor's repository, not the checkout's and not an
+// ambient one.
+func TestCIRepairWorkerReceivesTheSupervisorsRepository(t *testing.T) {
+	w := newCIRepairWorld(t, ciRepairCell{"claude", false}, ciRepairWorldOpts{})
+	for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "https://github.com/other/wrong.git"}} {
+		cmd := exec.Command("git", append([]string{"-C", w.workDir}, args...)...)
+		cmd.Env = w.env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+	}
+	seen := filepath.Join(w.fixtures, "worker-env")
+	exectest.WriteExecutable(t, filepath.Join(w.binDir, "claude"), "#!/bin/sh\n"+
+		`printf '%s %s' "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" > `+exectest.ShellQuote(seen)+"\n"+
+		`echo '{"type":"result","subtype":"success","is_error":false}'`+"\n")
+	w.seedState(t)
+	w.setPanes(t, ciRepairOtherRow)
+
+	if out, code := w.babysitOnce(t, ciRepairSession); code != 0 {
+		t.Fatalf("cenci babysit --once exit = %d; output:\n%s", code, out)
+	}
+	code, out := w.runWorker(t, w.onlyWindowCommand(t), "CENCI_RUN_REPO=ambient/other", "GH_REPO=ambient/other")
+	if code != 0 {
+		t.Fatalf("worker exit = %d; output:\n%s", code, out)
+	}
+	got, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatalf("the worker recorded no environment: %v; output:\n%s", err, out)
+	}
+	if want := ciRepairRepo + " " + ciRepairRepo; string(got) != want {
+		t.Errorf("worker CENCI_RUN_REPO and GH_REPO = %q, want %q", got, want)
 	}
 }

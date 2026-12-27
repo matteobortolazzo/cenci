@@ -14,6 +14,10 @@ package daemon
 // and per host, counting the babysit state directory plus this daemon's own
 // in-flight arms (armReservations).
 //
+// Ticket #2112: the resolved checkout is also held to the host enrollment
+// (armResolveEnrolledRepo), because a sandbox can rewrite the `origin` the
+// container resolution reads.
+//
 // Ticket #1682: a request with an empty pane is bound through the Active
 // refine-run record carrying its launch ID (verifyBabysitLaunch, #1835) and its
 // supervisor is started with `--backend herdr` and no tmux flag. Since #2111 that
@@ -72,14 +76,16 @@ import (
 // refused once its repo has 8 live supervisors or the host has 24. The
 // dispatch default ConcurrencyCap is 3, so 8 per repo leaves more than twice
 // that for dispatched and hand-armed PRs. The per-repo key is the repo the
-// daemon verified against the bound container's `origin` and GitHub's spelling,
-// and hands to the spawned child, which records it in State.Repo and looks
-// nothing up (#2111),
+// daemon verified against the bound container's `origin`, the host enrollment of
+// its checkout and GitHub's spelling, and hands to the spawned child, which
+// records it in State.Repo and looks nothing up (#2111),
 // so an `upstream` remote or a `gh` default cannot move a supervisor to another
-// repo's name. A container that rewrites its `origin` (the accepted gap in
-// watch/docs/tmux.md) can still fill slots under another repo's name and reach
-// the shared host-wide cap. The caps bound resource use; they do not isolate
-// one repo or container from another.
+// repo's name. An enrolled checkout is held to its repository, and a repository
+// enrolled elsewhere is refused (#2112); a container in an unenrolled checkout
+// that rewrites its `origin` (the accepted gap in watch/docs/tmux.md) can still
+// fill slots under another unenrolled repo's name and reach the shared host-wide
+// cap. The caps bound resource use; they do not isolate one repo or container
+// from another.
 const (
 	armBucketBurst       = 5
 	armBucketRefill      = 30 * time.Second
@@ -257,6 +263,36 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 // real container runtime or git.
 var armResolveContainerRepo = hostrepo.ResolveContainer
 
+// armResolveEnrolledRepo is the repo resolution forwarded arm, stop and status
+// requests share: armResolveContainerRepo, whose origin check a sandbox can
+// satisfy by rewriting its own git config, then the host enrollment of the
+// resolved checkout, which it cannot write (#2112). An enrolled checkout is held
+// to its repository, and a repository enrolled elsewhere is refused from an
+// unenrolled one. A checkout is enrolled for a request only when its own path is
+// in an enrolled directory: a sandbox can link a path under its checkout into
+// another's directory. All three refusals wrap hostrepo.ErrNoMatch. A config
+// that leaves the placement unknown is any other error.
+//
+// On failure step is the fixed label of where it failed and dir is "". The error
+// can name host paths and repositories: it never goes into a reply.
+func armResolveEnrolledRepo(ctx context.Context, runtime, container, repo string) (dir, step string, err error) {
+	dir, err = armResolveContainerRepo(ctx, runtime, container, repo)
+	if err != nil {
+		return "", "container resolution", err
+	}
+	placement, err := babysit.PlaceCheckout(dir)
+	if err != nil {
+		return "", "host enrollment", err
+	}
+	otherRepo := placement.Repo != "" && !strings.EqualFold(placement.Repo, repo)
+	enrolledElsewhere := placement.Repo == "" && len(placement.DirsOf(repo)) > 0
+	onlyLinked := placement.Repo != "" && !placement.PathEnrolled
+	if otherRepo || enrolledElsewhere || onlyLinked {
+		return "", "host enrollment", fmt.Errorf("the checkout is not enrolled for the requested repository: %w", hostrepo.ErrNoMatch)
+	}
+	return dir, "", nil
+}
+
 // armCanonicalRepo is the injectable seam over ghCanonicalRepo (#2111): the one
 // `gh` call of a forwarded arm. Tests substitute an identity fake.
 var armCanonicalRepo = ghCanonicalRepo
@@ -271,9 +307,10 @@ var armLiveSupervisors = babysit.LiveSupervisors
 // reports another name for the requested repository: other letter case, or renamed.
 var errArmNotCanonicalRepo = errors.New("the requested repository is not spelled as GitHub reports it")
 
-// armHostRepoFailureReason maps an armResolveContainerRepo or armCanonicalRepo
+// armHostRepoFailureReason maps an armResolveEnrolledRepo or armCanonicalRepo
 // error to its nack reason: a timeout ahead of the step-specific classes, and the
-// probe-failed reason for everything unrecognized. The repo resolution is shared by
+// probe-failed reason for everything unrecognized, an unreadable or ambiguous host
+// enrollment included. The repo resolution is shared by
 // the arm spawn and the babysit stop/status requests (#1390, #1835). ResolveContainer never returns
 // ErrAmbiguous (only hostrepo.Resolve's every-container scan does, and no
 // daemon path calls it); the mapping keeps that class for completeness.
@@ -532,7 +569,10 @@ func (d *Daemon) bindArmLaunch(ctx context.Context, req ipc.ArmRequest) (armPane
 //     ReasonArmLaunchUnverified, so a caller learns nothing about which check
 //     failed. A paneless request replaces steps 2 and 3 with the run record
 //     lookup (bindArmLaunch, #1682).
-//  4. The repo is resolved from that container alone (ResolveContainer).
+//  4. The repo is resolved from that container alone (ResolveContainer), and
+//     the resolved checkout's host enrollment must allow req.Repo
+//     (armResolveEnrolledRepo, #2112), ahead of any gh call, reservation or
+//     record.
 //  5. GitHub must report req.Repo byte for byte (armCanonicalRepo, #2111): state is
 //     keyed on the exact spelling and the child looks none up. A failed or slow
 //     lookup, or any other answer, is refused with nothing written.
@@ -577,7 +617,7 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 		return armRefused(reason)
 	}
 
-	dir, err := armResolveContainerRepo(ctx, bound.runtime, bound.container, req.Repo)
+	dir, _, err := armResolveEnrolledRepo(ctx, bound.runtime, bound.container, req.Repo)
 	if err != nil {
 		reason := armHostRepoFailureReason(err)
 		d.logArmSpawnReject(req, reason, err)
@@ -609,8 +649,8 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	// The record is written before anything is started (#1786), so the arm is
 	// visible to status, and to a second delivery, from the first instant. Only a
 	// fresh record may spawn: the key is the request's repo, already verified
-	// against the bound container's origin, which the child is handed and uses
-	// (arm.ChildEnv, #2111).
+	// against the bound container's origin and the host enrollment (#2112), which
+	// the child is handed and uses (arm.ChildEnv, #2111).
 	arm, err := babysit.RequestForwarded(req.Repo, req.PR, req.LaunchID)
 	if err != nil {
 		release()

@@ -4,12 +4,14 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 )
 
@@ -150,6 +152,61 @@ func TestDaemonStart_AlreadyRunningExitsZeroPIDUnchanged(t *testing.T) {
 	}
 	if !daemon.ProcessAlive(pid) {
 		t.Errorf("the original daemon %d must still be running", pid)
+	}
+}
+
+// TestDaemonStart_PassesNoRepositoryPinToTheCommandsItRuns covers #2135: the
+// daemon outlives the worker that may have started it and can later start a
+// Core, so it drops that worker's repository pin from its own environment before
+// it runs anything. The commands observed are the container runtime calls of the
+// startup `cenci sandbox reap-orphans` pass.
+func TestDaemonStart_PassesNoRepositoryPinToTheCommandsItRuns(t *testing.T) {
+	// PATH holds only the fake runtime, so the script uses shell builtins only.
+	bin, out := t.TempDir(), t.TempDir()
+	record, done := filepath.Join(out, "runtime-env"), filepath.Join(out, "done")
+	exectest.WriteExecutable(t, filepath.Join(bin, "docker"), "#!/bin/sh\n"+
+		"printf '%s %s | %s\\n' \"${CENCI_RUN_REPO-unset}\" \"${GH_REPO-unset}\" \"$*\" >> "+exectest.ShellQuote(record)+"\n"+
+		": > "+exectest.ShellQuote(done)+"\n")
+	t.Setenv("PATH", bin)
+
+	// Nothing of the developer's own: no installed cenci, config, state, tmux
+	// server or Core. The socket directory stays short for a unix socket path.
+	socketDir, err := os.MkdirTemp("", "cenci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	t.Setenv("CENCI_SOCKET_DIR", socketDir)
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "TMUX_TMPDIR"} {
+		t.Setenv(key, t.TempDir())
+	}
+	for _, key := range []string{"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR", "TMUX", "TMUX_PANE", "HC_SESSION", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"} {
+		t.Setenv(key, "")
+	}
+	// Clearing HC_SOCKET would fall back to the real default Core.
+	t.Setenv("HC_SOCKET", filepath.Join(socketDir, "no-core.sock"))
+	t.Setenv("CENCI_RUN_REPO", "acme/widgets")
+	t.Setenv("GH_REPO", "acme/widgets")
+
+	bg := startDaemonBackground(t)
+	waitForFile(t, done, 10*time.Second)
+	if err := bg.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v", err)
+	}
+	select {
+	case <-bg.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not exit after SIGTERM")
+	}
+
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("read the runtime record: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if pins, args, _ := strings.Cut(line, " | "); pins != "unset unset" {
+			t.Errorf("`docker %s` saw CENCI_RUN_REPO and GH_REPO as %q, want %q", args, pins, "unset unset")
+		}
 	}
 }
 

@@ -79,9 +79,13 @@ so the window is named `<pr>-ci-repair` (the numeric identity liveness and windo
 cleanup join on) whatever the branch and check names contain; the prose after it is
 unchanged. The built-in templates are one-shot: Claude print mode (`--print
 --output-format stream-json --verbose`, through `cenci open --` in a sandbox, both wrapped
-in `cenci format-stream`) and `codex exec` (through `cenci open --agent codex --
-exec` in a sandbox, where the launcher puts the Codex flags after `exec`; Codex is not
-wrapped and keeps `docker exec -it`). Host
+in `cenci format-stream`) and `codex exec --json` (#2101). On the host the Codex window
+runs `cenci format-stream --agent codex -- codex exec [--model <m>] --json <prompt>`; in a
+sandbox it runs `cenci format-stream --agent codex --sandbox -- cenci open [--model <m>]
+--agent codex -- exec --json <prompt>`, where the launcher puts the Codex flags after
+`exec` and, because the formatter gives it `/dev/null`, attaches with `docker exec` and
+neither `-i` nor `-t`. On stderr, so straight in the pane, Codex may print a notice that it
+is reading input from stdin; it is harmless for the same reason. Host
 launches keep the user's configured permissions, so a denial ends the run with a
 reported failure. Before dispatching, the supervisor uses the pane inventory above: a
 live `<pr>-ci-repair` or `<pr>-merge-repair` window suppresses the launch and consumes
@@ -111,18 +115,22 @@ A custom `agents.<agent>.workflows.ci-repair` template is used verbatim, never
 rewritten to print or exec mode, so it must itself be finite: a custom worker that keeps
 its pane live suppresses every relaunch for as long as it lives, and nothing kills it.
 The same holds per side for the formatter (#1604): a config file that sets `args` for a
-built-in Claude `ci-repair`, `babysit-review` or `merge-repair` runs that host argv exactly
-as configured, with no `cenci format-stream` prefix and no added flags, and one that sets
-`sandboxArgs` does the same for the sandbox argv. The side the file leaves alone keeps its
-built-in argv and its formatter. Overriding only `command`, `sandboxCommand` or `model`, or
-setting an empty array, keeps both built-in argvs and the formatter. Codex and every other
-workflow are never wrapped.
+built-in Claude `ci-repair`, `babysit-review` or `merge-repair`, or a built-in Codex
+`ci-repair` or `babysit-review`, runs that host argv exactly as configured, with no `cenci
+format-stream` prefix and no added flags, and one that sets `sandboxArgs` does the same for
+the sandbox argv. The side the file leaves alone keeps its built-in argv and its formatter.
+Overriding only `command`, `sandboxCommand` or `model`, or setting an empty array, keeps
+both built-in argvs and the formatter. Every other workflow is never wrapped.
 
 **Worker window lifecycle (`cenci format-stream`, #1604).** `cenci format-stream
-[--sandbox] -- <agent argv>` runs the agent as its child (stdin on `/dev/null`, stdout
+[--sandbox] [--agent claude|codex] -- <agent argv>` runs the agent as its child (stdin on `/dev/null`, stdout
 piped, stderr straight to the pane) and prints each stream line as readable text:
 `[start]`, assistant text, `[tool] <name>: <summary>`, `[tool error]`, `[result]`,
 `[error]`, `[raw]` for a line it cannot read and `[cenci]` for the formatter's own notes.
+With `--agent codex` (#2101) it reads `codex exec --json` events: the result is
+`turn.completed` or `turn.failed` (`[result] completed`, `[result] failed (error)`), and a
+top-level `error` event is only an `[error]` progress line, because Codex also prints one
+for each reconnect attempt before a turn that then succeeds.
 The formatter keeps at most 8 MiB of any one line: past that it prints one
 `[raw] … [truncated]` line, discards the rest up to the next newline and never parses the
 discarded part, so a process that writes a never-ending line cannot exhaust host memory. A
@@ -134,33 +142,55 @@ SIGKILL, then exits itself. A stream that ends without a `result` is stopped the
 and prints `[cenci] run ended without a result (<status>)`. The exit code is 0 for a
 successful `result` and 1 for an error result, a missing result or a start failure; 2 is a
 usage error. Babysit never reads it. With `--sandbox` (set only for the sandbox argv) the
-stop first calls `sandbox.KillLaunch` for the launch recorded in the pane's own
-`@cenci-launch-id`, `@cenci-container` and `@cenci-runtime` options, then signals the host
-`docker exec` client; tags that are missing or invalid print `[cenci] in-container agent
-not stopped: <reason>` and the host child is still stopped. Without `--sandbox` the
-formatter never reads pane options. Because the formatter exits, the tmux window closes:
+stop first calls `sandbox.KillLaunch` for this worker's launch, then signals the host
+`docker exec` client. Inside tmux (`$TMUX` or `$TMUX_PANE` set) the launch is the one
+recorded in the pane's own `@cenci-launch-id`, `@cenci-container` and `@cenci-runtime`
+options; on Herdr Core it comes from the run record (below). A launch that cannot be
+identified prints `[cenci] in-container agent not stopped: <reason>` and the host child is
+still stopped. Without `--sandbox` the formatter reads neither pane options nor the run
+record. Because the formatter exits, the tmux window closes:
 `cenci run` sets no `remain-on-exit`, and the liveness rule above (`pane_dead`, or no
 window) is unchanged. When its stdin is a terminal the formatter also runs `stty -echo`
 for its lifetime and restores the saved state on exit, so keys typed into the window do
-not echo. The sandbox attach for such a launch is `docker exec -i`, not `-it`; see
-`watch/README.md` for the `-i`/`-it` rule.
+not echo. The sandbox attach for such a launch is `docker exec -i` for Claude and `docker
+exec` with neither `-i` nor `-t` for Codex, never `-it`; see `watch/README.md` for the
+rule.
+
+**Cancelling a print worker on Herdr Core (#2105).** A Core terminal has no tmux pane
+tags. When a sandboxed print worker is interrupted, or runs past its `result`, with
+neither `$TMUX` nor `$TMUX_PANE` set:
+
+- The launch ID is `CENCI_RUN_LAUNCH_ID`, which the Herdr launch exported into the
+  terminal. The formatter looks it up with `LookupLaunch` in the host's private run
+  record store, and asks the Core in the record's `socket` about the recorded terminal.
+  A record without one is checked on the Core at `$HC_TERMINAL_SOCKET`, or on the
+  default Core when that is unset; the record's identity check still applies.
+  The ID only selects the record; the verified record names the runtime and container
+  (see [the identity contract](herdr-run-identity.md)).
+- Only a verified run is stopped: `sandbox.KillLaunch` signals the processes carrying that
+  launch ID, a late child included, and leaves every other process in the container alone.
+- A missing, malformed or unverified ID stops no sandbox process and prints one `[cenci]
+  in-container agent not stopped: <reason>` line. A run not yet confirmed counts as
+  unverified. The lookup and the kill share one time bound, and neither blocks the exit.
+- A terminal that is already gone no longer verifies, and the formatter may be killed
+  before it handles the signal. The [launch watchdog](../README.md#refine-and-implement-from-herdr-mobile) stops the agent then.
+- Babysit's tmux workers use their pane tags; its [Core workers](#launch-target-1711) take this path.
 
 **Status reports to Herdr Core (#2100).** When its stdout is a terminal and it runs in a
 Core terminal (`herdr.InTerminal()`), the formatter also writes Core's OSC 7501 report
-with the client name `claude-code`: `working` once the agent has started, `done` at a
-success `result`, and `error` at an error `result`, when the run ends without one (a
+with the client name `claude-code`, or `codex` with `--agent codex`: `working` once the
+agent has started, `done` at a success `result`, and `error` at an error `result`, when the run ends without one (a
 signal before it included) or when the agent cannot start. Each change is reported once,
 at the result rather than at exit, and a report holds no output text. A failed write is
 ignored. The formatter exits no sooner than 500ms after its last report, because Core
 clears the status when the program exits. A tmux window reports nothing, so babysit's own
-windows, which are still tmux, get no status; tracked `cenci run` `ci-repair`,
+windows get no status; tracked `cenci run` `ci-repair`,
 `merge-repair` and `babysit-review` runs on Core do. A side whose config `args` or
 `sandboxArgs` override runs unwrapped gets no report either.
 
 Limits of the batch report:
 
-- Only tracked `cenci run` workers on Core benefit today. Babysit's own workers still run
-  in tmux and report nothing.
+- Only tracked `cenci run` workers on Core benefit today.
 - The 500ms wait can be too short for the daemon. While another owned-run check is in
   flight (bounded at 60s), a success or failure can end as `interrupted` in
   `cenci status`. A start failure may never appear, because a launch that is not yet
@@ -168,10 +198,14 @@ Limits of the batch report:
 - Core clears the status when the terminal exits, so the phone may show the outcome for
   only about half a second.
 - The report write has no timeout, so a stalled terminal could block it.
-- A `result` whose `is_error` is false or absent counts as success, whatever its
+- A Claude `result` whose `is_error` is false or absent counts as success, whatever its
   `subtype`.
-- Run by hand, `format-stream` does not check that the command is Claude: any command on
-  a Core terminal is reported as `claude-code`.
+- Codex exits right after its final event, so a Codex outcome is held only for the 500ms
+  above.
+- A Codex turn that ends with a question, or with background work still running, reports
+  `done`: `turn.completed` is all the stream says about it.
+- Run by hand, `format-stream` does not check which client the command is: any command on
+  a Core terminal is reported as the `--agent` client, `claude-code` by default.
 
 Known risk: Claude Code can emit an early `result` event for each background-task
 notification. The fixed 3s grace starts at the first `result`, so a run that is still
@@ -287,20 +321,27 @@ lock is taken, never inside it.
 
 **Herdr Core entries.** A repair on Herdr Core is an entry with `socket` `herdr-core` and the
 launch ID and repository-scoped window set at admission; `cenci run --reservation <holder-id>`
-launches under it (no supervisor launches on Core until #2046). Its slot is judged from run evidence, never a tmux
+launches under it ([Core launches](#launch-target-1711)). Its slot is judged from run evidence, never a tmux
 inventory: kept while the run is active, starting or unknown, freed once after a proven exit,
 and released when there is no record and Core says no terminal has its name. An unreadable run
-store or a silent Core keeps it. When `cenci run` returns, the slot is released only if it
-ended with an exit code (or never ran) and complete evidence has no run and no terminal. A run
+store or a silent Core keeps it. When `cenci run` returns, its
+[result](#launch-target-1711) settles the slot. A run
 that ended without an exit code (killed or timed out) keeps the slot, because its
 `herdr-core` child may still create the terminal: a confirmed entry with no confirmed run
-record is kept for a 2-minute grace from its confirmation before the rules above apply. The
+record is kept for a 2-minute grace from its confirmation before the rules above apply. A
+launcher that died in the middle of the spawn gets the same grace: a `reserved` entry that
+carries a launch mark, whose launcher is gone and that has no confirmed run record keeps its
+slot for 2 minutes from the mark, and after that only run evidence frees it. A marked entry
+whose launcher lives gets no grace, and nor does an unmarked one. Dispatch and a supervisor's
+Core repairs write the mark before anything is spawned. The
 grace is a heuristic: an orphaned child slower than that can still create a terminal that is
 not counted. A ledger that cannot be read after `cenci run` returns leaves the reservation
 for the next tick. A Core entry is never adopted, and it
 absorbs at most one joined daemon session (matched by terminal address). Reading the evidence
-takes no lock; probing an entry can start Core (`herdr-core get`), from `cenci dispatch
-status` too.
+takes no lock. A run is read through the Core its record stores
+([which Core is read](herdr-run-identity.md#which-core-a-run-is-read-from)); an entry with no
+record is asked of the reader's own Core. Either probe (`herdr-core get`) can start Core,
+from `cenci dispatch status` too.
 
 A refused repair is a **capacity wait**. The supervisor prints `PR #<pr>: <reason>; <kind>
 waits for capacity, no window opened` (the reason is `concurrency cap reached` when the host
@@ -640,8 +681,8 @@ a retry policy). A key whose comment is no longer on the PR at its recorded revi
 launched.
 `comment:` and `review:` keys ride in the launch record only; the worker resolves them from
 GitHub. The built-in template runs Claude in `--print --output-format stream-json --verbose`
-mode under `cenci format-stream` (the window closes when the formatter exits) and Codex
-through `exec`, so the window ends. The launch records the nonce, the launch time, the key set and the PR head it
+mode and Codex in `exec --json` mode, both under `cenci format-stream` (the window closes
+when the formatter exits), so the window ends. The launch records the nonce, the launch time, the key set and the PR head it
 started from (`reviewLaunch.headSha`, used by the head-move hold below) in `reviewLaunch`
 and adds the keys to `launchedFeedbackKeys`; a nonce it supersedes before consumption is
 recorded as consumed, so a late receipt for it is rejected. `cenci run` exit status 3 counts as
@@ -1022,9 +1063,9 @@ such a state.
 Every worker the supervisor launches (`ci-repair`, `merge-repair`, `babysit-review`,
 `babysit-attention`) goes to the **recorded launch target**, resolved once at arm time. A tmux
 target is one session on one server, `State.LaunchSession` on `State.LaunchSocket`, from
-`--session` and `--tmux-socket` or from the arming pane. A Herdr Core target cannot launch
-workers yet. The code is `internal/babysit/launchtarget.go` and `target.go`; the launch itself
-is `runWorkflow` in `babysit.go`.
+`--session` and `--tmux-socket` or from the arming pane. A Herdr Core target is one Core
+endpoint. The code is `internal/babysit/launchtarget.go` and `target.go`; the launch is
+`runWorkflow` in `babysit.go` (tmux) or `launchCore` in `coreworker.go` (Core).
 
 **Backend and arming (#1682).** `State.LaunchBackend` (`launchBackend`) is `tmux` or `herdr`.
 `--backend herdr` records Herdr Core. `--backend tmux`, `--session` or `--tmux-socket` records
@@ -1043,25 +1084,43 @@ sandbox or argv. Core need not be running. An endpoint that cannot be resolved w
 recorded empty and does not fail the arm. A restart reuses a recorded endpoint and resolves an
 empty one again.
 
-**A Core target launches nothing until #2046.** Where it would launch a worker (CI repair,
-merge repair, review, and the attention launches for the CI cap, the merge-repair cap and a
-held branch update) it holds with `Herdr Core worker launches are not available yet`, detail
-`<workflow> was not started`, status `needs-input`. No attempt is spent, no ledger entry or
-wait is added and an attention notice is not marked sent; the rest of the tick runs, so CI,
-feedback and merging keep working. A state that records neither a backend nor a session holds
-the same way with `no launch target recorded; run cenci babysit reset <pr> --backend herdr`.
+**Core launches (#2046).** A Core-armed supervisor starts `ci-repair`, `merge-repair` and
+`babysit-review` with `cenci run <workflow> … --backend herdr --repo <owner/name> --reservation
+<holder-id> --json --unattended`, `HC_SOCKET` set to the recorded endpoint, for at most 3 minutes,
+after its [ledger entry](#capacity-the-shared-worker-limit-1469) and launch mark are written:
 
-`status` and `list` print a separate clear command for each hold. The Core hold gives `cenci
-babysit reset <pr> --session <name> --tmux-socket <path>`, which moves the supervisor to tmux,
-where workers launch. The no-target hold gives the command its reason names, `cenci babysit reset
-<pr> --backend herdr`, which moves it to Core; the tmux flags move it to tmux instead.
+| `cenci run` result | Slot; attempt; next writer |
+|---|---|
+| `launched`, exit 3, killed or timed out | Confirmed; spent; blocked |
+| `active` or `starting` | Released; none; no writer or branch update this tick (wait `another run holds this PR on Herdr Core; no new worker was started`) |
+| Anything else, with a run of this launch ID or unreadable evidence | Confirmed; spent; blocked |
+| The same with a complete read and no such run, or nothing run (no mark, binary not started) | Released; none; the tick fails and backs off |
 
-**After a move from tmux to Core**, no pane is read, so a repair entry of the PR still in the
-capacity ledger, or a ledger that cannot be read, counts as a live worker: automerge holds with
-`branch repair worker still running` (note: `a repair entry of this PR is in the capacity
-ledger, or the ledger cannot be read`), and the review head check waits. A green CI read or a
-cleared conflict still resets the retry counts while an old entry is in the ledger. A
-human-opened `address-review` window has no entry, so a Core-armed supervisor cannot see it.
+**Core liveness.** No pane or reported status (`done` included) is read. A worker is live while the
+ledger holds a repair entry of the PR after the tick's reconcile (tmux leftovers included) or
+cannot be read. It blocks every branch writer and branch update, holds automerge (`branch repair
+worker still running`) and keeps the CI retry episode; a `merge-repair` entry also keeps the
+conflict episode, and a `babysit-review` one defers the review head check. The log says `the
+capacity ledger still holds this PR's <kinds> worker`, or `the capacity ledger cannot be read, so a
+running worker cannot be ruled out`. Limits: a `cenci run` started by hand without `--reservation`
+writes no entry, so it holds no automerge, branch update, retry or conflict episode or other writer;
+only a supervisor launch of the same workflow is refused, while that run is a tracked Core one. A
+human `address-review` window has no entry either. Core dying between the readiness check and the
+launch counts as started and spends an attempt. A CI repair blocked by an entry records the log's words as its wait; a refused launch records `cenci run`'s recovery line as its wait detail.
+
+**Core holds** are raised only when a worker is needed. They set `needs-input`, spend no attempt,
+add no ledger entry or wait, mark no notice sent and let the tick go on. A Core arm drops a leftover `launch target missing` hold.
+- *Outage:* the readiness check on the recorded endpoint (it never starts Core) refuses before
+  admission. Reason `Herdr Core is not available`, detail `<workflow> was not started: <readiness
+  reason>; next: <readiness step>`, clear command `<readiness step>`. The delay doubles up to the
+  ceiling (`PR #<pr>: Herdr Core is not available — next check in ~<m>m (backing off); run cenci
+  babysit wake <pr> to check now.`). Run the step: a later tick launches, with no reset.
+- *No endpoint:* `no Herdr Core endpoint recorded; run cenci babysit reset <pr> --backend herdr`,
+  detail `<workflow> was not started`. Core evidence is not read and Core entries are kept, so a
+  held repair entry reads as a live worker and raises no hold. A state with neither a backend nor
+  a session holds with `no launch target recorded; run cenci babysit reset <pr> --backend herdr`.
+- *Attention:* no `babysit-attention` starts on Core yet (#2125). With an endpoint, the CI-cap,
+  merge-cap and branch-update sites keep their own reason and leave the notice unsent.
 
 **Why it can differ from the enrollment.** Dispatch launches a repo's runs on the session its
 `dispatch.repos[].session` names, on the dedicated `-L cenci` socket (`cenci up` starts both).
@@ -1367,7 +1426,7 @@ Reasons that carry an error keep only its leading clause (the text before the fi
 the rest of an error carries socket and host paths; the full error stays in the host log. A launch
 target hold keeps its own `holdReason`/`holdDetail` and wins in the row; its detail names the host tmux socket, so it is never copied into `waitDetail`. A failed tick at a site that records no reason of its own shows the status word `retrying` as the hold reason.
 
-A PR with merge conflicts and no running merge-repair shows exactly one of these eight, each with
+A PR with merge conflicts and no running merge-repair shows exactly one of these nine, each with
 the detail `merge-repair attempts: <n>/<cap>` (the cap is 3), unless a
 [Core or no-target hold](#launch-target-1711) replaces it:
 
@@ -1381,6 +1440,7 @@ the detail `merge-repair attempts: <n>/<cap>` (the cap is 3), unless a
 | The attempt cap is reached | `merge repair retry cap reached`; status `needs-input`, cleared by `cenci babysit reset <pr>` |
 | Capacity refused the repair | `<reason>; merge-repair waits for capacity`, for example `concurrency cap reached; merge-repair waits for capacity`. A ci-repair or review refusal records the same words with its own kind and no attempts detail |
 | The launch failed | `workflow launch failed (<leading clause>)` |
+| Another run holds the PR on Core | `another run holds this PR on Herdr Core; no new worker was started` |
 
 The local-mode hold, the read failures and the pane inventory failure can also hold a PR with no
 conflict; they then name the attempts only while the PR is conflicting or a conflict episode is in
@@ -1391,8 +1451,9 @@ every tick and at supervisor start, in a fixed order, and `clearCommand` is the 
 
 | Cause (in precedence order) | Clear command |
 |-----------------------------|---------------|
-| `launch target missing`, or the [Core hold](#launch-target-1711) | `cenci babysit reset <pr> --session <name> --tmux-socket <path>` |
-| The [no-target hold](#launch-target-1711) | `cenci babysit reset <pr> --backend herdr` |
+| `launch target missing` | `cenci babysit reset <pr> --session <name> --tmux-socket <path>` |
+| The [Core outage hold](#launch-target-1711) | `<readiness step>` |
+| The [no-endpoint or no-target hold](#launch-target-1711) | `cenci babysit reset <pr> --backend herdr` |
 | Head moved during an untrusted review launch | `cenci babysit resolve <pr> head:<sha>` |
 | Held untrusted discussion or comment keys | `cenci babysit resolve <pr> <key>` (the first key, a discussion first) |
 | Review resolution by an unauthorized actor | `cenci babysit resolve <pr> <key>` |
@@ -1465,11 +1526,30 @@ A request that passes these can still be refused with the generic reason by the 
 
 **Paneless arms (#1682).** A request with an empty pane, for example from a tracked Herdr Core terminal, is admitted only through an `Active` Herdr Core refine-run record carrying its launch ID, and only for that record's repository; the supervisor is started for that same repository (below). The record of a tracked tmux run that omits its pane is refused (#2111), since its supervisor would be started on Core; `stop` and `status` still accept it. A request with a pane is judged by the pane alone. No match (none, ended, unreachable Core), a bad recorded container or runtime, or a tmux run record gets the generic reason, a lookup past the budget `host repo resolution timed out`, and a record of another repository `host repo could not be resolved`, all before any container inspect. The supervisor starts with `--backend herdr` (a paned one with `--backend tmux`). Workers started with `cenci open` have no record and are armed from the host.
 
-**Record before start.** After the rate limit, the pane and launch binding, the repo resolution, the canonical-name check (below) and the supervisor caps (`admit`), the daemon writes the `requested` record (`babysit.RequestForwarded`) before `armStartBabysit`. Its requester is the daemon and its origin is `launch:<sha256 of the launch ID>`, never the ID. The key is the request's repo, already verified against the bound container's `origin` and GitHub's spelling. An unreadable record is refused with no process started and the file untouched; a live confirmed owner is answered `duplicate` and an arm in flight `pending`, and neither starts anything.
+**Enrolled repository (#2112).** A sandbox can write to its checkout, git config included, so what the checkout says about its repository can be redirected. `dispatch.repos[].dir` and `.repo` in the host config cannot, and the daemon (forwarded `arm`, `stop` and `status`) and the host commands (arm, `status` with or without `--require-idle`, `stop`, `reset`, `resolve`, `wake`) both hold a checkout to them on every request:
+
+| Checkout | Repository | Result |
+|----------|------------|--------|
+| Inside an enrolled directory | The enrolled one | Allowed |
+| Inside an enrolled directory | Another one, forwarded request | Refused |
+| Inside an enrolled directory | Host command | Always uses the enrolled repository |
+| Not enrolled | Enrolled at another directory | Refused |
+| Not enrolled | Not enrolled anywhere | Works as before |
+
+- **Matching.** By path only, never through git metadata. The checkout path and its symlink-resolved form are each matched against the enrolled directories, the deepest directory wins and repository names ignore letter case. Worktrees under an enrolled directory, such as `.worktrees/<slug>`, are covered; a second clone or a worktree outside it is refused for that repository. A clone of another repository nested inside an enrolled directory counts as the enclosing repository unless it is enrolled itself. Two different repositories at one directory, or reached by the two path forms, are ambiguous and refused. So is a path whose deepest match exists only where an enrolled link resolves, while another repository's recorded directory holds that path. An entry with no `dir` enrolls its repository nowhere.
+- **Forwarded requests** are checked after the container resolution, which still requires `origin` to name the requested repository. A refusal by the table is `host repo could not be resolved`; a broken config or an ambiguous directory is `host repo resolution failed`. A refused arm makes no `gh` call, record or process.
+- **Host commands** look up the working directory (not `--dir`). In an enrolled checkout they make one `gh repo view <enrolled repository>` call, whose answer supplies the spelling used for state files, so in an enrolled fork they act on the fork. In an unenrolled one they ask `gh repo view` as before and, if that repository is enrolled elsewhere, fail before any state read, signal or write, naming the repository and its directory: run the command there. Inside a sandbox the client reads no enrollment.
+- **Broken config.** A missing file enrolls nothing. A file that exists but cannot be read or parsed, or a `dir` that is not a string or is a relative path, refuses every forwarded request and every host command listed above, `stop` included, until it is fixed; the host error names the file.
+- **Enrolling.** Enroll the primary checkout with `cenci dispatch enroll` and check the repository name it prints: enrollment reads `origin` once. After a GitHub rename, a forwarded request under the new name from the enrolled checkout is refused until the old enrollment is replaced: point `origin` at the new name, run `cenci dispatch unenroll --repo <old name>`, then `cenci dispatch enroll`. Unenrolling removes the whole entry, so restore its settings (`--session` and any others) on the new one. Until the enrollment is replaced, the new name is not protected from unenrolled checkouts.
+- **Links.** Always enroll the real path. An enrollment recorded through a symlink can stop holding its checkout if a sandbox can replace another enrolled directory. A nested enrolled directory reached through a link inside the outer checkout is matched by its recorded path only. A forwarded request needs the container's checkout path itself to be in the enrolled directory: a symlink pointing into it is not enough.
+- **Known gap: an enrolled directory inside, or aliased into, a sandbox mount.** An enrolled directory must not live inside, or be aliased into, a checkout a sandbox mounts. `cenci open` mounts the whole repository around the directory it is run in, and from any directory outside a git repository all of `~/Repos`. Reachable from such a default mount: (a) an enrolled repository nested inside another checkout, enrolled or not: that checkout's sandbox can write everything in it, and when the outer checkout is not enrolled it can also replace the enrolled directory with a symlink; (b) a repository recorded through an alias that points into another checkout: that checkout's sandbox can replace what the alias leads to with a symlink, and one sandbox is enough when the outer checkout is unenrolled; (c) a swapped link inside an enrolled checkout, reached through such an alias, that points at an unenrolled one. A link target that another repository's recorded directory holds is refused as ambiguous. Any other target (an unenrolled directory, or one enrolled only through an alias) counts as the replaced directory's repository: a checkout there is treated as enrolled for it, by forwarded requests and host commands alike.
+- **Rollout and limit.** The daemon applies this only after `cenci` is updated on the host and the daemon restarted (`cenci daemon restart`). Running supervisors and recovery restarts keep their recorded repository. One unenrolled repository can still reach another unenrolled one ("Remaining gaps" in [`tmux.md`](tmux.md)).
+
+**Record before start.** After the rate limit, the pane and launch binding, the repo resolution (the enrollment check included), the canonical-name check (below) and the supervisor caps (`admit`), the daemon writes the `requested` record (`babysit.RequestForwarded`) before `armStartBabysit`. Its requester is the daemon and its origin is `launch:<sha256 of the launch ID>`, never the ID. The key is the request's repo, already verified against the bound container's `origin`, the host enrollment of its checkout and GitHub's spelling. An unreadable record is refused with no process started and the file untouched; a live confirmed owner is answered `duplicate` and an arm in flight `pending`, and neither starts anything.
 
 **Canonical name (#2111).** A state file, its lock and its supervision record are named by the exact repository spelling, and the arming child no longer asks GitHub for it. So after the repo resolution and before `admit`, the daemon runs `gh repo view <requested repo> --json nameWithOwner` on the host and admits the arm only when the answer is byte for byte the requested repository. Otherwise another spelling could start a second supervisor, or give a stopped one a fresh state without its automerge pin and holds. The call runs from `/`, never the container-writable checkout, with `GH_REPO` cleared, inside `armSpawnBudget` and outside the reservation lock. A lookup past the budget is refused with `host repo resolution timed out`, any other `gh` failure or unusable answer with `host repo resolution failed`, and another name (other letter case, or the new name of a renamed repository) with `host repo could not be resolved`. None of them writes a record or starts a process. Forwarded `stop` and `status` and recovery restarts make no such check.
 
-**One spelling per PR (#2111).** `admit` also refuses a (repo, PR) that is live or reserved only under another letter case, with `host repo could not be resolved` and no record or process; the recorded spelling is still admitted. The recovery scan reports the same refusal as `PR is supervised under another spelling of the repository`. A supervisor under an old spelling arises only after the repository is re-cased or renamed on GitHub. `admit` catches the re-case; after a rename the new name is another repository to it, so an arm under the new name is not refused because of the old supervisor. Host `stop`, `status` and `reset` look a supervisor up by the spelling `gh repo view` reports now, so they do not find one recorded under the old one. It ends when its PR is merged or closed. Ending the process its state file records as `pid` is not enough: its supervision record still reads `confirmed`, so the daemon's recovery scan starts it again under the recorded spelling.
+**One spelling per PR (#2111).** `admit` also refuses a (repo, PR) that is live or reserved only under another letter case, with `host repo could not be resolved` and no record or process; the recorded spelling is still admitted. The recovery scan reports the same refusal as `PR is supervised under another spelling of the repository`. A supervisor under an old spelling arises only after the repository is re-cased or renamed on GitHub. `admit` catches the re-case; after a rename the new name is another repository to it, so an arm under the new name is not refused because of the old supervisor. Host `stop`, `status` and `reset` look a supervisor up by the spelling `gh repo view` reports now (in an enrolled checkout, for the enrolled repository), so they do not find one recorded under the old one. It ends when its PR is merged or closed. Ending the process its state file records as `pid` is not enough: its supervision record still reads `confirmed`, so the daemon's recovery scan starts it again under the recorded spelling.
 
 **The child's repository (#2111).** For a pane-bound and a paneless arm alike, the daemon hands its arming child the repository it verified in `CENCI_BABYSIT_ARM_REPO`, beside the record's generation in `CENCI_BABYSIT_ARM_GENERATION`, which marks the child (`ForwardedArm.ChildEnv`). A marked child uses only that repository and runs no `gh repo view`, so an `upstream` remote or a `gh repo set-default` in the container-writable checkout cannot move a host supervisor to another repository. The child reads and unsets both variables before it starts any subprocess (`takeForwardedArmEnv`) and checks the marker first. A marker that is not a positive integer is refused with `the forwarded arm's generation marker is invalid`, and a marked child whose repository is missing or not `owner/name` with `` the forwarded arm names no valid repository; restart the host daemon with `cenci daemon restart` ``. Neither falls back to a lookup, and neither writes anything. A daemon started before #2111 marks its child without naming a repository, so its forwarded arms are refused until it is restarted. The daemon starts the child with no stdout or stderr, so the sandbox does not see the child's reason: the arm ends with `the spawned process exited without taking over the arm`. Restart the host daemon with `cenci daemon restart`, then arm again. A daemon that predates the marker sends neither variable, and its child still looks the repository up until that daemon is restarted. A host arm has no marker and ignores `CENCI_BABYSIT_ARM_REPO`.
 
@@ -1573,3 +1653,4 @@ Anything else is classified as before, and a host arm, whose parent is a shell, 
 - **A babysit state field read at arm time must record a failed read as unknown, never as empty.** `babysit` arming fetches `ClosingIssues` from `gh` and persists the result. An empty list written after a failed read reads as "closes nothing" to a later fail-closed reader such as `ArmedTmuxSupervisor` (`watch/internal/babysit/target.go`), which then lets a launch through. Persist the failure as its own unknown marker (or refuse the arm), have readers hold on unknown, and cover it with a test where the read fails at arm time (#1802).
 - **A new early hold or `break` in a babysit tick must come after the lasting state write it would skip.** A hold that replaces a worker launch (`watch/internal/babysit/tick.go`) placed above the `CIRepairPaused` write left a used-up CI budget unrecorded, so a later `deriveLegacyCIPause` read would have marked the cap notice as sent. Write the state first, then check the hold, and cover it with a test that reads the state back after the held tick (#1682).
 - **Before replacing a lookup with a value passed in, check what normalization the lookup did, and whether state keys or policy depend on it.** The arming child's `gh repo view` also canonicalized the `owner/name` spelling. Babysit state is keyed on the exact spelling (`statePath` in `watch/internal/babysit/state.go`), so a sandbox-chosen letter case after stop and re-arm started fresh state and lost the automerge pin and holds. The canonical-name check in the daemon (`watch/internal/daemon/armrepo.go`) restores that normalization; a plan that only refuses other spellings of live or reserved state misses stopped state and the reverse arm order. Cover it with a re-arm test under another letter case, both with stopped state and in reverse order (#2111).
+- **A supervisor that consumes `cenci run --json` must surface `recovery`, not only `state`.** In `--json` mode an `unknown` result writes nothing to stderr and `Reason` is not serialized, so the `recovery` key is the only explanation. Decoding `state` alone drops it and leaves the held supervisor with no reason. Carry `recovery` into the supervisor's own hold or log line, and test the printed output for an `unknown` run (#2046).

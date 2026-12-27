@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 )
 
 const remoteUsage = `Usage:
@@ -27,6 +29,8 @@ The native CLI handles authentication, eligibility, and pairing output.
 
 // runRemote replaces this process so the native CLI owns terminal IO, signal
 // handling, and exit status. It does not start a shell or change agent permissions.
+// The agent, or a server it starts, can outlive the caller, so it is launched
+// without the caller's repository pin (herdr.WithoutRepoPin).
 func runRemote(args []string) {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, _ = fmt.Fprint(os.Stdout, remoteUsage)
@@ -115,7 +119,7 @@ func runRemote(args []string) {
 		fmt.Fprintf(os.Stderr, "cenci remote: find %s on PATH: %v; install a version supporting remote-control\n", agent, err)
 		os.Exit(1)
 	}
-	if err := syscall.Exec(path, argv, os.Environ()); err != nil {
+	if err := syscall.Exec(path, argv, herdr.WithoutRepoPin(os.Environ())); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci remote: launch %s: %v\n", agent, err)
 		os.Exit(1)
 	}

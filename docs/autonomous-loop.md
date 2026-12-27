@@ -871,10 +871,10 @@ effect with `filters.labelsNone`:
 
 **Pre-launch re-read.** In a real pass, after `Decide` and before capacity admission, label
 edits and the spawn, dispatch re-reads each dispatching ticket's labels, assignees and state,
-and the plan file's fingerprint when the decision has a plan. A ticket that gained a held label,
-is no longer assigned solely to the current user, was closed, or whose plan changed since the
+and the plan file's fingerprint when the decision has a plan. A ticket that gained a held label
+or `Working`, is no longer assigned solely to the current user, was closed, or whose plan changed since the
 pass collected it is skipped for that pass and nothing is claimed. Only those four things are
-re-checked; the repo filter and the other pickup labels are not re-run. The check fails closed: a
+re-checked; the repo filter and the pickup labels other than `Working` are not re-run. The check fails closed: a
 read that fails or times out skips the ticket too, and the next pass tries again. A dry run
 does no re-read.
 
@@ -1174,6 +1174,7 @@ follow the reason after `; `; it never changes the outcome.
 | `skip: pre-launch: issue re-read failed` | The re-read just before launch failed, timed out or returned an unrecognized state, so the ticket is skipped for this pass |
 | `skip: pre-launch: issue closed` | The issue was closed after the pass collected it |
 | `skip: pre-launch: default hold: label "<Label>"` | A held label was added after the pass collected the ticket |
+| `skip: pre-launch: already Working` | The ticket gained `Working` after the pass collected it |
 | `skip: pre-launch: assignees changed` | The assignees are no longer exactly the current user |
 | `skip: pre-launch: plan re-read failed` | The plan file could not be re-read to prove it is unchanged |
 | `skip: pre-launch: plan changed` | The plan file changed after `Decide` approved it |
@@ -1291,15 +1292,12 @@ never switches by itself. See [watch/docs/babysit.md](../watch/docs/babysit.md#l
 **Arming on Herdr Core.** `cenci babysit <pr>` needs no tmux. From a tmux pane, or with
 `--session`, it records tmux; otherwise it records Herdr Core (`--backend herdr|tmux` picks).
 A tracked sandboxed Core terminal with no pane can arm too; one started with `cenci open` has
-no run record and needs a host arm. Until #2046 a Core-armed supervisor watches and merges but
-starts no repair, review or attention worker: it holds as `needs-input` with `Herdr Core worker
-launches are not available yet`. A state with no recorded target holds with `no launch target
-recorded; run cenci babysit reset <pr> --backend herdr`. Each hold has its own clear command in
-`status` and `list`. For the Core hold it is `cenci babysit reset <pr> --session <name>
---tmux-socket <path>`, which moves the supervisor to tmux, where workers launch. For the
-no-target hold it is `cenci babysit reset <pr> --backend herdr`, which moves it to Core. After a
-move from tmux to Core, automerge holds while the capacity ledger has a repair entry for the PR
-or cannot be read.
+no run record and needs a host arm. A Core-armed supervisor starts `ci-repair`, `merge-repair`
+and `babysit-review` on Core, but no `babysit-attention` session yet. An unavailable Core holds it
+as `needs-input` with `Herdr Core is not available`, cleared by the next step the hold names; with
+no recorded endpoint or target it holds until `cenci babysit reset <pr> --backend herdr`.
+Automerge holds while the capacity ledger has a repair entry for the PR or cannot be read. See
+[Launch target](../watch/docs/babysit.md#launch-target-1711).
 
 #### What every supervisor is waiting for
 
@@ -1322,7 +1320,7 @@ stage>) | last tick | next check`, and a `needs-input` row adds `clear: <command
 | `not running` | The recorded process is gone, not this PR's supervisor, or the PR was stopped; the host daemon's recovery scan restarts a lost supervisor only when an eligible supervision record exists (read the `babysit recovery:` line of `cenci status` on the host), a stopped PR stays stopped, and a custom `--state-dir` supervisor is re-armed by hand |
 | `state unreadable` | The state file cannot be read; the other rows still print and the command exits 1 |
 
-A PR with merge conflicts and no running merge-repair shows exactly one of eight hold reasons, in the
+A PR with merge conflicts and no running merge-repair shows exactly one of nine hold reasons, in the
 words the supervisor logs, with `merge-repair attempts: <n>/3`, unless a Herdr Core or
 no-target hold replaces it:
 
@@ -1333,7 +1331,8 @@ no-target hold replaces it:
 - `repair already dispatched or <kind> window <pr>-<kind> is still running, no new window opened`;
 - `merge repair retry cap reached`, which needs `cenci babysit reset <pr>`;
 - `<reason>; merge-repair waits for capacity`, for example `concurrency cap reached`;
-- `workflow launch failed (<what failed>)` when the launch itself fails.
+- `workflow launch failed (<what failed>)` when the launch itself fails;
+- `another run holds this PR on Herdr Core; no new worker was started`.
 
 A tick that ends with no hold clears the reason, so the row shows none rather than a stale one. A
 state written by a supervisor that predates hold reasons shows `not recorded`. A reason carries only

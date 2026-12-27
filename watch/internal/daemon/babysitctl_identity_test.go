@@ -357,25 +357,13 @@ func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 		case <-time.After(5 * time.Second):
 		}
 	})
-	// Linux can expose an empty cmdline just after Start. Publish the
-	// supervisor only once its identity is readable by the real check.
+	// Just after Start, Linux can still show an empty cmdline or this test
+	// binary's own argv. Publish the supervisor only once its identity is
+	// readable by the real check.
 	path := filepath.Join("/proc", strconv.Itoa(s.pid), "cmdline")
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read supervisor stand-in identity: %v", err)
-		}
-		if len(raw) != 0 {
-			if !strings.HasPrefix(string(raw), identity) {
-				t.Fatalf("supervisor stand-in argv = %q, want it to start with %q", raw, identity)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("supervisor stand-in cmdline stayed empty")
-		}
-		time.Sleep(time.Millisecond)
+	read := func() ([]byte, error) { return os.ReadFile(path) }
+	if err := waitSupervisorIdentity(read, identity, 2*time.Second); err != nil {
+		t.Fatal(err)
 	}
 	h.forbidden = append(h.forbidden, strconv.Itoa(s.pid))
 
@@ -397,6 +385,105 @@ func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// waitSupervisorIdentity polls read, a stand-in's command line, until it starts
+// with identity. Any other command line, empty or not, is read again until limit
+// has passed; a read error fails at once.
+func waitSupervisorIdentity(read func() ([]byte, error), identity string, limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for {
+		raw, err := read()
+		if err != nil {
+			return fmt.Errorf("read supervisor stand-in identity: %w", err)
+		}
+		if strings.HasPrefix(string(raw), identity) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("supervisor stand-in argv = %q after %v, want it to start with %q", raw, limit, identity)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestBabysitControlIdentity_SupervisorIdentityWait is the stand-in's start-up
+// wait (#2118) with an injected read, because the race cannot be forced through
+// a real process. Each row lists what successive reads return, the last one
+// repeating.
+func TestBabysitControlIdentity_SupervisorIdentityWait(t *testing.T) {
+	const (
+		identity = "babysit\x007\x00"
+		standIn  = identity + "30\x00"
+		testArgv = "daemon.test\x00-test.testlogfile=/tmp/testlog.txt\x00"
+	)
+	// A success returns at the first matching read, so its limit is the
+	// stand-in's own. A deadline row waits its whole limit, so that one is short.
+	const long, short = 2 * time.Second, 50 * time.Millisecond
+	gone := fmt.Errorf("open /proc/1/cmdline: %w", os.ErrNotExist)
+
+	type reply struct {
+		argv string
+		err  error
+	}
+	for _, tc := range []struct {
+		name    string
+		replies []reply
+		limit   time.Duration
+		// Exactly one of the three outcomes.
+		succeeds, timesOut, readFails bool
+	}{
+		{name: "the test binary's argv, then the identity", replies: []reply{{argv: testArgv}, {argv: standIn}}, limit: long, succeeds: true},
+		{name: "an empty command line, then the identity", replies: []reply{{argv: ""}, {argv: standIn}}, limit: long, succeeds: true},
+		{name: "never the identity: the last argv read is reported", replies: []reply{{argv: "sh\x00-c\x00"}, {argv: testArgv}}, limit: short, timesOut: true},
+		{name: "empty until the deadline", replies: []reply{{argv: ""}}, limit: short, timesOut: true},
+		{name: "a stand-in for PR 77 is not PR 7", replies: []reply{{argv: "babysit\x0077\x0030\x00"}}, limit: short, timesOut: true},
+		{name: "a read error fails at once", replies: []reply{{err: gone}}, limit: long, readFails: true},
+		{name: "a read error after a mismatched argv fails at once", replies: []reply{{argv: testArgv}, {err: gone}}, limit: long, readFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, last := 0, ""
+			read := func() ([]byte, error) {
+				r := tc.replies[min(reads, len(tc.replies)-1)]
+				reads++
+				last = r.argv
+				return []byte(r.argv), r.err
+			}
+
+			start := time.Now()
+			err := waitSupervisorIdentity(read, identity, tc.limit)
+			elapsed := time.Since(start)
+
+			switch {
+			case tc.succeeds:
+				if err != nil {
+					t.Fatalf("wait = %v, want success", err)
+				}
+				if reads != len(tc.replies) {
+					t.Errorf("reads = %d, want %d: the wait ends at the first matching read", reads, len(tc.replies))
+				}
+			case tc.readFails:
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("wait = %v, want the read error %v", err, gone)
+				}
+				if reads != len(tc.replies) {
+					t.Errorf("reads = %d, want %d: a read error is not retried", reads, len(tc.replies))
+				}
+			case tc.timesOut:
+				if err == nil {
+					t.Fatal("wait succeeded, want a failure at the deadline")
+				}
+				if elapsed < tc.limit {
+					t.Errorf("failed after %v, want the wait to last its %v limit", elapsed, tc.limit)
+				}
+				for _, want := range []string{fmt.Sprintf("%q", last), fmt.Sprintf("%q", identity)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("failure %q does not carry %s", err, want)
+					}
+				}
+			}
+		})
+	}
 }
 
 // stateTree is every regular file under the babysit state directory (state
@@ -894,4 +981,115 @@ func TestBabysitControlIdentity_SeamFailureLogsNoHostDetail(t *testing.T) {
 			t.Errorf("%s of an unreadable state: ok=%v reason=%q", kind, r.ok, r.reason)
 		}
 	}
+}
+
+// -- #2112: the host enrollment -------------------------------------------------
+
+// enrolledCheckout gives container a real checkout with originRepo as its origin,
+// resolved by the real hostrepo.ResolveContainer, and supervises o/b's PR 7: the
+// supervisor a redirected request would act on.
+func (h *ctlHarness) enrolledCheckout(t *testing.T, container, originRepo string) (string, *ctlSupervisor) {
+	t.Helper()
+	isolateGitEnv(t)
+	checkout := newOriginCheckout(t, "https://github.com/"+originRepo+".git")
+	useRealResolver(t, container, checkout)
+	h.forbidden = append(h.forbidden, checkout, hostConfigPath(t))
+	return checkout, h.supervise(t, "o/b", "7")
+}
+
+// requireEnrollmentRefusal sends req before the host config exists, which must be
+// acked (the positive control: nothing but the enrollment refuses it), then
+// writes the config and requires both kinds to be refused with want, leaving
+// o/b's supervisor and its files as they were.
+func (h *ctlHarness) requireEnrollmentRefusal(t *testing.T, req ctlRequest, enroll func(), want string, sup *ctlSupervisor) {
+	t.Helper()
+	if r := h.send(t, "status", req); !r.ok {
+		t.Fatalf("status with nothing enrolled: nack %q, want an ack", r.reason)
+	}
+	enroll()
+	before := h.stateTree(t)
+	stops, statuses := h.stopSeam.Load(), h.statusSeam.Load()
+
+	for _, kind := range ctlKindNames {
+		r := h.send(t, kind, req)
+		if r.ok || r.reason != want {
+			t.Errorf("%s: ok=%v reason=%q, want a %q nack", kind, r.ok, r.reason, want)
+		}
+		h.requireUntouched(t, before, r, sup)
+	}
+	if s, st := h.stopSeam.Load(), h.statusSeam.Load(); s != stops || st != statuses {
+		t.Errorf("stop/status seam calls grew by %d/%d, want none", s-stops, st-statuses)
+	}
+}
+
+// TestBabysitControlEnrollment_PaneBoundRefusals is a pane-bound stop and status
+// of o/b from a checkout whose origin names o/b. Every reply and log line is also
+// free of the config path, the checkout and enrolled directories, the enrolled
+// repository's name and the config's content (send).
+func TestBabysitControlEnrollment_PaneBoundRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		enroll func(t *testing.T, checkout, elsewhere string)
+		want   string
+	}{
+		{"rewritten origin in a checkout enrolled as o/a", func(t *testing.T, checkout, _ string) {
+			enrollRepos(t, hostEnrollment{"o/a", checkout})
+		}, ReasonArmHostRepoNotFound},
+		{"unenrolled checkout, repository enrolled elsewhere", func(t *testing.T, _, elsewhere string) {
+			enrollRepos(t, hostEnrollment{"o/b", elsewhere})
+		}, ReasonArmHostRepoNotFound},
+		{"two repositories at one directory", func(t *testing.T, checkout, _ string) {
+			enrollRepos(t, hostEnrollment{"o/a", checkout}, hostEnrollment{"o/b", checkout})
+		}, ReasonArmHostRepoProbeFailed},
+		{"config that is not JSON", func(t *testing.T, _, _ string) {
+			writeHostConfig(t, `{"dispatch": "SECRET-CONFIG-CONTENT`)
+		}, ReasonArmHostRepoProbeFailed},
+		{"config that cannot be read", func(t *testing.T, _, _ string) {
+			if err := os.MkdirAll(hostConfigPath(t), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, ReasonArmHostRepoProbeFailed},
+		{"config with a relative dir", func(t *testing.T, _, _ string) {
+			enrollRepos(t, hostEnrollment{"o/a", "SECRET-relative-dir"})
+		}, ReasonArmHostRepoProbeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCtlHarness(t)
+			checkout, sup := h.enrolledCheckout(t, ctlContainerA, "o/b")
+			elsewhere := t.TempDir()
+			h.forbidden = append(h.forbidden, elsewhere, "o/a", "SECRET")
+			req := ctlRequest{PR: "7", Repo: "o/b", TmuxPane: ctlPaneA, LaunchID: ctlIDA}
+
+			h.requireEnrollmentRefusal(t, req, func() { tc.enroll(t, checkout, elsewhere) }, tc.want, sup)
+		})
+	}
+}
+
+// TestBabysitControlEnrollment_LinkIntoAnEnrolledDirectory is a stop and status
+// from an unenrolled worktree path that links into o/b's enrolled directory: the
+// link is not an enrollment.
+func TestBabysitControlEnrollment_LinkIntoAnEnrolledDirectory(t *testing.T) {
+	h := newCtlHarness(t)
+	enrolledDir, sup := h.enrolledCheckout(t, ctlContainerA, "o/b")
+	link := linkedWorktreePath(t, enrolledDir)
+	useRealResolver(t, ctlContainerA, link)
+	h.forbidden = append(h.forbidden, link)
+	req := ctlRequest{PR: "7", Repo: "o/b", TmuxPane: ctlPaneA, LaunchID: ctlIDA}
+
+	h.requireEnrollmentRefusal(t, req, func() { enrollRepos(t, hostEnrollment{"o/b", enrolledDir}) }, ReasonArmHostRepoNotFound, sup)
+}
+
+// TestBabysitControlEnrollment_PanelessRecordOfAnotherRepository is the same for
+// a paneless request whose Active run record names o/b.
+func TestBabysitControlEnrollment_PanelessRecordOfAnotherRepository(t *testing.T) {
+	h := newCtlHarness(t)
+	run := armCoreRun
+	run.key.Repo = "o/b"
+	var gone atomic.Bool
+	h.d.babysitLaunchLookup = placeRun(t, h.records, &gone, run)
+	checkout, sup := h.enrolledCheckout(t, run.container, "o/b")
+	h.forbidden = append(h.forbidden, "o/a")
+	req := ctlRequest{PR: "7", Repo: "o/b", LaunchID: run.launchID}
+
+	h.requireEnrollmentRefusal(t, req, func() { enrollRepos(t, hostEnrollment{"o/a", checkout}) }, ReasonArmHostRepoNotFound, sup)
 }

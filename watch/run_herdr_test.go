@@ -1014,6 +1014,77 @@ echo '{"address":"t1"}'
 	}
 }
 
+// #2101: a host Codex ci-repair runs under `cenci format-stream`, so it names two
+// executables. Core has its own PATH, so it receives both as absolute paths, and
+// the adapter probe runs the Codex one, never the formatter.
+func TestRunHerdrHostCodexCIRepairResolvesBothCommands(t *testing.T) {
+	for _, tc := range []struct{ name, command string }{
+		{"codex from PATH", ""},
+		{"codex relative to --dir", "./local-codex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			binDir, repo := filepath.Join(dir, "bin"), filepath.Join(dir, "client repo")
+			for _, d := range []string{binDir, repo} {
+				if err := os.Mkdir(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", binDir)
+			t.Setenv("HOME", dir)
+			t.Setenv("CODEX_HOME", "")
+			t.Setenv("CENCI_SANDBOX", "1")
+			t.Setenv("CENCI_ATTENDED", "")
+			writeFakeGit(t, binDir, gitNotARepo)
+			log, probes := filepath.Join(dir, "core-args"), filepath.Join(dir, "probes")
+			t.Setenv("CORE_ARGS", log)
+			t.Setenv("PROBES", probes)
+			exectest.WriteExecutable(t, filepath.Join(binDir, "herdr-core"), `#!/bin/sh
+printf '%s\0' "$@" > "$CORE_ARGS"
+echo '{"address":"t1"}'
+`)
+			exectest.WriteExecutable(t, filepath.Join(binDir, "cenci"), "#!/bin/sh\nexit 0\n")
+			codex, config := filepath.Join(binDir, "codex"), filepath.Join(dir, "absent.json")
+			if tc.command != "" {
+				codex = filepath.Join(repo, "local-codex")
+				config = writeRunConfig(t, `{"agents":{"codex":{"command":"`+tc.command+`"}}}`)
+			}
+			exectest.WriteExecutable(t, codex, `#!/bin/sh
+printf '%s\n' "$*" >> "$PROBES"
+echo '{"installed":[{"pluginId":"cenci@cenci","version":"1","installed":true,"enabled":true}]}'
+`)
+			adapter := filepath.Join(dir, ".codex", "plugins/cache/cenci/cenci/1/skills/ci-repair/codex.md")
+			if err := os.MkdirAll(filepath.Dir(adapter), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(adapter, []byte("procedure"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(binaryPath, "run", "ci-repair", "42", "--backend", "herdr", "--no-sandbox", "--agent", "codex",
+				"--dir", repo, "--config", config)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != "t1\n" {
+				t.Fatalf("run = %v, output %q", err, out)
+			}
+
+			probed, err := os.ReadFile(probes)
+			if err != nil || string(probed) != "plugin list --json\n" {
+				t.Errorf("codex calls = %q (%v), want exactly the adapter probe", probed, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
+			want := []string{filepath.Join(binDir, "cenci"), "format-stream", "--agent", "codex", "--", codex, "exec", "--json", "$cenci:ci-repair 42"}
+			if len(got) < len(want) || !slices.Equal(got[len(got)-len(want):], want) {
+				t.Errorf("Core argv = %q, want it to end with %q", got, want)
+			}
+		})
+	}
+}
+
 const (
 	coreHolder  = "0123456789abcdef01234567"
 	otherHolder = "89abcdef0123456789abcdef"
@@ -1178,12 +1249,186 @@ func TestRunHerdrReservationIsRefusedOutsideATrackedCoreLaunch(t *testing.T) {
 	}
 }
 
+// logOrigin puts a git in the world that records every origin lookup, then runs
+// onRead, else the real git. It returns the recorded lookups.
+func (w *refineWorld) logOrigin(onRead string) func() string {
+	w.t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	log := filepath.Join(w.ctlDir, "origin-reads")
+	w.install("git", "#!/bin/sh\ncase \"$*\" in *'remote get-url'*) echo read >> @LOG@; "+onRead+" ;; esac\nexec "+
+		exectest.ShellQuote(git)+" \"$@\"\n", log)
+	return func() string {
+		data, err := os.ReadFile(log)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			w.t.Fatal(err)
+		}
+		return string(data)
+	}
+}
+
+// #2124: --repo names the run, whatever the checkout's origin says.
+func TestRunHerdrRepoFlagNamesTheRunWhateverOriginSays(t *testing.T) {
+	for _, tc := range []struct{ name, origin, onRead string }{
+		{"another repository", "https://github.com/team/other.git", ":"},
+		{"missing origin", "", ":"},
+		{"unreadable origin", "https://github.com/team/other.git", "kill -9 $$"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", formOrdinary)
+			w.workflow = "ci-repair"
+			repo := remoteControlRepo(t, "target", tc.origin)
+			reads := w.logOrigin(tc.onRead)
+
+			res, run := w.refineJSON(repo, "7", "--repo", "acme/widgets")
+
+			requireRefine(t, res, run, "launched", 0)
+			name := w.terminalName(7)
+			if res.Repo != "acme/widgets" || res.Terminal.Name != name {
+				t.Errorf("result repo %q, terminal %q; want acme/widgets and %s", res.Repo, res.Terminal.Name, name)
+			}
+			if records := w.recordsText(); !strings.Contains(records, `"acme/widgets"`) || strings.Contains(records, "team/other") {
+				t.Errorf("records = %s, want the named repository", records)
+			}
+			argv := w.launchedArgv()
+			for _, want := range []string{"cenci=" + name, widgetsLabel, "CENCI_RUN_REPO=acme/widgets", "GH_REPO=acme/widgets"} {
+				if !strings.Contains(argv, want) {
+					t.Errorf("herdr-core argv = %q, want %q", argv, want)
+				}
+			}
+			if got := reads(); got != "" {
+				t.Errorf("origin reads = %q, want none", got)
+			}
+		})
+	}
+}
+
+// #2124: with --repo no launch step reads origin, whatever decides it: the
+// tracking decision, the Remote Control check or the board label.
+func TestRunHerdrRepoFlagReadsNoOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, backend string
+		args          []string
+	}{
+		{"tracked ci-repair", "herdr", []string{"ci-repair", "7"}},
+		{"untracked babysit-attention", "herdr", []string{"babysit-attention", "7"}},
+		{"refine --remote-control", "herdr", []string{"refine", "7", "--remote-control"}},
+		{"refine --remote-control on tmux", "tmux", []string{"refine", "7", "--remote-control", "--session", refineSession}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, tc.backend)
+			repo := w.repo("other", "team/other")
+			reads := w.logOrigin(":")
+
+			res := execCenci(t, w.env, append(append([]string{"run"}, tc.args...), "--repo", "acme/widgets", "--dir", repo)...)
+
+			if res.code != 0 {
+				t.Fatalf("run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+			}
+			if got := reads(); got != "" {
+				t.Errorf("origin reads = %q, want none", got)
+			}
+			if tc.backend == "tmux" {
+				calls := w.newWindowCalls()
+				if len(calls) != 1 || !strings.Contains(strings.Join(calls[0], " "), "CENCI_RUN_REPO=acme/widgets GH_REPO=acme/widgets") {
+					t.Errorf("new-window calls = %q, want one carrying the repository", calls)
+				}
+				return
+			}
+			if runs := herdrRunCalls(w); len(runs) != 1 || !slices.Contains(runs[0], widgetsLabel) {
+				t.Errorf("herdr-core run calls = %q, want one labelled with the named repository", runs)
+			}
+		})
+	}
+}
+
+// #2124: a malformed or empty --repo is a usage error that echoes nothing.
+func TestRunMalformedRepoFlagIsAUsageError(t *testing.T) {
+	for _, value := range []string{"", "zzsecret", "zzsecret/widgets/extra", "-zzsecret/widgets", "zzsecret/..", "zz secret/widgets", "zzsecret/widgets\nx"} {
+		t.Run(strconv.Quote(value), func(t *testing.T) {
+			w := newRefineWorld(t, "herdr")
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := execCenci(t, w.env, "run", "ci-repair", "7", "--repo="+value, "--dir", repo)
+
+			requireOneLineUsageError(t, res.stderr, res.code, w.backendCalls(), "--repo")
+			if res.stdout != "" || strings.Contains(res.stderr, "secret") {
+				t.Errorf("stdout %q, stderr %q; want no output and no echoed value", res.stdout, res.stderr)
+			}
+			w.requireNoRecords()
+		})
+	}
+}
+
+// #2124: the record stores the cleaned Core endpoint, and the launch and the
+// duplicate-name probe go to it. An endpoint that does not resolve stays empty
+// and nothing is pinned.
+func TestRunHerdrRecordsTheCoreEndpointAndPinsTheLaunch(t *testing.T) {
+	for _, tc := range []struct{ name, socket, stored, child string }{
+		{"unclean", "/tmp/cenci-core/./run//core.sock", "/tmp/cenci-core/run/core.sock", "/tmp/cenci-core/run/core.sock"},
+		{"relative", "relative/core.sock", "", "relative/core.sock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", formOrdinary)
+			w.workflow = "ci-repair"
+			w.install("herdr-core", strings.Replace(refineFakeHerdrCore, "#!/bin/sh\n",
+				"#!/bin/sh\necho \"$1 ${HC_SOCKET-unset}\" >> @CTL@/core-sockets\n", 1), w.coreLog)
+			w.env = append(w.env, "HC_SOCKET="+tc.socket)
+			repo := w.repo("widgets", "acme/widgets")
+			sockets := func() []string {
+				data, err := os.ReadFile(filepath.Join(w.ctlDir, "core-sockets"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+			}
+
+			res, run := w.refineJSON(repo, "7")
+
+			requireRefine(t, res, run, "launched", 0)
+			if records := w.recordsText(); !strings.Contains(records, `"socket":"`+tc.stored+`"`) {
+				t.Errorf("records = %s, want socket %q", records, tc.stored)
+			}
+			// The launch, then Confirm's read of the terminal.
+			if got, want := sockets(), []string{"--json " + tc.child, "get " + tc.child}; !slices.Equal(got, want) {
+				t.Errorf("herdr-core calls and HC_SOCKET = %q, want %q", got, want)
+			}
+
+			// Another run of the same repository number finds its name held by a live
+			// terminal no record tracks.
+			taken := filepath.Join(w.fakeDir, "term.9")
+			if err := os.MkdirAll(taken, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(taken, "name"), []byte(w.terminalName(8)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := len(sockets())
+
+			refused := w.refine(repo, "8")
+
+			if refused.code != 1 || !strings.Contains(refused.stderr, "already used by a live Herdr Core terminal") {
+				t.Fatalf("refused launch = exit %d, stderr %q", refused.code, refused.stderr)
+			}
+			if got, want := sockets()[before:], []string{"--json " + tc.child, "get " + tc.child}; !slices.Equal(got, want) {
+				t.Errorf("refused launch's herdr-core calls and HC_SOCKET = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // P75: each PR workflow reports one result object in every state.
+//
+// #2124: the record keeps the Core endpoint and no state prints it.
 func TestRunHerdrJSONReportsEveryPRWorkflow(t *testing.T) {
+	const socket = "/tmp/cenci-core/core.sock"
 	for _, workflow := range []string{"ci-repair", "merge-repair", "babysit-review"} {
 		t.Run(workflow, func(t *testing.T) {
 			w := newFormWorld(t, "herdr", formOrdinary)
 			w.workflow = workflow
+			w.env = append(w.env, "HC_SOCKET="+socket)
 			repo := w.repo("widgets", "acme/widgets")
 			w.ctl("hold-launch")
 			t.Cleanup(func() { w.clearCtl("hold-launch") })
@@ -1198,12 +1443,19 @@ func TestRunHerdrJSONReportsEveryPRWorkflow(t *testing.T) {
 				if res.Runner != workflow || res.Workflow != workflow {
 					t.Errorf("%s result = %+v, want runner and workflow %q", state, res, workflow)
 				}
+				if res.Terminal.Socket != "" || !strings.Contains(w.recordsText(), `"socket":"`+socket+`"`) {
+					t.Errorf("%s terminal socket = %q, want it empty while the record stores %s", state, res.Terminal.Socket, socket)
+				}
 			}
 			step("starting", 0)
 			w.clearCtl("hold-launch")
 			select {
 			case run := <-done:
-				requireRefine(t, decodeRefineResult(t, run), run, "launched", 0)
+				res := decodeRefineResult(t, run)
+				requireRefine(t, res, run, "launched", 0)
+				if res.Terminal.Socket != "" {
+					t.Errorf("launched terminal socket = %q, want it empty", res.Terminal.Socket)
+				}
 			case <-time.After(30 * time.Second):
 				t.Fatal("the launching call never finished")
 			}

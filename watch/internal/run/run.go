@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
@@ -42,7 +44,37 @@ const (
 	// pipeline.Unattended() ignores it.
 	StopQuestionsEnv       = "CENCI_STOP_QUESTIONS"
 	StopQuestionsPaneValue = "pane"
+
+	// RunRepoEnvName and GHRepoEnvName are the two variables a launch that was
+	// given a repository (Opts.Repo) hands its worker, both holding that value:
+	// cenci's own, and the one gh uses where a procedure names no repository
+	// (#2124).
+	RunRepoEnvName = herdr.RunRepoEnvName
+	GHRepoEnvName  = herdr.GHRepoEnvName
 )
+
+// repoValuePattern is the shape of Opts.Repo. It accepts nothing the run record
+// store would refuse, and every character it accepts is safe unquoted in a shell.
+var repoValuePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$`)
+
+// ParseRepo reads a GitHub repository written <owner>/<name>. Neither part may be
+// `.` or `..` or start with `-`, which gh would read as a flag. ok is false for
+// any other value, the empty one included.
+func ParseRepo(value string) (repo ticketstate.Repo, ok bool) {
+	if !repoValuePattern.MatchString(value) {
+		return ticketstate.Repo{}, false
+	}
+	owner, name, _ := strings.Cut(value, "/")
+	for _, part := range []string{owner, name} {
+		if part == "." || part == ".." || strings.HasPrefix(part, "-") {
+			return ticketstate.Repo{}, false
+		}
+	}
+	return ticketstate.Repo{Owner: owner, Name: name}, true
+}
+
+// errRepoValue refuses a malformed Opts.Repo. It never echoes the value.
+var errRepoValue = errors.New("the repository must be a GitHub repository written <owner>/<name>")
 
 // Controller is the small consumer-side tmux interface the launcher needs.
 // *tmux.ExecClient satisfies it structurally (SetWindowOption already exists;
@@ -95,6 +127,13 @@ type Opts struct {
 	// TmuxSocket is the tmux server socket every launch call targets (#1431);
 	// empty resolves one with tmux.ResolveSocket.
 	TmuxSocket string
+	// Repo is `--repo`: the GitHub repository (<owner>/<name>, see ParseRepo) the
+	// run belongs to. When set, no launch step reads the checkout's origin remote,
+	// not even to compare: the run record, the session and terminal names and the
+	// board label use this value, and the worker receives it as CENCI_RUN_REPO and
+	// GH_REPO (#2124). Empty keeps the origin lookups. babysit sets it; a
+	// malformed value refuses the launch.
+	Repo       string
 	Slug       string // --slug
 	ConfigPath string // --config
 	DryRun     bool   // --dry-run
@@ -131,10 +170,11 @@ type Opts struct {
 	// `--remote-control=<name>` flag, so the Claude app lists it: `<owner>/<repo>
 	// #<ticket>` for refine, `<owner>/<repo> #<ticket> implement` for implement.
 	// Only `cenci run` sets it; dispatch and babysit never do. Run refuses an
-	// unsupported combination with ErrRemoteControlUnsupported, and a missing GitHub
-	// origin with a plain error, both before anything is spawned. A Remote Control
-	// implement launch also pins CENCI_ATTENDED=1 (tmux prefix, Herdr pin `1`), so
-	// the session asks its planning questions and stops for plan review.
+	// unsupported combination with ErrRemoteControlUnsupported and, without Repo, a
+	// missing GitHub origin with a plain error, both before anything is spawned. A
+	// Remote Control implement launch also pins CENCI_ATTENDED=1 (tmux prefix,
+	// Herdr pin `1`), so the session asks its planning questions and stops for plan
+	// review.
 	RemoteControl bool
 
 	// UseConfigRemoteControl (#1703, #1704) lets the host run config's
@@ -259,7 +299,8 @@ func Run(opts Opts, ctrl Controller) error {
 // RunResult is Run that also returns what a tracked launch found or did (#1659).
 // Only a real (not dry-run) Remote Control run on either backend, or a real Herdr
 // Core launch of a trackable workflow (#1800: one of the five refinerun workflows, a
-// positive-integer first word of the ticket, a GitHub origin, and a host launch or a
+// positive-integer first word of the ticket, a repository from Opts.Repo or a GitHub
+// origin, and a host launch or a
 // sandbox launch with the built-in sandboxCommand), reserves, looks up or reuses a
 // run, and only it fills the result; every other call returns the zero
 // RemoteResult, whose state is StateUnknown. err is a launch failure: a result
@@ -283,6 +324,24 @@ func RunResult(opts Opts, ctrl Controller) (RemoteResult, error) {
 	var result RemoteResult
 	err := run(opts, ctrl, &result)
 	return result, err
+}
+
+// lookLauncher resolves command as the terminal will: a relative path is read
+// from the launch directory, because the terminal runs it after its cd.
+func lookLauncher(command, dir string) (string, error) {
+	lookup := command
+	if strings.ContainsRune(lookup, filepath.Separator) && !filepath.IsAbs(lookup) {
+		abs, err := filepath.Abs(filepath.Join(strings.TrimSpace(dir), lookup))
+		if err != nil {
+			return "", err
+		}
+		lookup = abs
+	}
+	path, err := exec.LookPath(lookup)
+	if err != nil {
+		return "", fmt.Errorf("launcher %q unavailable: %w", command, err)
+	}
+	return path, nil
 }
 
 func run(opts Opts, ctrl Controller, result *RemoteResult) error {
@@ -309,6 +368,10 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	if err := checkAgentEnabled(agent); err != nil {
 		return err
 	}
+	named, repoNamed := ParseRepo(opts.Repo)
+	if opts.Repo != "" && !repoNamed {
+		return errRepoValue
+	}
 
 	// Resolve sandbox: explicit flag wins, else config default, else sandbox
 	// (the container is the mandatory runtime — #98). --no-sandbox opts out.
@@ -329,6 +392,11 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	request, err := resolveRemoteControl(opts, cfg, agent, sandbox)
 	if err != nil {
 		return err
+	}
+	// A named repository stands where a read origin would, so the board labels
+	// never read origin either.
+	if repoNamed {
+		request.identity.Repo, request.originRead, request.github = named, true, true
 	}
 	remote, remoteName := request.identity, request.identity.Name
 
@@ -360,25 +428,27 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 			return errors.New("a tracked fleet launch requires the built-in sandbox workflow")
 		}
 	}
+	// agentAt is the argv element that names the host agent: the first, or the one
+	// after the formatter's `--` on a wrapped host Codex launch (#2101), which
+	// then names two executables, the formatter and Codex.
+	agentAt := 0
+	if !sandbox && agent == setupdefaults.AgentCodex && cfg.Agents[agent].Workflows[opts.Workflow].streamHost {
+		agentAt = slices.Index(argv, "--") + 1
+	}
 	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
-		command := argv[0]
-		if strings.ContainsRune(command, filepath.Separator) && !filepath.IsAbs(command) {
-			// Relative command paths are resolved after the terminal's cd.
-			command, err = filepath.Abs(filepath.Join(strings.TrimSpace(opts.Dir), command))
+		// Compact leaves one index when the first element is the agent itself.
+		for _, i := range slices.Compact([]int{0, agentAt}) {
+			path, err := lookLauncher(argv[i], opts.Dir)
 			if err != nil {
 				return err
 			}
-		}
-		path, err := exec.LookPath(command)
-		if err != nil {
-			return fmt.Errorf("launcher %q unavailable: %w", argv[0], err)
-		}
-		if opts.Backend == "herdr" {
-			// The long-running Core has its own PATH. Launch the same executable
-			// the caller selected and that the host adapter probe inspects.
-			argv[0], err = filepath.Abs(path)
-			if err != nil {
-				return err
+			if opts.Backend == "herdr" {
+				// The long-running Core has its own PATH. Launch the same executable
+				// the caller selected and that the host adapter probe inspects.
+				argv[i], err = filepath.Abs(path)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -392,7 +462,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	var hostProfile string
 	if !sandbox && agent == setupdefaults.AgentCodex && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
-			hostProfile, err = opts.hostCodexProfile(argv[0], adapter)
+			hostProfile, err = opts.hostCodexProfile(argv[agentAt], adapter)
 			if err != nil {
 				return err
 			}
@@ -496,6 +566,12 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	// after the cd and, on a real launch, after the launch-ID assignment. A refine
 	// launch and an implement launch without Remote Control stay unpinned, and
 	// Unattended never reaches this branch with a Remote Control request.
+	//
+	// A named repository's two assignments go on first, so the attended pin stays
+	// ahead of them, directly after the cd. ParseRepo's characters need no quoting.
+	if repoNamed {
+		shellCommand = RunRepoEnvName + "=" + opts.Repo + " " + GHRepoEnvName + "=" + opts.Repo + " " + shellCommand
+	}
 	if opts.Unattended {
 		prefix := "CENCI_ATTENDED=0 "
 		if opts.StopQuestionsPane {
@@ -676,8 +752,8 @@ func withOriginDetail(fixed error, detail string) error {
 const remoteControlOriginTimeout = 10 * time.Second
 
 // remoteRefusal is why a launch cannot request Remote Control: an unsupported
-// combination (detail names the part, the ticket text is never echoed) or a
-// repository whose GitHub origin cannot be read (origin). The zero value is no
+// combination (detail names the part, the ticket text is never echoed) or, without
+// Opts.Repo, a repository whose GitHub origin cannot be read (origin). The zero value is no
 // refusal. One check serves both requests: --remote-control turns a refusal into
 // an error, remoteControl.refine or remoteControl.implement turns it into a
 // `remote-control: off:` line.
@@ -721,7 +797,7 @@ type remoteRequest struct {
 	tracked remoteIdentity
 
 	// A Herdr launch can reuse the same local git read for board labels,
-	// including a failed read that declined a soft request.
+	// including a failed read that declined a soft request. Opts.Repo counts as read.
 	originRead bool
 	github     bool
 }
@@ -799,7 +875,7 @@ func herdrRequiredError(workflow string) error {
 		return fmt.Errorf("%w: --json reports refine, implement, ci-repair, merge-repair and babysit-review runs only", ErrRemoteControlRequired)
 	}
 	return fmt.Errorf("%w: this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, "+
-		"a GitHub origin remote, and the host or the built-in sandboxCommand)", ErrRemoteControlRequired)
+		"--repo or a GitHub origin remote, and the host or the built-in sandboxCommand)", ErrRemoteControlRequired)
 }
 
 // requiredError is ErrRemoteControlRequired on tmux, with what the caller can do
@@ -832,9 +908,10 @@ func (r remoteRequest) dryRunSource(opts Opts) string {
 // checkRemoteControl checks that the launch is a supported Remote Control
 // combination and returns the issue it works on: the session name
 // `<owner>/<repo> #<ticket>` (plus ` implement` for an implement launch, #1704),
-// the resolved GitHub repository, the issue number, the launch directory and the
-// workflow (#1659). An unsupported combination or a repository whose GitHub origin
-// cannot be read is a refusal. Nothing has been spawned either way.
+// the GitHub repository (Opts.Repo, else the resolved origin), the issue number,
+// the launch directory and the workflow (#1659). An unsupported combination or,
+// without Opts.Repo, a repository whose GitHub origin cannot be read is a
+// refusal. Nothing has been spawned either way.
 func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, remoteRefusal) {
 	unsupported := func(detail string) (remoteIdentity, remoteRefusal) {
 		return remoteIdentity{}, remoteRefusal{detail: detail}
@@ -869,10 +946,15 @@ func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent stri
 	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
 	defer cancel()
 	var id ticketstate.Identity
-	if opts.Backend == "herdr" {
+	repo, named := ParseRepo(opts.Repo)
+	switch {
+	case named:
+		// The caller named the repository: origin is never read (#2124).
+		id.Repo = repo
+	case opts.Backend == "herdr":
 		id, r.github, err = ticketstate.ResolveLaunch(ctx, dir)
 		r.originRead = true
-	} else {
+	default:
 		id, err = (&ticketstate.Resolver{}).Resolve(ctx, dir)
 	}
 	if err != nil {
@@ -925,14 +1007,16 @@ func trackedWorkflow(wf string) bool {
 // herdrTracked resolves the run a Herdr Core launch reserves before it spawns
 // (#1800). A Remote Control launch reserves its own identity. Any other launch is
 // tracked when its workflow is one the run store keys, the first word of ticket is a
-// positive integer, its origin is GitHub, and it runs on the host or in a sandbox
+// positive integer, it has a repository (Opts.Repo, else a GitHub origin), and it
+// runs on the host or in a sandbox
 // whose command is the built-in one (the container of a custom command is not the
 // one the placement resolver names). Everything else keeps today's unreserved
 // launch, and so does a repository whose lack of a GitHub origin git confirmed. An
 // origin whose absence is not confirmed (git did not answer, a git location override
 // is set, several origin URLs) fails the launch, a dry run included, because
 // guessing "untracked" there could launch a duplicate of a run that is live.
-// The origin read is recorded for the board labels, so it happens once.
+// The origin read is recorded for the board labels, so it happens once. With
+// Opts.Repo there is none.
 func (r *remoteRequest) herdrTracked(opts Opts, cfg FileConfig, agent string, sandbox bool, ticket string) (remoteIdentity, bool, error) {
 	if r.identity.Name != "" {
 		return r.identity, true, nil
@@ -946,17 +1030,21 @@ func (r *remoteRequest) herdrTracked(opts Opts, cfg FileConfig, agent string, sa
 	if err != nil {
 		return remoteIdentity{}, false, fmt.Errorf("resolving Herdr working directory: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
-	defer cancel()
-	id, github, err := ticketstate.ResolveLaunch(ctx, dir)
-	r.originRead, r.github = true, err == nil && github
-	switch {
-	case errors.Is(err, ticketstate.ErrOriginUnreadable):
-		return remoteIdentity{}, false, withOriginDetail(errTrackingOrigin, ticketstate.FailureDetail(err))
-	case err != nil || !github:
-		return remoteIdentity{}, false, nil
+	repo, named := ParseRepo(opts.Repo)
+	if !named {
+		ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
+		defer cancel()
+		id, github, err := ticketstate.ResolveLaunch(ctx, dir)
+		r.originRead, r.github = true, err == nil && github
+		switch {
+		case errors.Is(err, ticketstate.ErrOriginUnreadable):
+			return remoteIdentity{}, false, withOriginDetail(errTrackingOrigin, ticketstate.FailureDetail(err))
+		case err != nil || !github:
+			return remoteIdentity{}, false, nil
+		}
+		repo = id.Repo
 	}
-	return remoteIdentity{Repo: id.Repo, Issue: issue, Dir: dir, Workflow: opts.Workflow, Agent: agent, Host: !sandbox}, true, nil
+	return remoteIdentity{Repo: repo, Issue: issue, Dir: dir, Workflow: opts.Workflow, Agent: agent, Host: !sandbox}, true, nil
 }
 
 // leadingTicketNumber returns the first word of ticket, as written, when it is a

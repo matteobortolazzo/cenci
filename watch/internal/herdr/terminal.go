@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -82,6 +83,55 @@ func ClearInheritedTmux() {
 		return
 	}
 	for _, key := range []string{"TMUX", "TMUX_PANE", "CENCI_TMUX_SOCKET"} {
+		_ = os.Unsetenv(key)
+	}
+}
+
+// RunRepoEnvName and GHRepoEnvName make up the repository pin: the two variables
+// `cenci run --repo` hands a worker, both holding <owner>/<name> (#2124).
+const (
+	RunRepoEnvName = "CENCI_RUN_REPO"
+	GHRepoEnvName  = "GH_REPO"
+)
+
+// repoPinKeys is the one rule for which variables to drop so that a long-lived
+// process started from a worker does not keep its repository pin (#2135), given
+// the current values of the two. CENCI_RUN_REPO always goes. GH_REPO goes with it
+// only when it holds the same non-empty value, so one the user set to anything
+// else stays. The rule is repeated outside Go in internal/run's Core launch script
+// and in herdr.mjs and open.sh under flow/skills/orchestrate/scripts/.
+func repoPinKeys(runRepo, ghRepo string) []string {
+	if runRepo != "" && ghRepo == runRepo {
+		return []string{RunRepoEnvName, GHRepoEnvName}
+	}
+	return []string{RunRepoEnvName}
+}
+
+// EnvValue returns the last value of key in env (os/exec's own duplicate rule),
+// or "" when env does not hold it.
+func EnvValue(env []string, key string) string {
+	value := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, key+"="); ok {
+			value = v
+		}
+	}
+	return value
+}
+
+// WithoutRepoPin returns a copy of env without the repository pin, leaving env
+// unchanged.
+func WithoutRepoPin(env []string) []string {
+	drop := repoPinKeys(EnvValue(env, RunRepoEnvName), EnvValue(env, GHRepoEnvName))
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		key, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(drop, key)
+	})
+}
+
+// ClearRepoPin removes the repository pin from this process's environment.
+func ClearRepoPin() {
+	for _, key := range repoPinKeys(os.Getenv(RunRepoEnvName), os.Getenv(GHRepoEnvName)) {
 		_ = os.Unsetenv(key)
 	}
 }

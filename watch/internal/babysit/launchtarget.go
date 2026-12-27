@@ -17,10 +17,17 @@ import (
 // have a start directory.
 type launchTarget struct{ backend, session, socket, endpoint, dir string }
 
-// record stores t on s, which clears the other backend's fields.
+// record stores t on s, which clears the other backend's fields. A Core target
+// also drops the hold a missing tmux target left (#2046), whose recovery command
+// names tmux.
 func (t launchTarget) record(s *State) {
 	s.LaunchBackend, s.LaunchEndpoint = t.backend, t.endpoint
 	s.LaunchSession, s.LaunchSocket, s.LaunchDir = t.session, t.socket, t.dir
+	if t.backend != refinerun.BackendHerdr || s.HoldReason != reasonLaunchTargetMissing {
+		return
+	}
+	clearTargetHold(s)
+	dropTargetWait(s)
 }
 
 // resolveLaunchTarget is the arm rule (#975, #1682). `--backend herdr` is Herdr

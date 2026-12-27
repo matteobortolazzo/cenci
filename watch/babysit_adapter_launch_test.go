@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -369,11 +370,12 @@ func TestBabysitAdapterLaunch_InstalledPluginSpawnsCiRepairWindow(t *testing.T) 
 	if !strings.HasPrefix(shellCommand, "cd ") || !strings.Contains(shellCommand, w.workDir) {
 		t.Errorf("window command %q does not start in the recorded --dir %q", shellCommand, w.workDir)
 	}
-	// #1455: the finite host template is `codex exec`, and the argument leads
-	// with the PR number.
-	argv := exectest.ShellArgv(t, shellCommand, "codex")
-	if len(argv) != 3 || argv[0] != "codex" || argv[1] != "exec" || !strings.HasPrefix(argv[2], "$cenci:ci-repair "+adapterLaunchPR+" PR #"+adapterLaunchPR+" (") {
-		t.Errorf("window argv = %q, want [codex, exec, \"$cenci:ci-repair 42 PR #42 (...\"]", argv)
+	// #1455, #2101: the finite host template is `codex exec --json` under the
+	// formatter, and the argument leads with the PR number.
+	argv := exectest.ShellArgv(t, shellCommand, "cenci")
+	wantHead := []string{"cenci", "format-stream", "--agent", "codex", "--", "codex", "exec", "--json"}
+	if len(argv) != len(wantHead)+1 || !slices.Equal(argv[:len(wantHead)], wantHead) || !strings.HasPrefix(argv[len(wantHead)], "$cenci:ci-repair "+adapterLaunchPR+" PR #"+adapterLaunchPR+" (") {
+		t.Errorf("window argv = %q, want %q followed by \"$cenci:ci-repair 42 PR #42 (...\"", argv, wantHead)
 	}
 
 	// Fake codex logs one "$*" line per call.

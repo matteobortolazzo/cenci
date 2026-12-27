@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -67,7 +69,31 @@ var testBinaryPath = os.Args[0]
 // and so does the helper child below, so the one-read, zero-wait override is
 // installed first, before the helper branches, and a child that skips the
 // restore exits anyway.
+//
+// #2122: before anything else, the helper branches included, the binary drops
+// the caller's Core terminal and session variables, pins HC_SOCKET to a missing
+// socket and makes the launch seam fail, so a test that forgets stubRunFn
+// launches nothing. It also pins CENCI_SOCKET_DIR to the hermetic state directory
+// (not in the helper processes, the chain reconcile helper included, which take
+// their parent's), so no pass reads a running daemon's snapshot.
 func TestMain(m *testing.M) {
+	for _, name := range clearedCoreEnv {
+		if err := os.Unsetenv(name); err != nil {
+			fmt.Fprintf(os.Stderr, "clearing %s: %v\n", name, err)
+			os.Exit(1)
+		}
+	}
+	if err := os.Setenv("HC_SOCKET", missingCoreSocket); err != nil {
+		fmt.Fprintf(os.Stderr, "setting HC_SOCKET: %v\n", err)
+		os.Exit(1)
+	}
+	runFn = func(run.Opts, run.Controller) error { return errRunNotStubbed }
+	// #2140: the Core launch seam fails the same way; coretarget_test.go installs
+	// the real launcher over its own fakes.
+	coreRunFn = func(run.Opts, run.Controller) (run.RemoteResult, error) {
+		return run.RemoteResult{}, errRunNotStubbed
+	}
+
 	restoreCheckSettle := babysit.SetCheckSettleForTest(1, 0)
 	containerSessionProbeFn = func() (int, error) { return 0, nil }
 	memoryProbeFn = func([]RepoConfig, io.Writer) map[string]RepoMemory { return map[string]RepoMemory{} }
@@ -128,6 +154,12 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "setting XDG_STATE_HOME: %v\n", err)
 		os.Exit(1)
 	}
+	if os.Getenv(chainReconcileConfigEnv) == "" {
+		if err := os.Setenv("CENCI_SOCKET_DIR", stateDir); err != nil {
+			fmt.Fprintf(os.Stderr, "setting CENCI_SOCKET_DIR: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	capacityLedgerFn = func() capacityLedger {
 		return capacity.NewLedger(filepath.Join(stateDir, "ledger"), capacity.Options{})
 	}
@@ -136,6 +168,7 @@ func TestMain(m *testing.M) {
 	// #2053: no test reaches a real run store, Herdr Core or daemon through the
 	// Core release and close seams; core_capacity_test.go installs its own.
 	coreRunsFn = func() coreRuns { return unreadCoreRuns{} }
+	coreStoreFn = func() run.RunStore { return refinerun.New(filepath.Join(stateDir, "refine-runs"), refinerun.Options{}) }
 	coreSnapshotFn = func() (*watch.StateSnapshot, error) { return nil, errCoreNotRead }
 	coreInventoryFn = func([]capacity.Entry) (capacity.SocketInventory, error) {
 		return capacity.SocketInventory{}, errCoreNotRead
@@ -153,6 +186,94 @@ func TestMain(m *testing.M) {
 	restoreCheckSettle()
 	_ = os.RemoveAll(stateDir)
 	os.Exit(code)
+}
+
+// -- isolation from the caller's Core and clients (#2122) ----------------------
+
+// clearedCoreEnv are the variables TestMain unsets so no test reaches the
+// caller's own Herdr terminal or session.
+var clearedCoreEnv = []string{"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SESSION", "CENCI_HERDR_TERMINAL", "CENCI_HERDR_SCOPE"}
+
+// missingCoreSocket is where TestMain pins HC_SOCKET. It is pinned, not cleared:
+// with it and HC_SESSION unset, herdr.Endpoint falls back to the real `default`
+// session.
+const missingCoreSocket = "/nonexistent/cenci-dispatch-tests/core.sock"
+
+var errRunNotStubbed = errors.New("dispatch tests launch nothing by default: install a launch stub with stubRunFn")
+
+const coreEnvChildEnv = "CENCI_TEST_CORE_ENV_CHILD"
+
+// The test binary re-execs itself with every Core variable set, and the child
+// checks what its own TestMain left of them.
+func TestMain_IsolatesTheCallersHerdrCore(t *testing.T) {
+	if os.Getenv(coreEnvChildEnv) != "" {
+		endpoint := herdr.Endpoint()
+		if !filepath.IsAbs(endpoint) {
+			t.Errorf("Core endpoint = %q, want an absolute path", endpoint)
+		}
+		if _, err := os.Lstat(endpoint); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Core endpoint %q exists or cannot be checked (%v), want a missing path", endpoint, err)
+		}
+		if dir := os.Getenv("CENCI_SOCKET_DIR"); dir == "" || dir == "ambient" {
+			t.Errorf("CENCI_SOCKET_DIR = %q, want the test binary's own directory", dir)
+		}
+		for _, name := range clearedCoreEnv {
+			if v, set := os.LookupEnv(name); set {
+				t.Errorf("%s = %q, want it unset", name, v)
+			}
+		}
+		return
+	}
+	live := filepath.Join(t.TempDir(), "core.sock")
+	if err := os.WriteFile(live, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(testBinaryPath, "-test.run=^TestMain_IsolatesTheCallersHerdrCore$", "-test.v")
+	cmd.Env = append(os.Environ(), coreEnvChildEnv+"=1", "HC_SOCKET="+live, "CENCI_SOCKET_DIR=ambient")
+	for _, name := range clearedCoreEnv {
+		cmd.Env = append(cmd.Env, name+"=ambient")
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestMain_IsolatesTheCallersHerdrCore") {
+		t.Errorf("child = %v, want its checks to run and pass:\n%s", err, out)
+	}
+}
+
+func TestMain_ALaunchWithoutAStubFailsAndCreatesNoWindow(t *testing.T) {
+	useLedger(t)
+	cfg := testConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/r", Dir: t.TempDir(), Session: "work"}}
+	ctrl := &sessionProbeController{t: t, live: map[string]bool{"work": true}}
+
+	_, err := applyDispatch(cfg, dispatchableDeps(time.Now()), ctrl, &fakeMutator{}, false, io.Discard)
+
+	if err == nil || !strings.Contains(err.Error(), "stubRunFn") {
+		t.Errorf("applyDispatch error = %v, want one naming the missing stub (stubRunFn)", err)
+	}
+	if len(ctrl.windowSockets) != 0 {
+		t.Errorf("windows created on %q, want none", ctrl.windowSockets)
+	}
+}
+
+// launcherTools are the programs a real launch could start or reach.
+var launcherTools = []string{"tmux", "herdr-core", "docker", "podman", "claude", "codex", "cenci"}
+
+// emptyPATH replaces PATH with an empty directory, for a test that runs the real
+// launcher outside a dry run.
+func emptyPATH(t *testing.T) {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+	requireNoLauncherTool(t)
+}
+
+// requireNoLauncherTool fails the test when PATH still resolves a launcher tool.
+func requireNoLauncherTool(t *testing.T) {
+	t.Helper()
+	for _, name := range launcherTools {
+		if p, err := exec.LookPath(name); err == nil {
+			t.Fatalf("%s resolves to %s; the test could start it", name, p)
+		}
+	}
 }
 
 var errCoreNotRead = errors.New("the run store and Herdr Core are not read in tests")

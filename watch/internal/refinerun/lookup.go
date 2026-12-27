@@ -32,13 +32,18 @@ type Seams struct {
 	// RunningContainers lists a runtime's running containers
 	// (sandbox.RunningContainerNames).
 	RunningContainers func(ctx context.Context, runtime string) ([]string, error)
-	// Herdr probes a Herdr Core address or terminal name (herdr.Probe). Only
-	// legacy (schema 1 and 2) records and the name probe of a dead reserver use
-	// it; a schema 3 run is read through Terminal.
+	// Herdr probes a Herdr Core address or terminal name on the ambient Core
+	// (herdr.Probe). Only legacy (schema 1 and 2) records, the name probe of a
+	// dead reserver and the capacity inventory's name probe use it, and only when
+	// no endpoint is recorded or given; HerdrAt serves the others. A schema 3 run
+	// is read through Terminal or TerminalAt.
 	Herdr func(ctx context.Context, target string) herdr.Result
-	// Terminal makes one Core get of a terminal address and returns its Core-owned
-	// identity (herdr.Inspect). It is the only Core read of a schema 3 Herdr
-	// classification, and of Confirm's evidence.
+	// HerdrAt is Herdr pinned to the Core listening at socket (herdr.ProbeAt).
+	HerdrAt func(ctx context.Context, socket, target string) herdr.Result
+	// Terminal makes one Core get of a terminal address on the ambient Core and
+	// returns its Core-owned identity (herdr.Inspect). It is the only Core read of
+	// a schema 3 Herdr classification, and of Confirm's evidence, for a record that
+	// stores no endpoint; TerminalAt serves a record that stores one.
 	Terminal func(ctx context.Context, target string) (herdr.Terminal, herdr.Result)
 	// HostProcess reads one host process: its start identity and the Core instance
 	// derived from its parent. The defaults are the Linux and Darwin readers.
@@ -55,11 +60,12 @@ type Seams struct {
 	// NewGeneration mints a reservation's private generation
 	// (sandbox.NewLaunchID: 32 hex characters from crypto/rand).
 	NewGeneration func() (string, error)
-	// Endpoint resolves the Herdr Core socket Stop reads and kills through,
-	// once per stop (herdr.Endpoint).
+	// Endpoint resolves the Herdr Core socket Stop reads and kills through when
+	// the record stores none, once per stop (herdr.Endpoint).
 	Endpoint func() string
 	// TerminalAt is Terminal pinned to the Core listening at socket
-	// (herdr.InspectAt): Stop's only Core read.
+	// (herdr.InspectAt): the Core read of a record that stores an endpoint, and
+	// Stop's only Core read.
 	TerminalAt func(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result)
 	// Kill ends the Core terminal at address on the Core listening at socket
 	// (herdr.Kill).
@@ -84,6 +90,9 @@ func (s Seams) withDefaults() Seams {
 	}
 	if s.Herdr == nil {
 		s.Herdr = herdr.Probe
+	}
+	if s.HerdrAt == nil {
+		s.HerdrAt = herdr.ProbeAt
 	}
 	if s.Terminal == nil {
 		s.Terminal = herdr.Inspect
@@ -153,6 +162,24 @@ func readLaunchEnv(pid int, start, launchID string) (carries, gone bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// probeHerdr probes target on the Core a record stores (socket), or on the
+// ambient Core when it stores none.
+func (s *Store) probeHerdr(ctx context.Context, socket, target string) herdr.Result {
+	if socket == "" {
+		return s.seams.Herdr(ctx, target)
+	}
+	return s.seams.HerdrAt(ctx, socket, target)
+}
+
+// terminal is the Core get of address on the Core a record stores (socket), or on
+// the ambient Core when it stores none.
+func (s *Store) terminal(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result) {
+	if socket == "" {
+		return s.seams.Terminal(ctx, address)
+	}
+	return s.seams.TerminalAt(ctx, socket, address)
 }
 
 // reasonChanged is the Unknown reason when the record changed between the
@@ -285,7 +312,7 @@ func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
 	}
 	procs := s.launchAlive(ctx, rec)
 	if rec.Backend == BackendHerdr {
-		return classifyHerdr(s.seams.Herdr(ctx, rec.Address), procs)
+		return classifyHerdr(s.probeHerdr(ctx, rec.Socket, rec.Address), procs)
 	}
 	return s.classifyTmux(rec, procs)
 }
@@ -332,8 +359,9 @@ func (r Result) FinishedUnproven() bool {
 	return r.State == Unknown && (r.Reason == reasonFinishedUnproven || r.Reason == reasonFinishedProcs)
 }
 
-// classifyVerified judges a schema 3 confirmed Herdr run with ONE Core get (the
-// Terminal seam) and the host and launch-process evidence recorded at Confirm.
+// classifyVerified judges a schema 3 confirmed Herdr run with ONE Core get on the
+// record's Core (terminal) and the host and launch-process evidence recorded at
+// Confirm.
 // A run is Active only when every piece matches (herdr.Match: address, name,
 // created_ms, pid, a live state and the same Core instance), the recorded
 // terminal process still has its recorded start, and a process carries the
@@ -353,7 +381,7 @@ func (r Result) FinishedUnproven() bool {
 // Exited. A reused pid alone never revokes anything, and an unreadable process
 // never proves an exit.
 func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string) {
-	term, res := s.seams.Terminal(ctx, rec.Address)
+	term, res := s.terminal(ctx, rec.Socket, rec.Address)
 	if res == herdr.Unreachable {
 		return Unknown, reasonTerminalUnreadable
 	}
@@ -452,7 +480,7 @@ func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string
 		// it: the launch must start Herdr terminals with --name <n>-<workflow>
 		// (not only --label cenci=<n>-<workflow>) before it calls Reserve, or a
 		// reserver that dies between spawn and Confirm is wrongly released.
-		if s.seams.Herdr(ctx, rec.Name) != herdr.Absent {
+		if s.probeHerdr(ctx, rec.Socket, rec.Name) != herdr.Absent {
 			return Unknown, "the reserving launcher died and a Herdr terminal of this run may exist"
 		}
 		return Exited, "the reserving launcher died before launching"

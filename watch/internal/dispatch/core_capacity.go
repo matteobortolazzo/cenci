@@ -30,7 +30,7 @@ import (
 
 // Hold reasons. They name the run handle, never a path, launch ID or generation.
 const (
-	reasonCoreNotProvenFinishedFmt = "capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise see the logged cause"
+	reasonCoreNotProvenFinishedFmt = "capacity held: the earlier worker's terminal is not proven finished; see the logged cause and check `cenci runs ls`: if it still lists the run as active and its terminal is not working, `cenci runs stop %s`"
 	reasonCoreResumedFmt           = "capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop %s`"
 	reasonCoreNotProvenGoneFmt     = "capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise `cenci sandbox reap-orphans`"
 )
@@ -213,26 +213,16 @@ func (a *admitter) closeFinished(d Decision) string {
 	if err != nil {
 		return unreadableLedger(a.ledger, err)
 	}
-	stopped := false
 	for _, mark := range snap.Handoffs {
 		if !strings.EqualFold(mark.Repo, d.Ticket.Repo) || mark.Ticket != d.Ticket.Number {
 			continue
 		}
-		if reason := a.closeMark(d, mark, &stopped); reason != "" {
+		if reason := a.closeMark(d, mark); reason != "" {
 			return reason
 		}
 		dropHandoff(a.ledger, mark, "dispatch", a.out)
 	}
-	if !stopped {
-		return ""
-	}
-	// A close can take over a minute, so the launch is checked once more.
-	reason, detail := prelaunchSkip(d, buildFilterByRepo(a.cfg.Repos)[d.Ticket.Repo], a.deps.CurrentUser,
-		func(repo string) planFingerprintReader { return prelaunchPlanFn(a.dirByRepo[repo]) })
-	if reason != "" {
-		logPrelaunchSkip(a.out, d.Ticket.Number, reason, detail)
-	}
-	return reason
+	return ""
 }
 
 // issueHold is why the live issue of d no longer lets its earlier terminal be
@@ -259,10 +249,10 @@ func (a *admitter) issueHold(d Decision, live liveIssue) string {
 }
 
 // closeMark proves the run of one mark gone, stopping its terminal when it is a
-// verified finished one and the fresh issue and snapshot still say so; stopped is
-// set when it did. It returns "" once the run is proven gone, else the hold
-// reason.
-func (a *admitter) closeMark(d Decision, mark capacity.Handoff, stopped *bool) string {
+// verified finished one and the fresh issue and snapshot still say so; stopTried
+// is set once a stop is attempted, whatever comes of it. It returns "" once the
+// run is proven gone, else the hold reason.
+func (a *admitter) closeMark(d Decision, mark capacity.Handoff) string {
 	hold := func(why string) string {
 		logf(a.out, "dispatch: #%d held for the earlier worker's terminal: %s\n", d.Ticket.Number, truncateDetail(collapseLines(why), maxProbeLogDetailBytes))
 		return fmt.Sprintf(reasonCoreNotProvenFinishedFmt, mark.RunHandle)
@@ -307,6 +297,7 @@ func (a *admitter) closeMark(d Decision, mark capacity.Handoff, stopped *bool) s
 
 	stopCtx, cancelStop := context.WithDeadline(context.Background(), readAt.Add(coreStopBudget))
 	defer cancelStop()
+	a.stopTried = true
 	res, err := runs.StopIdle(stopCtx, mark.RunHandle)
 	if err != nil {
 		return hold("the stop of the earlier worker's terminal did not complete: " + err.Error())
@@ -318,7 +309,6 @@ func (a *admitter) closeMark(d Decision, mark capacity.Handoff, stopped *bool) s
 		}
 		return why
 	}
-	*stopped = true
 	logf(a.out, "dispatch: #%d stopped the earlier worker's finished terminal\n", d.Ticket.Number)
 	if gone, last := awaitGone(runs, mark); !gone {
 		logf(a.out, "dispatch: #%d the stopped terminal is not proven gone within %s: %s\n", d.Ticket.Number, coreGoneWait, last)

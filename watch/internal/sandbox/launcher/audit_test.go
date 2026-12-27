@@ -937,6 +937,7 @@ func TestForwardedEnvVarNames_CoversEverySecretSuffixedEnvName(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "sentinel-openai")
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
+	t.Setenv("CENCI_RUN_REPO", "owner/name")
 
 	t.Run("production set registers every emitted secret-suffixed name", func(t *testing.T) {
 		secrets := builtinSecretEnvSet()

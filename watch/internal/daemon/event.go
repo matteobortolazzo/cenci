@@ -262,7 +262,17 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 		}
 		return
 	}
+	// A Notification during an open input-tool wait (the late permission_prompt)
+	// keeps that tool's source, which suppressNeedInputClear reads. The status
+	// check excludes a source left behind by a wait that already ended.
+	keepSource := event.EventType == "Notification" && sess.Status == detect.StatusNeedInput &&
+		strings.HasPrefix(sess.AttentionSource, "input-tool:")
+	// Sticky while the session waits: the main agent's Notification about a
+	// subagent's prompt names no agent.
+	sess.SubagentQuestion = status == detect.StatusNeedInput &&
+		(event.AgentID != "" || sess.Status == detect.StatusNeedInput && sess.SubagentQuestion)
 	sess.Status = status
+	sess.StatusAt, sess.StatusOrder = d.now(), d.owned.nextOrder()
 	// Track the #698 background-work hold for the sweep (#706): set exactly
 	// when a held main-agent Stop is applied, cleared by the main agent's next
 	// applied event. Subagent events (AgentID set) must not touch it — the
@@ -283,7 +293,9 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 	}
 	switch status {
 	case detect.StatusNeedInput:
-		sess.AttentionSource = attentionSource(event)
+		if !keepSource {
+			sess.AttentionSource = attentionSource(event)
+		}
 		if d.cfg.Verbose {
 			log.Printf("attention: session=%s source=%s event=%s tool=%s", key, sess.AttentionSource, event.EventType, event.ToolName)
 		}
@@ -537,6 +549,9 @@ func (d *Daemon) recordModelSwitch(key string, sess *frontend.SessionState, even
 //     so a prior tool's completion can be delivered after the
 //     PreToolUse(AskUserQuestion) that set NeedInput.
 //
+// AttentionSource names the input tool whether its PreToolUse or its
+// PermissionRequest set the wait, so the two hooks protect it in either order.
+//
 // A PreToolUse from the main agent itself is never suppressed — it always
 // means the agent has resumed and is doing new work (see
 // TestDaemon_AskUserQuestionSetsNeedInput).
@@ -551,11 +566,20 @@ func suppressNeedInputClear(event ipc.HookEvent, sess *frontend.SessionState) bo
 	return ok && expectedTool != "" && expectedTool != event.ToolName
 }
 
+// isInputTool reports whether the tool pauses the agent for user input.
+func isInputTool(name string) bool {
+	switch name {
+	case "AskUserQuestion", "request_user_input", "EnterPlanMode", "ExitPlanMode":
+		return true
+	}
+	return false
+}
+
 func attentionSource(event ipc.HookEvent) string {
-	if event.EventType == "PermissionRequest" {
+	if event.EventType == "PermissionRequest" && !isInputTool(event.ToolName) {
 		return "permission-request"
 	}
-	if event.EventType == "PreToolUse" {
+	if event.EventType == "PreToolUse" || event.EventType == "PermissionRequest" {
 		return "input-tool:" + event.ToolName
 	}
 	if event.EventType == "Notification" {
@@ -589,17 +613,21 @@ func (d *Daemon) mapEventToStatusRaw(event ipc.HookEvent) detect.Status {
 		return detect.StatusRunning
 	case "Notification":
 		switch event.NotificationType {
-		case "permission_prompt", "agent_needs_input", "elicitation_dialog":
+		case "permission_prompt", "agent_needs_input", "elicitation_dialog",
+			"elicitation_url_dialog", "quota_auto_resume_stale":
 			return detect.StatusNeedInput
 		case "agent_completed":
 			return detect.StatusDone
 		}
-		// Unmapped notification subtypes are dropped.
+		// Unmapped notification subtypes are dropped. Both values are quoted:
+		// containers can write to the event socket.
+		if d.cfg.Verbose {
+			log.Printf("event: dropping Notification on session %q with unmapped kind %q", sessionKeyForEvent(event), event.NotificationType)
+		}
 		return detect.StatusUnknown
 	case "PreToolUse":
 		// Tools that pause for user input, same as permission prompts.
-		switch event.ToolName {
-		case "AskUserQuestion", "request_user_input", "EnterPlanMode", "ExitPlanMode":
+		if isInputTool(event.ToolName) {
 			return detect.StatusNeedInput
 		}
 		// Any non-input tool means the agent is actively working.

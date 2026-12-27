@@ -108,13 +108,14 @@ func LiveLaunches(ctx context.Context, socket string) (map[string]bool, Result) 
 
 // runCore runs one bounded herdr-core command against the Core at socket and
 // returns its stdout (runBounded under ProbeTimeout). HC_SOCKET is pinned so the
-// call can never reach another Core session than the one named.
+// call can never reach another Core session than the one named, and the child
+// gets no repository pin (WithoutRepoPin), because the call can start a Core.
 func runCore(ctx context.Context, socket string, args ...string) ([]byte, error) {
 	path, err := exec.LookPath("herdr-core")
 	if err != nil {
 		return nil, err
 	}
-	return runBounded(ctx, ProbeTimeout, append(os.Environ(), "HC_SOCKET="+socket), path, args...)
+	return runBounded(ctx, ProbeTimeout, append(WithoutRepoPin(os.Environ()), "HC_SOCKET="+socket), path, args...)
 }
 
 // runBounded runs path and returns its stdout: timeout plus probeWaitDelay,

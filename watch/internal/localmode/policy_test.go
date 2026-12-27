@@ -2,8 +2,11 @@ package localmode
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -218,6 +221,370 @@ func TestReadDirUnreadableFileIsEmpty(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := ReadDir(path, "o/r"); got != "" {
 				t.Fatalf("ReadDir = %q, want empty", got)
+			}
+		})
+	}
+}
+
+// placeTree builds real directories under one symlink-free root.
+func placeTree(t *testing.T, names ...string) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if err := os.MkdirAll(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func link(t *testing.T, target, name string) {
+	t.Helper()
+	if err := os.Symlink(target, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// enrolled writes a fleet config enrolling each "repo", "dir" pair.
+func enrolled(t *testing.T, repoDirs ...string) string {
+	t.Helper()
+	var repos []map[string]string
+	for i := 0; i+1 < len(repoDirs); i += 2 {
+		repos = append(repos, map[string]string{"repo": repoDirs[i], "dir": repoDirs[i+1]})
+	}
+	body, err := json.Marshal(map[string]any{"dispatch": map[string]any{"repos": repos}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFleet(t, string(body))
+}
+
+func place(t *testing.T, config, checkout string) Placement {
+	t.Helper()
+	p, err := PlaceCheckout(config, checkout)
+	if err != nil {
+		t.Fatalf("PlaceCheckout(%s): %v", checkout, err)
+	}
+	return p
+}
+
+// #2112: the deepest enrolled directory holding a checkout names its repository.
+func TestPlaceCheckoutByDirectory(t *testing.T) {
+	root := placeTree(t, "app/.worktrees/x", "app/inner/deep", "app-old", "other", "second")
+	at := func(name string) string { return filepath.Join(root, name) }
+	config := enrolled(t, "o/a", at("app"), "o/b", at("app/inner"), "o/two", at("other"), "o/two", at("second"))
+	for name, tc := range map[string]struct{ checkout, want string }{
+		"the enrolled directory":           {"app", "o/a"},
+		"a linked worktree under it":       {"app/.worktrees/x", "o/a"},
+		"the inner enrollment wins":        {"app/inner", "o/b"},
+		"below the inner enrollment":       {"app/inner/deep", "o/b"},
+		"a shared name prefix is not it":   {"app-old", ""},
+		"the parent of an enrolled one":    {".", ""},
+		"one repo from its first checkout": {"other", "o/two"},
+		"one repo from its second":         {"second", "o/two"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := place(t, config, at(tc.checkout)).Repo; got != tc.want {
+				t.Fatalf("Repo = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlaceCheckoutDirsOf(t *testing.T) {
+	root := placeTree(t, "app", "one", "two")
+	at := func(name string) string { return filepath.Join(root, name) }
+	p := place(t, enrolled(t, "o/a", at("app"), "O/Two", at("one"), "o/two", at("two")+"/"), at("app"))
+	if got := p.DirsOf("o/TWO"); !slices.Equal(got, []string{at("one"), at("two")}) {
+		t.Errorf("DirsOf(o/TWO) = %v, want both enrolled directories", got)
+	}
+	if got := p.DirsOf("O/A"); !slices.Equal(got, []string{at("app")}) {
+		t.Errorf("DirsOf(O/A) = %v, want the one directory, ignoring case", got)
+	}
+	if got := p.DirsOf("o/none"); len(got) != 0 {
+		t.Errorf("DirsOf(o/none) = %v, want none", got)
+	}
+}
+
+func TestPlaceCheckoutOneRepositoryEnrolledTwiceAtOneDirectoryIsNotAmbiguous(t *testing.T) {
+	root := placeTree(t, "app")
+	app := filepath.Join(root, "app")
+	if got := place(t, enrolled(t, "o/a", app, "O/A", app), app).Repo; !strings.EqualFold(got, "o/a") {
+		t.Fatalf("Repo = %q, want o/a", got)
+	}
+}
+
+func TestPlaceCheckoutTwoRepositoriesAtOneDirectoryIsAnErrorNamingBoth(t *testing.T) {
+	root := placeTree(t, "app/sub")
+	app := filepath.Join(root, "app")
+	_, err := PlaceCheckout(enrolled(t, "o/a", app, "o/b", app), filepath.Join(app, "sub"))
+	if err == nil || !strings.Contains(err.Error(), "o/a") || !strings.Contains(err.Error(), "o/b") {
+		t.Fatalf("err = %v, want an ambiguity naming o/a and o/b", err)
+	}
+}
+
+// Both the cleaned and the resolved form of a path are matched, so a symlink
+// neither hides an enrollment nor lets a checkout leave it.
+func TestPlaceCheckoutSymlinks(t *testing.T) {
+	root := placeTree(t, "a/.worktrees", "b/x", "elsewhere")
+	at := func(name string) string { return filepath.Join(root, name) }
+	link(t, at("a"), at("a-link"))
+	link(t, at("elsewhere"), at("a/.worktrees/out"))
+	link(t, at("b/x"), at("a/.worktrees/into-b"))
+	link(t, at("b"), at("elsewhere/to-b"))
+
+	for name, tc := range map[string]struct {
+		config, checkout, want string
+	}{
+		"enrolled through a symlink, checkout by real path": {enrolled(t, "o/a", at("a-link")), "a", "o/a"},
+		"enrolled by real path, checkout through a symlink": {enrolled(t, "o/a", at("a")), "a-link", "o/a"},
+		"inside a directory but resolving nowhere enrolled": {enrolled(t, "o/a", at("a"), "o/b", at("b")), "a/.worktrees/out", "o/a"},
+		"unenrolled path resolving into one":                {enrolled(t, "o/b", at("b")), "elsewhere/to-b", "o/b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := place(t, tc.config, at(tc.checkout)).Repo; got != tc.want {
+				t.Fatalf("Repo = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("inside o/a but resolving into o/b is ambiguous", func(t *testing.T) {
+		p, err := PlaceCheckout(enrolled(t, "o/a", at("a"), "o/b", at("b")), at("a/.worktrees/into-b"))
+		if err == nil || !strings.Contains(err.Error(), "o/a") || !strings.Contains(err.Error(), "o/b") {
+			t.Fatalf("PlaceCheckout = %+v, %v; want an ambiguity naming o/a and o/b", p, err)
+		}
+	})
+}
+
+// A sandbox mounted at an enrolled directory can swap a directory enrolled inside
+// it for a link to anywhere. That link must not capture other checkouts (#2112).
+func TestPlaceCheckoutSwappedNestedDirectory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dirs     []string          // real directories to build
+		links    map[string]string // link -> target; "." is the tree root
+		enrolled []string          // repo, dir pairs
+		checkout string
+		want     string   // "" is not enrolled
+		wantAmb  []string // the two repositories of an expected ambiguity error
+	}{
+		"onto the outer's worktrees": {
+			dirs: []string{"a/.worktrees/x"}, links: map[string]string{"a/inner": "a/.worktrees"},
+			enrolled: []string{"o/a", "a", "o/b", "a/inner"}, checkout: "a/.worktrees/x", want: "o/a"},
+		"onto the tree root, from an unenrolled sibling": {
+			dirs: []string{"a", "sibling"}, links: map[string]string{"a/inner": "."},
+			enrolled: []string{"o/a", "a", "o/b", "a/inner"}, checkout: "sibling"},
+		"onto another enrolled directory": {
+			dirs: []string{"a", "z"}, links: map[string]string{"a/inner": "z"},
+			enrolled: []string{"o/a", "a", "o/b", "a/inner", "o/z", "z"}, checkout: "z", want: "o/z"},
+		"onto the outer directory itself": {
+			dirs: []string{"a"}, links: map[string]string{"a/inner": "a"},
+			enrolled: []string{"o/a", "a", "o/b", "a/inner"}, checkout: "a", want: "o/a"},
+		"checkout through the swapped link is ambiguous": {
+			dirs: []string{"a/.worktrees"}, links: map[string]string{"a/inner": "a/.worktrees"},
+			enrolled: []string{"o/a", "a", "o/b", "a/inner"}, checkout: "a/inner", wantAmb: []string{"o/a", "o/b"}},
+		"a parent of the inner directory swapped": {
+			dirs: []string{"a/other/inner"}, links: map[string]string{"a/pkg": "a/other"},
+			enrolled: []string{"o/a", "a", "o/b", "a/pkg/inner"}, checkout: "a/other/inner", want: "o/a"},
+		"a chain whose middle directory is swapped": {
+			dirs: []string{"a/tree/c"}, links: map[string]string{"a/b": "a/tree"},
+			enrolled: []string{"o/a", "a", "o/b", "a/b", "o/c", "a/b/c"}, checkout: "a/tree/c", want: "o/a"},
+		"outer enrolled through an alias, inner onto the tree root": {
+			dirs: []string{"a/.worktrees/x"}, links: map[string]string{"a-link": "a", "a/inner": "."},
+			enrolled: []string{"o/a", "a-link", "o/b", "a/inner"}, checkout: "a/.worktrees/x", want: "o/a"},
+		"outer enrolled through an alias, inner elsewhere": {
+			dirs: []string{"a/.worktrees/x", "elsewhere"}, links: map[string]string{"a-link": "a", "a/inner": "elsewhere"},
+			enrolled: []string{"o/a", "a-link", "o/b", "a/inner"}, checkout: "a/.worktrees/x", want: "o/a"},
+		"inner of an aliased outer no longer captures a sibling": {
+			dirs: []string{"a", "sibling"}, links: map[string]string{"a-link": "a", "a/inner": "."},
+			enrolled: []string{"o/a", "a-link", "o/b", "a/inner"}, checkout: "sibling"},
+		"both enrolled through a symlinked root": {
+			dirs: []string{"real/a/inner"}, links: map[string]string{"root-link": "real"},
+			enrolled: []string{"o/a", "root-link/a", "o/b", "root-link/a/inner"}, checkout: "real/a/inner", want: "o/b"},
+		"one repository's own nested directory onto another's": {
+			dirs: []string{"b", "z"}, links: map[string]string{"b/x": "z"},
+			enrolled: []string{"o/b", "b", "o/b", "b/x", "o/z", "z"}, checkout: "z", want: "o/z"},
+		"one repository's own nested directory onto an unenrolled one": {
+			dirs: []string{"b", "z"}, links: map[string]string{"b/x": "z"},
+			enrolled: []string{"o/b", "b", "o/b", "b/x"}, checkout: "z"},
+		"an alias enrollment survives a swap onto the tree root": {
+			dirs: []string{"a", "z"}, links: map[string]string{"z-link": "z", "a/inner": "."},
+			enrolled: []string{"o/a", "a", "o/b", "a/inner", "o/z", "z-link"}, checkout: "z", want: "o/z"},
+		"enrolled below the checkout, linking back to it": {
+			dirs: []string{"c"}, links: map[string]string{"c/inner": "c"},
+			enrolled: []string{"o/b", "c/inner"}, checkout: "c"},
+		"enrolled below the aliased checkout, linking to its real path": {
+			dirs: []string{"c"}, links: map[string]string{"c-link": "c", "c/inner": "c"},
+			enrolled: []string{"o/b", "c-link/inner"}, checkout: "c-link"},
+		"a worktree swapped for the tree root stays enrolled": {
+			dirs: []string{"a/.worktrees"}, links: map[string]string{"a/.worktrees/x": "."},
+			enrolled: []string{"o/a", "a"}, checkout: "a/.worktrees/x", want: "o/a"},
+		"a worktree swapped for the tree root stays in an alias enrollment": {
+			dirs: []string{"a/.worktrees"}, links: map[string]string{"a-link": "a", "a/.worktrees/x": "."},
+			enrolled: []string{"o/a", "a-link"}, checkout: "a/.worktrees/x", want: "o/a"},
+		"a swapped link reached through an alias cannot take a recorded directory's checkout": {
+			dirs: []string{"a/.worktrees/x"}, links: map[string]string{"alias": "a", "a/inner": "a/.worktrees/x"},
+			enrolled: []string{"o/a", "a", "o/b", "alias/inner"}, checkout: "a/.worktrees/x", wantAmb: []string{"o/a", "o/b"}},
+		"a swapped link under an unenrolled parent cannot take a recorded directory's checkout": {
+			dirs: []string{"a/.worktrees/x", "u"}, links: map[string]string{"u/inner": "a/.worktrees/x"},
+			enrolled: []string{"o/a", "a", "o/b", "u/inner"}, checkout: "a/.worktrees/x", wantAmb: []string{"o/a", "o/b"}},
+		"one repository's own link into its recorded directory is not ambiguous": {
+			dirs: []string{"a/.worktrees/x", "u"}, links: map[string]string{"u/inner": "a/.worktrees/x"},
+			enrolled: []string{"o/a", "a", "O/A", "u/inner"}, checkout: "a/.worktrees/x", want: "o/a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := placeTree(t, tc.dirs...)
+			at := func(name string) string { return filepath.Join(root, name) }
+			for from, to := range tc.links {
+				link(t, at(to), at(from))
+			}
+			pairs := slices.Clone(tc.enrolled)
+			for i := 1; i < len(pairs); i += 2 {
+				pairs[i] = at(pairs[i])
+			}
+
+			p, err := PlaceCheckout(enrolled(t, pairs...), at(tc.checkout))
+
+			if tc.wantAmb != nil {
+				if err == nil || !strings.Contains(err.Error(), tc.wantAmb[0]) || !strings.Contains(err.Error(), tc.wantAmb[1]) {
+					t.Fatalf("PlaceCheckout = %+v, %v; want an ambiguity naming %v", p, err, tc.wantAmb)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PlaceCheckout: %v", err)
+			}
+			if !strings.EqualFold(p.Repo, tc.want) {
+				t.Fatalf("Repo = %q, want %q", p.Repo, tc.want)
+			}
+			// A dropped link changes what a directory holds, never where a repository
+			// is enrolled.
+			for i := 0; i < len(pairs); i += 2 {
+				if !slices.Contains(p.DirsOf(pairs[i]), pairs[i+1]) {
+					t.Errorf("DirsOf(%s) = %v, want it to keep %s", pairs[i], p.DirsOf(pairs[i]), pairs[i+1])
+				}
+			}
+		})
+	}
+}
+
+// PathEnrolled says the checkout path itself is in an enrolled directory, not
+// merely what it links to.
+func TestPlaceCheckoutPathEnrolled(t *testing.T) {
+	root := placeTree(t, "a/.worktrees", "b", "elsewhere")
+	at := func(name string) string { return filepath.Join(root, name) }
+	link(t, at("a"), at("a-link"))
+	link(t, at("b"), at("elsewhere/to-b"))
+	link(t, at("elsewhere"), at("a/.worktrees/out"))
+	for name, tc := range map[string]struct {
+		dir, checkout string
+		want          bool
+	}{
+		"the enrolled directory":                          {"a", "a", true},
+		"below it":                                        {"a", "a/.worktrees", true},
+		"the real path of an alias enrollment":            {"a-link", "a", true},
+		"an enrolled path that links out of it":           {"a", "a/.worktrees/out", true},
+		"an unenrolled link into an enrolled directory":   {"b", "elsewhere/to-b", false},
+		"an alias enrollment by its own path":             {"a-link", "a-link", true},
+		"an unenrolled directory":                         {"a", "b", false},
+		"an alias of a real-path enrollment is not named": {"a", "a-link", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := place(t, enrolled(t, "o/a", at(tc.dir)), at(tc.checkout)).PathEnrolled; got != tc.want {
+				t.Fatalf("PathEnrolled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The host-side error names the checkout and keeps the cause.
+func TestPlaceCheckoutUnresolvableCheckoutNamesThePathAndCause(t *testing.T) {
+	root := placeTree(t, "app")
+	gone := filepath.Join(root, "app", "gone")
+	_, err := PlaceCheckout(enrolled(t, "o/a", filepath.Join(root, "app")), gone)
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), gone) {
+		t.Fatalf("err = %v, want the checkout path and a wrapped not-exist cause", err)
+	}
+}
+
+// A directory that cannot be resolved still counts as enrolled, by its cleaned path.
+func TestPlaceCheckoutKeepsAMissingEnrolledDirectory(t *testing.T) {
+	root := placeTree(t, "app")
+	gone := filepath.Join(root, "gone")
+	p := place(t, enrolled(t, "o/gone", gone), filepath.Join(root, "app"))
+	if p.Repo != "" || !slices.Equal(p.DirsOf("o/gone"), []string{gone}) {
+		t.Fatalf("Repo = %q, DirsOf = %v; want unenrolled here and enrolled at %s", p.Repo, p.DirsOf("o/gone"), gone)
+	}
+}
+
+// Entries that place nothing: a repository with no usable dir is not enrolled.
+func TestPlaceCheckoutEntriesWithoutADirectory(t *testing.T) {
+	for name, entry := range map[string]string{
+		"null entry":                  `null`,
+		"blank repo with a bad dir":   `{"repo":"  ","dir":5}`,
+		"no repo key, relative dir":   `{"dir":"relative"}`,
+		"dir absent":                  `{"repo":"o/a"}`,
+		"dir null":                    `{"repo":"o/a","dir":null}`,
+		"dir empty":                   `{"repo":"o/a","dir":""}`,
+		"dir blank":                   `{"repo":"o/a","dir":"  \t"}`,
+		"dir absent with a bad field": `{"repo":"o/a","mode":5}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The checkout does not exist: with no enrolled directory it is never touched.
+			p := place(t, writeFleet(t, `{"dispatch":{"repos":[`+entry+`]}}`), "/definitely/not/here")
+			if p.Repo != "" || len(p.DirsOf("o/a")) != 0 {
+				t.Fatalf("Repo = %q, DirsOf = %v; want not enrolled", p.Repo, p.DirsOf("o/a"))
+			}
+		})
+	}
+}
+
+func TestPlaceCheckoutMissingConfigEnrollsNothing(t *testing.T) {
+	p := place(t, filepath.Join(t.TempDir(), "absent.json"), "/definitely/not/here")
+	if p.Repo != "" || len(p.DirsOf("o/a")) != 0 {
+		t.Fatalf("Placement = %+v, want nothing enrolled", p)
+	}
+}
+
+func TestPlaceCheckoutUnreadableConfigIsAnError(t *testing.T) {
+	root := placeTree(t, "app")
+	for name, path := range map[string]string{
+		"unresolved path":    "",
+		"invalid JSON":       writeFleet(t, `{`),
+		"directory":          root,
+		"dispatch string":    writeFleet(t, `{"dispatch":"x"}`),
+		"repos string":       writeFleet(t, `{"dispatch":{"repos":"x"}}`),
+		"repo not string":    writeFleet(t, `{"dispatch":{"repos":[{"repo":5}]}}`),
+		"dir number":         writeFleet(t, `{"dispatch":{"repos":[{"repo":"o/a","dir":5}]}}`),
+		"dir object":         writeFleet(t, `{"dispatch":{"repos":[{"repo":"o/a","dir":{}}]}}`),
+		"dir array":          writeFleet(t, `{"dispatch":{"repos":[{"repo":"o/a","dir":[]}]}}`),
+		"dir boolean":        writeFleet(t, `{"dispatch":{"repos":[{"repo":"o/a","dir":true}]}}`),
+		"dir relative":       writeFleet(t, `{"dispatch":{"repos":[{"repo":"o/a","dir":"work/app"}]}}`),
+		"dir home shorthand": writeFleet(t, `{"dispatch":{"repos":[{"repo":"o/a","dir":"~/app"}]}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if p, err := PlaceCheckout(path, filepath.Join(root, "app")); err == nil {
+				t.Fatalf("PlaceCheckout = %+v, want an error", p)
+			}
+		})
+	}
+}
+
+// With an enrolled directory to compare, a checkout that cannot be resolved
+// cannot be placed.
+func TestPlaceCheckoutUnresolvableCheckoutFailsClosed(t *testing.T) {
+	root := placeTree(t, "app")
+	config := enrolled(t, "o/a", filepath.Join(root, "app"))
+	for name, checkout := range map[string]string{
+		"missing":  filepath.Join(root, "app", "gone"),
+		"relative": "app",
+		"empty":    "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if p, err := PlaceCheckout(config, checkout); err == nil {
+				t.Fatalf("PlaceCheckout = %+v, want an error", p)
 			}
 		})
 	}

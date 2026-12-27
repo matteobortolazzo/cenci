@@ -74,13 +74,18 @@ echo '{"address":"t1"}'
 		}
 		return run.RunResult(opts, ctrl)
 	}
+	terminal := func(context.Context, string) (herdr.Terminal, herdr.Result) {
+		if f.onProbe != nil {
+			f.onProbe()
+		}
+		key := refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: req.Workflow}
+		return herdr.Terminal{Address: "t1", Name: key.TerminalName(), Pid: 4242, CreatedMs: 42, State: "live"}, f.core
+	}
 	f.host.runs = refinerun.NewForFleet(refinerun.Dir(), refinerun.Options{Seams: refinerun.Seams{
-		Terminal: func(context.Context, string) (herdr.Terminal, herdr.Result) {
-			if f.onProbe != nil {
-				f.onProbe()
-			}
-			key := refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: req.Workflow}
-			return herdr.Terminal{Address: "t1", Name: key.TerminalName(), Pid: 4242, CreatedMs: 42, State: "live"}, f.core
+		Terminal: terminal,
+		// A launch records the endpoint it resolved, which this world answers too.
+		TerminalAt: func(ctx context.Context, _, address string) (herdr.Terminal, herdr.Result) {
+			return terminal(ctx, address)
 		},
 		HostProcess: func(int) refinerun.HostState {
 			const boot = "@0123abcd-0123-4abc-8def-0123456789ab"

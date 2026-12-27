@@ -17,6 +17,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/selfexe"
 )
@@ -551,6 +552,10 @@ var errWindowSpawned = errors.New("window spawned but its post-spawn setup faile
 // into "condition false"). A `cenci run` exit status 3 (window spawned,
 // post-spawn setup failed) returns an error wrapping errWindowSpawned.
 //
+// Every launch names the supervisor's repository as `--repo` (#2124): the one the
+// supervisor was armed for, so `cenci run` never reads the checkout's origin to
+// choose it. An empty one is passed too, and `cenci run` refuses it.
+//
 // Every launch is pinned unattended (#1497): `--unattended` is appended as the
 // last argument, so `cenci run` pins CENCI_ATTENDED=0 on the agent command, the
 // same pin dispatch sets. The workers read untrusted PR text and must never
@@ -569,13 +574,41 @@ var errWindowSpawned = errors.New("window spawned but its post-spawn setup faile
 // not charged and takes nil. A failure before `cenci run` ran releases the
 // reservation; once `cenci run` ran, whatever it exited with, the reservation is
 // confirmed to the deterministic window name (see settlePermit).
+//
+// A Core target (#2046) takes launchCore instead, which has its own result rule.
 func launch(s *State, workflow, arg string, permit *capacity.Permit) error {
 	if kind, charged := chargedKind(workflow); charged && (permit == nil || permit.Kind != kind) {
 		return fmt.Errorf("launch %s: no capacity reservation for it: a branch-writing launch needs a permit from the admission ledger", workflow)
 	}
+	if coreArmed(s) {
+		return launchCore(s, workflow, arg, permit)
+	}
 	ran, err := runWorkflow(s, workflow, arg)
-	settlePermit(s, workflow, permit, ran, err)
+	end := launchNotRun
+	if ran {
+		end = launchEvidenceDecides
+	}
+	settlePermit(s, workflow, permit, end)
 	return err
+}
+
+// workerChoice is the agent a worker of workflow runs as and its model flags,
+// shared by the tmux and Core launches. A host work hold is an error.
+func workerChoice(s *State, workflow string) (agent string, model []string, err error) {
+	policy := supervisorPolicy(s.Repo)
+	if hold := policy.WorkHold(); hold != "" {
+		return "", nil, fmt.Errorf("launch %s held: %s", workflow, hold)
+	}
+	if workflow == "merge-repair" {
+		// #1738: merge-repair is exempt from the repo-agent override below. Its
+		// built-in adapter is Claude-only and always runs Opus, so an enrollment's
+		// agent, planAgent or implementAgent never reaches it.
+		return mergeRepairAgent, []string{"--model", "opus"}, nil
+	}
+	if policy.Agent != "" {
+		return policy.Agent, nil, nil
+	}
+	return s.Agent, nil, nil
 }
 
 // runWorkflow is launch's `cenci run` self-exec. ran reports whether `cenci run`
@@ -596,31 +629,19 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 		// target; the probe-error return above stays an ordinary failure.
 		return false, fmt.Errorf("launch %s: recorded tmux session %q no longer exists: %w", workflow, s.LaunchSession, errLaunchTargetGone)
 	}
-	agent := s.Agent
-	policy := supervisorPolicy(s.Repo)
-	if hold := policy.WorkHold(); hold != "" {
-		return false, fmt.Errorf("launch %s held: %s", workflow, hold)
-	}
-	if policy.Agent != "" {
-		agent = policy.Agent
-	}
-	if workflow == "merge-repair" {
-		// #1738: merge-repair is exempt from the repo-agent override above. Its
-		// built-in adapter is Claude-only and always runs Opus, so an enrollment's
-		// agent, planAgent or implementAgent never reaches it.
-		agent = mergeRepairAgent
+	agent, model, err := workerChoice(s, workflow)
+	if err != nil {
+		return false, err
 	}
 	args := []string{"run", workflow, arg, "--agent", agent, "--session", s.LaunchSession}
 	if s.LaunchSocket != "" {
 		args = append(args, "--tmux-socket", s.LaunchSocket)
 	}
-	if workflow == "merge-repair" {
-		args = append(args, "--model", "opus")
-	}
+	args = append(args, model...)
 	if s.LaunchDir != "" {
 		args = append(args, "--dir", s.LaunchDir)
 	}
-	args = append(args, "--unattended")
+	args = append(args, "--repo", s.Repo, "--unattended")
 	out, err := command(os.Args[0], args...)
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -714,8 +735,54 @@ func ghJSON(dst any, args ...string) error {
 	}
 	return nil
 }
+
+// PlaceCheckout places checkout in the host enrollment (#2112), read from the
+// config that host babysit commands and the daemon share. Its error names that
+// config, so it must never reach a sandbox.
+func PlaceCheckout(checkout string) (localmode.Placement, error) {
+	path := localPolicyPath()
+	placement, err := localmode.PlaceCheckout(path, checkout)
+	if err != nil {
+		return localmode.Placement{}, fmt.Errorf("host enrollment in config %s: %w", path, err)
+	}
+	return placement, nil
+}
+
+// repository names the repository a babysit command acts on, in GitHub's
+// spelling. Inside a sandbox that is the checkout's own answer, which the host
+// daemon checks. On the host a sandbox can redirect that answer (#2112), so the
+// repository enrolled for the working directory wins, and an unenrolled checkout
+// is refused for a repository enrolled elsewhere.
 func repository() (string, error) {
-	stdout, stderr, err := execGh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+	if os.Getenv("CENCI_SANDBOX") == "1" {
+		return viewRepository()
+	}
+	checkout, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve repository: %w", err)
+	}
+	placement, err := PlaceCheckout(checkout)
+	if err != nil {
+		return "", fmt.Errorf("resolve repository: %w", err)
+	}
+	if placement.Repo != "" {
+		return viewRepository(placement.Repo)
+	}
+	repo, err := viewRepository()
+	if err != nil {
+		return "", err
+	}
+	if dirs := placement.DirsOf(repo); len(dirs) > 0 {
+		return "", fmt.Errorf("resolve repository: %s is enrolled at %s, not at %s; run the command there", repo, strings.Join(dirs, ", "), checkout)
+	}
+	return repo, nil
+}
+
+// viewRepository asks gh for the named repository, or with no name for the one
+// gh picks for the working directory.
+func viewRepository(name ...string) (string, error) {
+	args := append([]string{"repo", "view"}, name...)
+	stdout, stderr, err := execGh(append(args, "--json", "nameWithOwner", "--jq", ".nameWithOwner")...)
 	if err != nil {
 		return "", fmt.Errorf("resolve repository: %s: %w", strings.TrimSpace(stderr), err)
 	}

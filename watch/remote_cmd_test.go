@@ -24,6 +24,7 @@ func remoteCommand(t *testing.T, alias bool, args ...string) (*exec.Cmd, string)
 printf '%s\000' "$@" > "$HOME/argv"
 pwd > "$HOME/cwd"
 printf '%s' "$$" > "$HOME/pid"
+printf '%s %s\n' "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" > "$HOME/pins"
 IFS= read -r input
 printf 'native output: %s\n' "$input"
 printf 'native diagnostic\n' >&2
@@ -86,6 +87,33 @@ func TestRemoteLaunch(t *testing.T) {
 			}
 			if string(pid) != strconv.Itoa(cmd.Process.Pid) {
 				t.Fatalf("agent did not replace CLI: pid %s != %d", pid, cmd.Process.Pid)
+			}
+		})
+	}
+}
+
+func TestRemoteDropsRepositoryPin(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		ghRepo, want string
+	}{
+		{"claude", []string{"claude"}, "acme/widgets", "unset unset"},
+		{"codex start", []string{"codex", "start"}, "acme/widgets", "unset unset"},
+		{"codex start keeps another repository", []string{"codex", "start"}, "team/other", "unset team/other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, dir := remoteCommand(t, false, tc.args...)
+			cmd.Env = append(cmd.Env, "CENCI_RUN_REPO=acme/widgets", "GH_REPO="+tc.ghRepo)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "pins"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want+"\n" {
+				t.Fatalf("agent saw CENCI_RUN_REPO and GH_REPO as %q, want %q", got, tc.want)
 			}
 		})
 	}

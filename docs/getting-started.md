@@ -245,8 +245,8 @@ To refine from your phone, run `cenci run refine 42` in the repository on your
 Herdr Core host. Open that agent in Herdr Mobile to answer its questions.
 [Herdr Mobile setup and workflow](../watch/README.md#refine-and-implement-from-herdr-mobile)
 
-`cenci run` uses Herdr Core and needs no tmux installation (dispatch and babysit
-still use tmux). If it answers `unknown:` because legacy tmux work may still hold
+`cenci run` uses Herdr Core and needs no tmux installation (dispatch still uses
+tmux, as does babysit when armed from it). If it answers `unknown:` because legacy tmux work may still hold
 the ticket, follow the `recovery:` line: let that work finish or close its window.
 Stopping a babysit supervisor does not end a repair worker it started. See
 [Draining legacy tmux runs](../watch/README.md#draining-legacy-tmux-runs).

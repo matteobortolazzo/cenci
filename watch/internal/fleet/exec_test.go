@@ -61,6 +61,24 @@ printf '%s\n' '`+readyJSON+`'`)
 	}
 }
 
+// #2135: `herdr-core exec` can start a stopped Core, which keeps its caller's
+// environment, so a worker's repository pin never reaches that child.
+func TestExecGivesCoreNoRepositoryPin(t *testing.T) {
+	dir := fakeExec(t, `printf '%s %s %s' "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" "${HC_SOCKET-unset}" > "$CAPTURE/env"
+printf '%s\n' '`+readyJSON+`'`)
+	t.Setenv("CENCI_RUN_REPO", "acme/widgets")
+	t.Setenv("GH_REPO", "acme/widgets")
+
+	if _, err := Exec(t.Context(), "box", "/repo", probeRequest()); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "env"))
+	if want := "unset unset " + filepath.Join(dir, "test.sock"); err != nil || string(got) != want {
+		t.Errorf("the child saw CENCI_RUN_REPO, GH_REPO and HC_SOCKET as %q, %v; want %q", got, err, want)
+	}
+}
+
 func TestExecInvalidInputsNeverReachCore(t *testing.T) {
 	dir := fakeExec(t, "exit 1")
 	for _, arg := range []struct {

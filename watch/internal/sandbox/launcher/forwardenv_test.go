@@ -464,3 +464,99 @@ func TestResolveSecretEnvSet_RevalidatesWhatTheReaderValidates(t *testing.T) {
 		})
 	}
 }
+
+// -- ticket #2124: the container's repository variables ----------------------
+
+// repoEnvTokens returns the "-e" operands of CENCI_RUN_REPO, then of GH_REPO; a
+// bare one reads as NAME=<bare>.
+func repoEnvTokens(argv []string) (tokens []string) {
+	for _, name := range []string{"CENCI_RUN_REPO", "GH_REPO"} {
+		for _, value := range execEnvTokens(argv, name) {
+			tokens = append(tokens, name+"="+value)
+		}
+	}
+	return tokens
+}
+
+// The container gets a GH_REPO only beside a CENCI_RUN_REPO and equal to it: an
+// ambient value is never forwarded, and a sandboxEnv.forward entry is skipped
+// with one stderr line.
+func TestForwardRunRepo_AttachEnv(t *testing.T) {
+	named := []string{"CENCI_RUN_REPO=Owner/name.x", "GH_REPO=Owner/name.x"}
+	for _, tc := range []struct {
+		name, runRepo, ghRepo string
+		forward               []string
+		want                  []string
+		wantSkipLines         int
+	}{
+		{"named repository sets both", "Owner/name.x", "", nil, named, 0},
+		{"ambient GH_REPO is overridden", "Owner/name.x", "ambient/other", nil, named, 0},
+		{"ambient GH_REPO alone", "", "ambient/other", nil, nil, 0},
+		{"configured GH_REPO alone", "", "ambient/other", []string{"GH_REPO"}, nil, 1},
+		{"configured but unset GH_REPO", "", "", []string{"GH_REPO"}, nil, 1},
+		{"configured GH_REPO beside a named repository", "Owner/name.x", "ambient/other", []string{"GH_REPO"}, named, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, stderr := forwardDryRunFixture(t)
+			writeFleetConfig(t, forwardConfigBody(tc.forward...))
+			t.Setenv("CENCI_RUN_REPO", tc.runRepo)
+			t.Setenv("GH_REPO", tc.ghRepo)
+
+			plan, err := eng.DryRun(Options{Agent: "claude"})
+			if err != nil {
+				t.Fatalf("DryRun: %v", err)
+			}
+
+			if got := repoEnvTokens(plan.AttachArgv); !slices.Equal(got, tc.want) {
+				t.Errorf("attach argv repository env = %q, want %q", got, tc.want)
+			}
+			if got := repoEnvTokens(plan.CreateArgv); len(got) != 0 {
+				t.Errorf("create argv repository env = %q, want none: it is per exec only", got)
+			}
+			// One line naming GH_REPO per skipped entry, and no unset-name warning
+			// or audit weakening for a name that is never forwarded.
+			if got := strings.Count(stderr.String(), "GH_REPO is listed in sandboxEnv.forward"); got != tc.wantSkipLines {
+				t.Errorf("skip lines = %d, want %d; stderr:\n%s", got, tc.wantSkipLines, stderr)
+			}
+			if strings.Contains(stderr.String(), "unset or empty") {
+				t.Errorf("stderr warns about an unset name that is skipped anyway:\n%s", stderr)
+			}
+			set, err := loadSecretEnvSet()
+			if err != nil {
+				t.Fatalf("loadSecretEnvSet: %v", err)
+			}
+			if set.Has("GH_REPO") || slices.Contains(set.configuredNames(), "GH_REPO") {
+				t.Errorf("GH_REPO became a forwarded spec: configured = %v", set.configuredNames())
+			}
+		})
+	}
+}
+
+// A malformed CENCI_RUN_REPO refuses the launch and its preview before any
+// container runtime call, and the error never echoes the value.
+func TestForwardRunRepo_MalformedRefusedBeforeAnyRuntimeCall(t *testing.T) {
+	// A launch that is wrongly accepted must not exec over the test binary.
+	orig := execAttach
+	execAttach = func(string, []string, []string) error { return errors.New("test: the attach was reached") }
+	t.Cleanup(func() { execAttach = orig })
+	for _, value := range []string{"sentinel", "sentinel/a/b", "-sentinel/name", "sentinel/..", "sentinel/name extra"} {
+		t.Run(value, func(t *testing.T) {
+			eng, callLog := limitsDryRunFixture(t, "docker", "", nil)
+			t.Setenv("CENCI_RUN_REPO", value)
+
+			_, dryRunErr := eng.DryRun(Options{Agent: "claude"})
+			for op, err := range map[string]error{"DryRun": dryRunErr, "Launch": eng.Launch(Options{Agent: "claude"})} {
+				if err == nil {
+					t.Errorf("%s accepted CENCI_RUN_REPO=%q", op, value)
+					continue
+				}
+				if !strings.Contains(err.Error(), "CENCI_RUN_REPO") || strings.Contains(err.Error(), "sentinel") {
+					t.Errorf("%s error = %q, want it to name CENCI_RUN_REPO without echoing the value", op, err)
+				}
+			}
+			if calls := readCallLog(t, callLog); len(calls) != 0 {
+				t.Errorf("runtime calls = %q, want none", calls)
+			}
+		})
+	}
+}

@@ -81,9 +81,10 @@ const maxObservationAge = 500 * time.Millisecond
 // error), with nothing probed. Only a confirmed schema 3 Herdr record with a local
 // terminal address goes on; a tmux, legacy or not-yet-confirmed run is refused.
 //
-// The Core endpoint is resolved once (the Endpoint seam) and passed verbatim to
-// the verification reads (TerminalAt) and to the kill, so the reads and the kill
-// use the same Core socket path. A Core restarted on that path is not detected by
+// The Core endpoint is the one the record stores, or for a record that stores
+// none the ambient one, resolved once (the Endpoint seam). It is passed verbatim
+// to the verification reads (TerminalAt) and to the kill, so the reads and the
+// kill use the same Core socket path. A Core restarted on that path is not detected by
 // the pin itself; the revalidation read is what checks identity. An endpoint that
 // is not a clean absolute path is OutcomeUnknown before any probe (the run could
 // not be verified, so it may still be running).
@@ -168,15 +169,17 @@ func (s *Store) stop(ctx context.Context, handle string, refuse func(herdr.Termi
 	}
 
 	// One endpoint for the verification read and the kill.
-	socket := s.seams.Endpoint()
+	socket := rec.Socket
+	if socket == "" {
+		socket = s.seams.Endpoint()
+	}
 	if herdr.TerminalScope(socket) == "" {
 		return StopResult{Outcome: OutcomeUnknown, Reason: reasonStopNoEndpoint}, nil
 	}
-	verify := *s
-	verify.seams.Terminal = func(ctx context.Context, address string) (herdr.Terminal, herdr.Result) {
-		return s.seams.TerminalAt(ctx, socket, address)
-	}
-	state, reason := verify.classify(ctx, rec)
+	// The classifier reads the Core its record names, so give it the resolved one.
+	pinned := rec
+	pinned.Socket = socket
+	state, reason := s.classify(ctx, pinned)
 	switch state {
 	case Active:
 	case Unknown:

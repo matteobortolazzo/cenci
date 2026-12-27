@@ -23,6 +23,11 @@ import (
 // skipped ticket takes no worker slot, no daily-quota unit, no label edit and no
 // window. A dry run never calls it.
 //
+// Closing an earlier worker's terminal can take over a minute, so a pass that
+// tried such a stop runs the same check again after its last admission
+// (admitDecisions), and a ticket it rewrites then gives its slot and unmarked
+// quota unit back.
+//
 // Every failure fails closed (watch/docs/error-handling.md, default-deny): an
 // unreadable, truncated, timed-out or unrecognized read skips the ticket for this
 // pass, and the next pass reads it again.
@@ -75,6 +80,7 @@ const prelaunchMaxOutput = 1 << 20
 const (
 	reasonPrelaunchIssueReadFailed = "pre-launch: issue re-read failed"
 	reasonPrelaunchIssueClosed     = "pre-launch: issue closed"
+	reasonPrelaunchWorking         = "pre-launch: already " + labelWorking
 	reasonPrelaunchAssigneesMoved  = "pre-launch: assignees changed"
 	reasonPrelaunchPlanReadFailed  = "pre-launch: plan re-read failed"
 	reasonPrelaunchPlanChanged     = "pre-launch: plan changed"
@@ -178,8 +184,9 @@ func readPlanFingerprint(dir string) planFingerprintReader {
 //  2. the issue is closed
 //  3. a default-held label is on the live labels (defaultHoldSkip over the repo's
 //     filter, so a positive filter releases it exactly as at Decide time)
-//  4. the assignees are not exactly the current user
-//  5. for a decision that carries a plan: the plan can no longer be read, or its
+//  4. the live labels carry Working
+//  5. the assignees are not exactly the current user
+//  6. for a decision that carries a plan: the plan can no longer be read, or its
 //     fingerprint differs from the one Decide approved
 //
 // Each rewrite logs one `dispatch: #<n> pre-launch: ...` line. The line has no
@@ -236,6 +243,9 @@ func prelaunchSkip(d Decision, filter RepoFilter, currentUser string, planReader
 	}
 	if held, isHeld := defaultHoldSkip(filter, Ticket{Labels: live.Labels}); isHeld {
 		return prelaunchHoldPrefix + held, ""
+	}
+	if hasLabel(live.Labels, labelWorking) {
+		return reasonPrelaunchWorking, ""
 	}
 	if !solelyAssignedTo(live.Assignees, currentUser) {
 		return reasonPrelaunchAssigneesMoved, ""

@@ -32,7 +32,7 @@ const (
 
 	// statusReport is Herdr Core's status report (OSC 7501): a state and the
 	// client name, never any output text.
-	statusReport = "\x1b]7501;state=%s:app=claude-code\x07"
+	statusReport = "\x1b]7501;state=%s:app=%s\x07"
 	stateWorking = "working"
 	stateDone    = "done"
 	stateError   = "error"
@@ -44,15 +44,45 @@ const (
 	sttyTimeout = 5 * time.Second
 )
 
+// The agent names Options.Agent takes.
+const (
+	AgentClaude = "claude"
+	AgentCodex  = "codex"
+)
+
+// dialect is what differs between the clients: how a stream line reads and the
+// client name a status report carries.
+type dialect struct {
+	render lineRenderer
+	app    string
+}
+
+// dialectOf returns the dialect of agent; an empty name means Claude.
+func dialectOf(agent string) (dialect, bool) {
+	switch agent {
+	case "", AgentClaude:
+		return dialect{render: render, app: "claude-code"}, true
+	case AgentCodex:
+		return dialect{render: renderCodex, app: "codex"}, true
+	}
+	return dialect{}, false
+}
+
 // Options configures one Run. Every seam has a production default, so only
 // Argv, Stdout and Stderr are required; tests replace the rest.
 type Options struct {
 	// Argv is the agent command and its arguments: Argv[0] is resolved through
 	// PATH. It must not be empty.
 	Argv []string
+	// Agent names the client whose stream Argv prints: AgentClaude or
+	// AgentCodex. It picks the line renderer and the client name in the status
+	// reports. Empty means AgentClaude.
+	Agent string
 	// Sandbox turns on the in-container stop: before the host client is
-	// signaled, the launch recorded on this pane's tags is killed through
-	// KillLaunch. Without it no pane option is ever read.
+	// signaled, this worker's launch is killed through KillLaunch. Inside tmux
+	// the launch is the one recorded on this pane's tags; otherwise it is the
+	// run record of $CENCI_RUN_LAUNCH_ID, read through LookupLaunch. Without it
+	// neither is ever read.
 	Sandbox bool
 	// Stdout receives the rendered stream and every "[cenci]" note. Stderr is
 	// handed to the agent as its stderr, unrendered.
@@ -84,11 +114,16 @@ type Options struct {
 	// runs.
 	Terminal bool
 
-	// Getenv reads $TMUX and $TMUX_PANE for the sandbox stop; nil is os.Getenv.
+	// Getenv reads $TMUX, $TMUX_PANE and $CENCI_RUN_LAUNCH_ID for the sandbox
+	// stop; nil is os.Getenv.
 	Getenv func(string) string
 	// ListPanes reads the panes of the window holding target on the tmux server
 	// at socket; nil is tmux.ListWindowPaneProcs.
 	ListPanes func(socket, target string) ([]tmux.PaneProc, error)
+	// LookupLaunch resolves the runtime and container of a verified run record's
+	// launch ID, for the sandbox stop outside tmux. Its error must name no
+	// launch ID or path. With nil nothing is stopped outside tmux.
+	LookupLaunch func(ctx context.Context, launchID string) (rt, container string, err error)
 	// KillLaunch stops the in-container agent of one launch; nil is
 	// sandbox.KillLaunch.
 	KillLaunch func(ctx context.Context, rt, container, id string, grace time.Duration, stdout, stderr io.Writer) error
@@ -97,14 +132,15 @@ type Options struct {
 	Stty func(args ...string) (string, error)
 }
 
-// Run executes the agent in opts.Argv, renders its stream-json output to
-// opts.Stdout and stops it once it has finished, so the window it runs in can
-// close. It returns the process exit code:
+// Run executes the agent in opts.Argv, renders its event stream (the one
+// opts.Agent prints) to opts.Stdout and stops it once it has finished, so the
+// window it runs in can close. A result is Claude's `result` event or Codex's
+// `turn.completed` or `turn.failed`. It returns the process exit code:
 //
 //   - 0: the run reported a result that was not an error;
 //   - 1: the last result was an error, no result arrived (the stream ended, or
 //     a signal came first) or the agent could not start;
-//   - 2: Argv is empty.
+//   - 2: Argv is empty or Agent is unknown.
 //
 // The agent starts with stdin on /dev/null, in the formatter's own process
 // group (so the host close path, which kills the pane's group, still reaches
@@ -113,8 +149,8 @@ type Options struct {
 // otherwise the formatter stops it: under Sandbox the recorded launch is killed
 // first, then the host process gets SIGTERM and, after KillGrace, SIGKILL. A
 // signal on opts.Signals or a cancelled ctx stops it at once the same way.
-// Failures of the formatter's own helpers (the pane read, KillLaunch, stty) are
-// one "[cenci]" line each and never block the exit.
+// Failures of the formatter's own helpers (the pane read, LookupLaunch,
+// KillLaunch, stty) are one "[cenci]" line each and never block the exit.
 //
 // Under Report the run's state is written to Stdout as it changes: working once
 // the agent has started, then done or error at each result, and error when the
@@ -132,6 +168,10 @@ func Run(ctx context.Context, opts Options) int {
 	}
 	if len(opts.Argv) == 0 {
 		s.note("nothing to run: no command after --")
+		return 2
+	}
+	if _, ok := dialectOf(opts.Agent); !ok {
+		s.note("unknown agent %q", opts.Agent)
 		return 2
 	}
 	code := s.run(ctx)
@@ -163,6 +203,11 @@ func withDefaults(o Options) Options {
 	}
 	if o.ListPanes == nil {
 		o.ListPanes = tmux.ListWindowPaneProcs
+	}
+	if o.LookupLaunch == nil {
+		o.LookupLaunch = func(context.Context, string) (string, string, error) {
+			return "", "", errors.New("no run record lookup is available")
+		}
 	}
 	if o.KillLaunch == nil {
 		o.KillLaunch = sandbox.KillLaunch
@@ -257,7 +302,8 @@ func (s *supervisor) report(state string) {
 	if !s.opts.Report || state == s.reported {
 		return
 	}
-	_, _ = fmt.Fprintf(s.out, statusReport, state)
+	d, _ := dialectOf(s.opts.Agent) // Run refused an unknown agent
+	_, _ = fmt.Fprintf(s.out, statusReport, state, d.app)
 	s.reported, s.reportedAt = state, time.Now()
 }
 
@@ -273,7 +319,8 @@ func (s *supervisor) holdReport() {
 // one note: the stream ending that way must not look like the agent finishing.
 func (s *supervisor) read(r io.Reader) {
 	defer close(s.readDone)
-	err := consume(r, s.out, func(res resultEvent) {
+	d, _ := dialectOf(s.opts.Agent) // Run refused an unknown agent
+	err := consume(r, s.out, d.render, func(res resultEvent) {
 		s.mu.Lock()
 		s.sawResult, s.resultErr = true, res.IsError
 		s.mu.Unlock()
@@ -374,20 +421,62 @@ func (s *supervisor) awaitExit(d time.Duration) bool {
 	}
 }
 
-// stopLaunch kills the in-container agent of this pane's launch. The call is
-// bounded like the close path's kill, independently of ctx (which may be the
-// reason for stopping). A failure is one note and never blocks the exit.
+// stopLaunch kills the in-container agent of this worker's launch. Finding the
+// launch and killing it share one bound, like the close path's kill,
+// independently of ctx (which may be the reason for stopping). A failure is one
+// note, without the launch ID, and never blocks the exit.
 func (s *supervisor) stopLaunch(ctx context.Context) {
-	rt, container, id, err := s.launchTags()
+	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.opts.KillGrace+sandbox.CloseKillMargin)
+	defer cancel()
+	rt, container, id, err := s.launchTarget(kctx)
 	if err != nil {
 		s.note("in-container agent not stopped: %v", err)
 		return
 	}
-	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.opts.KillGrace+sandbox.CloseKillMargin)
-	defer cancel()
 	if err := s.opts.KillLaunch(kctx, rt, container, id, s.opts.KillGrace, io.Discard, s.errw); err != nil {
-		s.note("in-container agent stop failed: %v", err)
+		s.note("in-container agent stop failed: %s", strings.ReplaceAll(err.Error(), id, "<launch id>"))
 	}
+}
+
+// launchTarget names the launch to stop. With $TMUX or $TMUX_PANE set only the
+// pane's tags name it; with neither, only the run record does. A source that
+// fails never falls back to the other.
+func (s *supervisor) launchTarget(ctx context.Context) (rt, container, id string, err error) {
+	if s.opts.Getenv("TMUX") != "" || s.opts.Getenv("TMUX_PANE") != "" {
+		return s.launchTags()
+	}
+	return s.recordedLaunch(ctx)
+}
+
+// recordedLaunch resolves $CENCI_RUN_LAUNCH_ID through the run record. The ID
+// only selects the record: LookupLaunch answers for a verified run alone. The
+// ID is checked before the lookup and its answer before the kill.
+func (s *supervisor) recordedLaunch(ctx context.Context) (rt, container, id string, err error) {
+	id = s.opts.Getenv(sandbox.RunLaunchIDEnvName)
+	if !sandbox.ValidLaunchID(id) {
+		return "", "", "", fmt.Errorf("not inside tmux, and $%s holds no valid launch id", sandbox.RunLaunchIDEnvName)
+	}
+	rt, container, err = s.opts.LookupLaunch(ctx, id)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := checkTarget("the run record", "", rt, container); err != nil {
+		return "", "", "", err
+	}
+	return rt, container, id, nil
+}
+
+// checkTarget is the default-deny check on the container and runtime of a launch
+// to stop, whichever source named them. The error names the source and never the
+// refused value.
+func checkTarget(source, field, rt, container string) error {
+	switch {
+	case !sandbox.ValidSandboxContainerName(container):
+		return fmt.Errorf("%s has no valid container%s", source, field)
+	case !sandbox.ValidLaunchRuntime(rt):
+		return fmt.Errorf("%s has no valid runtime%s", source, field)
+	}
+	return nil
 }
 
 // launchTags reads this pane's launch triple through tmux's own pane_id/pane_pid
@@ -423,13 +512,11 @@ func (s *supervisor) launchTags() (rt, container, id string, err error) {
 		}
 		return "", "", "", errors.New("tmux does not list this pane")
 	}
-	switch {
-	case !sandbox.ValidLaunchID(row.LaunchID):
+	if !sandbox.ValidLaunchID(row.LaunchID) {
 		return "", "", "", errors.New("the pane has no valid launch id tag")
-	case !sandbox.ValidSandboxContainerName(row.Container):
-		return "", "", "", errors.New("the pane has no valid container tag")
-	case !sandbox.ValidLaunchRuntime(row.Runtime):
-		return "", "", "", errors.New("the pane has no valid runtime tag")
+	}
+	if err := checkTarget("the pane", " tag", row.Runtime, row.Container); err != nil {
+		return "", "", "", err
 	}
 	return row.Runtime, row.Container, row.LaunchID, nil
 }

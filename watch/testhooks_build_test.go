@@ -26,10 +26,11 @@ const testHooksFile = "testhooks.go"
 // below this would make the production-set subtest pass vacuously.
 const minProductionPackages = 20
 
-// hookPackages are the two packages whose testhooks.go the build tag gates.
+// hookPackages are the packages whose testhooks.go the build tag gates.
 var hookPackages = []string{
 	filepath.Join("internal", "babysit"),
 	filepath.Join("internal", "ipc"),
+	filepath.Join("internal", "run"),
 }
 
 // platform is one GOOS/GOARCH pair cenci ships.
@@ -63,10 +64,10 @@ var productionPlatforms = []platform{
 // IgnoredGoFiles, so CgoFiles is always empty here (watch has no import "C"
 // anyway) and only GoFiles is scanned.
 //
-// The positive control keeps the guard honest: the tagged build of
-// internal/babysit and internal/ipc does include testhooks.go and each declares
-// at least one hook, and the untagged build lists both files as ignored. Without
-// it the guard would pass just as well if the hooks were deleted or renamed.
+// The positive control keeps the guard honest: the tagged build of each
+// hookPackages entry does include testhooks.go and each declares at least one
+// hook, and the untagged build lists that file as ignored. Without it the guard
+// would pass just as well if the hooks were deleted or renamed.
 func TestTestHooksStayOutOfTheProductionBuild(t *testing.T) {
 	root, err := os.Getwd()
 	if err != nil {

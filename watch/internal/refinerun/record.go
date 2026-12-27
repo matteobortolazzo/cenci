@@ -316,9 +316,14 @@ func (k Key) defaultName(backend string) string {
 }
 
 // Launch is what Reserve records before anything spawns: the reserving
-// process (pid and /proc start time), the backend, the tmux socket and session
+// process (pid and /proc start time), the backend, the socket, the tmux session
 // the window will be created in (tmux only), the launch ID the run will carry
 // and the terminal name it will be given.
+//
+// Socket is the tmux server socket for tmux. For Herdr it is the endpoint of the
+// Core the terminal will live on, which every later read of the run uses; empty
+// means the ambient Core of whoever reads. Reserve refuses a Herdr socket that is
+// not a clean absolute path.
 //
 // Session is the BARE tmux session name, as list-panes reports it, never the
 // exact target "=<name>": the classifier compares it with the listed session
@@ -356,6 +361,10 @@ type Placement struct {
 
 // Record is a record file: schema 3, or a read-only schema 1 or 2 record, whose
 // Subject and evidence are empty, and whose Generation is empty for schema 1.
+//
+// Socket is the Launch's: the tmux server socket, or for a Herdr run the endpoint
+// of its Core, which every later read and stop of the run uses. An empty Herdr
+// Socket, as on records from earlier releases, means the ambient Core.
 //
 // Generation is the host-private token that authorizes Confirm and Release.
 // Only the Fresh result of the Reserve that minted it carries it; every other
@@ -517,7 +526,11 @@ func (s *Store) Reserve(ctx context.Context, k Key, l Launch) (Result, error) {
 	if requestedBy == "" {
 		requestedBy = RequestedByNone
 	}
-	if !validLaunch(l) || !validRequester(requestedBy) {
+	// A Core socket that is not clean could never be read or killed through
+	// (herdr.InspectAt and herdr.Kill refuse it), so such a run could never be
+	// verified. Existing records keep validLaunch's rule.
+	if !validLaunch(l) || !validRequester(requestedBy) ||
+		(l.Backend == BackendHerdr && l.Socket != "" && herdr.TerminalScope(l.Socket) == "") {
 		return unknown(ErrInvalid)
 	}
 	runName := l.Name
@@ -573,7 +586,7 @@ func (s *Store) Lookup(ctx context.Context, k Key) (Result, error) {
 //
 // For a Herdr run Confirm also binds the evidence a later check verifies. It
 // checks ownership under the lock, then, with the lock released, makes one Core
-// get of the address and reads the terminal process's start identity and Core
+// get of the address, on the reservation's stored endpoint, and reads the terminal process's start identity and Core
 // instance through the HostProcess seam, then takes the lock again, re-checks the
 // reservation and writes the placement. A reservation replaced meanwhile is
 // ErrNotOwned and is not touched. If any read fails, or does not match the
@@ -609,13 +622,13 @@ func (s *Store) Confirm(k Key, launchID, generation string, p Placement) error {
 }
 
 // attest reads the evidence of the Herdr terminal at address, outside the store
-// lock: one Core get (the Terminal seam), then one read of the terminal process
-// (the HostProcess seam). It returns the empty evidence whenever any piece is
+// lock: one Core get on the reservation's Core (terminal), then one read of the
+// terminal process (the HostProcess seam). It returns the empty evidence whenever any piece is
 // missing or malformed, or the reading would not verify against the reservation
 // itself (another name, a state other than live). herdr.Match decides that last
 // part, so Confirm and the later check use the same comparison.
 func (s *Store) attest(rec Record, address string) evidence {
-	term, res := s.seams.Terminal(context.Background(), address)
+	term, res := s.terminal(context.Background(), rec.Socket, address)
 	if res != herdr.Present || term.Address != address || term.Pid <= 1 {
 		return evidence{}
 	}

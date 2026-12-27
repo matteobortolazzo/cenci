@@ -31,6 +31,8 @@ const (
 	rcLaunchID2 = "fedcba9876543210fedcba9876543210"
 	rcContainer = "claude-cenci-widgets-1a2b3c4d"
 	rcSocket    = "/tmp/tmux-1000/cenci"
+	// rcCoreSocket is the Herdr Core endpoint of an rcWorld.
+	rcCoreSocket = "/tmp/cenci-core/core.sock"
 	rcSession   = "acme/widgets #42"
 )
 
@@ -141,6 +143,8 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("HC_TERMINAL_ID", "")
+	// The endpoint a Herdr launch records; the pinned seams below answer for it.
+	t.Setenv("HC_SOCKET", rcCoreSocket)
 	w := &rcWorld{
 		t:       t,
 		ledger:  &fakeLedger{},
@@ -148,7 +152,7 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 		ctrl:    &mockCtrl{session: "work"},
 	}
 	w.storeDir = filepath.Join(t.TempDir(), "cenci", "refine-runs")
-	w.store = refinerun.New(w.storeDir, refinerun.Options{Seams: refinerun.Seams{
+	seams := refinerun.Seams{
 		WindowPanes: func(string, string) ([]tmux.PaneProc, error) {
 			if !w.live && !w.paneOnly {
 				return nil, tmux.ErrWindowGone
@@ -202,7 +206,22 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 			}
 			return refinerun.HostState{Start: rcTerminalStart, Instance: rcCoreInstance}
 		},
-	}})
+	}
+	// A record that stores an endpoint is read through the pinned seams, which give
+	// the same readings for this world's one Core.
+	seams.HerdrAt = func(ctx context.Context, socket, target string) herdr.Result {
+		if socket != rcCoreSocket {
+			return herdr.Unreachable
+		}
+		return seams.Herdr(ctx, target)
+	}
+	seams.TerminalAt = func(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result) {
+		if socket != rcCoreSocket {
+			return herdr.Terminal{}, herdr.Unreachable
+		}
+		return seams.Terminal(ctx, address)
+	}
+	w.store = refinerun.New(w.storeDir, refinerun.Options{Seams: seams})
 	return w
 }
 
@@ -2011,7 +2030,6 @@ func (releaseFails) Release(refinerun.Key, string, string) error {
 }
 
 func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
-	const holder = "0123456789abcdef01234567"
 	gone := func(f *fakeLedger) { f.snap.Entries = nil }
 	for name, tc := range map[string]struct {
 		later      func(*fakeLedger)
@@ -2028,15 +2046,11 @@ func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
 			h.ordinary = true
-			key := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "ci-repair"}
-			h.ledger.snap.Entries = []capacity.Entry{{
-				HolderID: holder, Kind: capacity.KindCIRepair, Repo: "acme/widgets", Ticket: 42, Window: key.TerminalName(),
-				Socket: capacity.CoreSocket, LaunchID: strings.Repeat("a", 32), State: capacity.StateReserved,
-			}}
+			h.ledger.snap.Entries = []capacity.Entry{rcReservedEntry(capacity.KindCIRepair, "acme/widgets", 42, "ci-repair")}
 			h.ledger.later = tc.later
 
 			res, err := h.run(h.cenciRun(`{}`, func(o *Opts) {
-				o.Workflow, o.Reservation = "ci-repair", holder
+				o.Workflow, o.Reservation = "ci-repair", rcHolder
 				if tc.stuck {
 					o.Refine.Store = releaseFails{h.store}
 				}
@@ -2068,6 +2082,94 @@ func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
 				t.Errorf("run records = %v, %v; want kept %v", records, err, tc.stuck)
 			}
 		})
+	}
+}
+
+// -- #2122: a dispatch reservation runs the implement workflow ------------------
+
+var rcDispatchKinds = []capacity.Kind{capacity.KindImplement, capacity.KindPlan, capacity.KindReplan, capacity.KindResume}
+
+const rcHolder = "0123456789abcdef01234567"
+
+// rcReservedEntry is an open Core reservation of repo#ticket under the terminal
+// name of workflow.
+func rcReservedEntry(kind capacity.Kind, repo string, ticket int, workflow string) capacity.Entry {
+	key := refinerun.Key{Repo: repo, Issue: ticket, Workflow: workflow}
+	return capacity.Entry{
+		HolderID: rcHolder, Kind: kind, Repo: repo, Ticket: ticket, Window: key.TerminalName(),
+		Socket: capacity.CoreSocket, LaunchID: strings.Repeat("a", 32), State: capacity.StateReserved,
+	}
+}
+
+func (h *herdrWorld) runReserved(workflow, ticket string) (RemoteResult, error) {
+	return h.run(h.cenciRun(`{}`, func(o *Opts) { o.Workflow, o.Ticket, o.Reservation = workflow, ticket, rcHolder }))
+}
+
+func TestRemoteHerdrDispatchReservationLaunchesImplement(t *testing.T) {
+	for _, kind := range rcDispatchKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			h.ledger.snap.Entries = []capacity.Entry{rcReservedEntry(kind, "acme/widgets", 42, "implement")}
+			wantID := strings.Repeat("a", 32)
+
+			res, err := h.runReserved("implement", "42")
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			requireState(t, res, StateLaunched)
+			if res.LaunchID != wantID || len(h.issued) != 0 {
+				t.Errorf("launch ID = %q, minted %d; want the reservation's and none minted", res.LaunchID, len(h.issued))
+			}
+			calls := h.calls()
+			if len(calls) != 1 || !slices.Contains(calls[0], wantID) {
+				t.Errorf("herdr-core calls = %v, want one run carrying the reservation's launch ID", calls)
+			}
+		})
+	}
+}
+
+// A dispatch reservation is for one repository's implement run of one issue. Each
+// case gets the other fields right, so only the named one can refuse it.
+func TestRemoteHerdrDispatchReservationForAnotherRunLaunchesNothing(t *testing.T) {
+	for _, kind := range rcDispatchKinds {
+		for _, tc := range []struct {
+			name, workflow, ticket string
+			entry                  capacity.Entry
+		}{
+			{"another workflow", "ci-repair", "42", rcReservedEntry(kind, "acme/widgets", 42, "ci-repair")},
+			{"another issue", "implement", "43", func() capacity.Entry {
+				e := rcReservedEntry(kind, "acme/widgets", 43, "implement")
+				e.Ticket = 42
+				return e
+			}()},
+			{"another repository", "implement", "42", func() capacity.Entry {
+				e := rcReservedEntry(kind, "acme/widgets", 42, "implement")
+				e.Repo = "acme/other"
+				return e
+			}()},
+		} {
+			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				h.ordinary = true
+				h.ledger.snap.Entries = []capacity.Entry{tc.entry}
+
+				res, err := h.runReserved(tc.workflow, tc.ticket)
+
+				if err != nil {
+					t.Fatalf("RunResult: %v", err)
+				}
+				requireState(t, res, StateUnknown)
+				if res.Reason != reservationReason {
+					t.Errorf("reason = %q, want %q", res.Reason, reservationReason)
+				}
+				if calls := h.calls(); len(calls) != 0 || len(h.issued) != 0 {
+					t.Errorf("herdr-core calls = %v, minted %d; want nothing", calls, len(h.issued))
+				}
+				h.requireNoRecordFile()
+			})
+		}
 	}
 }
 
@@ -2345,8 +2447,47 @@ func TestRemoteHerdrReusedAddressNeverAttachesToAnotherTerminal(t *testing.T) {
 // --- #2028: a finished terminal Core still lists --------------------------------
 
 // rcFinishedRecovery is the recovery line of a finished terminal whose run is not
-// proven over, the only line that names `herdr-core rm`.
-const rcFinishedRecovery = "the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s, then run this command again"
+// proven over, the only line that names `herdr-core rm`. The last verb is
+// rcOnLaunchCore for a record that stores its Core endpoint, else empty.
+const rcFinishedRecovery = "the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s%s, then run this command again"
+
+// rcOnLaunchCore is the clause an address needs, being unique per Core only
+// (#2124). It names no path.
+const rcOnLaunchCore = " against the Core the run was launched on (set HC_SOCKET to it first)"
+
+// A tracked launch whose endpoint does not resolve says so once, and its record
+// has no Core to name. An untracked launch records nothing and says nothing.
+func TestRemoteHerdrUnresolvedEndpointWarnsForTrackedLaunchesOnly(t *testing.T) {
+	const warning = "warning: the Herdr Core endpoint did not resolve; this run is read through each reader's own Core\n"
+	for _, tc := range []struct{ ticket, want string }{{"42", warning}, {"tidy", ""}} {
+		t.Run(tc.ticket, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			t.Setenv("HC_SOCKET", "relative.sock")
+			set := func(o *Opts) { o.Ticket = tc.ticket }
+
+			if _, err := h.run(set); err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+
+			if got := h.warn.String(); got != tc.want {
+				t.Errorf("stderr = %q, want %q", got, tc.want)
+			}
+			if tc.want == "" {
+				return
+			}
+			h.finished = true
+			res, err := h.run(set)
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2", "")
+			if res.Recovery == nil || *res.Recovery != want {
+				t.Errorf("recovery = %v, want %q", res.Recovery, want)
+			}
+		})
+	}
+}
 
 // lookupFreshStore is the real store whose Lookup sees no record, so admission
 // reaches the record through Reserve.
@@ -2408,7 +2549,7 @@ func TestRemoteHerdrUnprovenFinishedTerminalRecoveryNamesTheRemoveCommand(t *tes
 					t.Fatalf("RunResult: %v", err)
 				}
 				requireState(t, res, StateUnknown)
-				want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2")
+				want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2", rcOnLaunchCore)
 				if res.Recovery == nil || *res.Recovery != want {
 					got := "null"
 					if res.Recovery != nil {

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 )
 
 // stateSchemaVersion is State's persisted schema version. Version 2 (#885)
@@ -327,14 +329,17 @@ type State struct {
 	// and goes back to 0 when a launch succeeds or a probe finds the target live.
 	TargetGoneTicks int `json:"targetGoneTicks,omitempty"`
 	// HoldReason is set while the supervisor cannot launch a worker: a missing tmux
-	// target (reasonLaunchTargetMissing), a Herdr Core target
-	// (reasonCoreLaunchUnavailable) or no target at all (noLaunchTargetReason). It
-	// keeps the status needs-input and is what `cenci babysit status` and the daemon
-	// read. A tick that finds the tmux target live (or switches to the enrolled
-	// session), a reset or a stop clears it; the last two reasons are raised again
-	// on each tick that needs a worker.
+	// target (reasonLaunchTargetMissing), an unavailable Herdr Core
+	// (reasonCoreOutage), a Core target with no endpoint (noCoreEndpointReason) or
+	// no target at all (noLaunchTargetReason). It keeps the status needs-input and
+	// is what `cenci babysit status` and the daemon read. A tick that finds the
+	// tmux target live (or switches to the enrolled session), a reset or a stop
+	// clears it; the others are cleared at the start of each tick and raised again
+	// by one that needs a worker.
 	HoldReason string `json:"holdReason,omitempty"`
-	// HoldDetail names the recorded session and socket and the recovery command.
+	// HoldDetail names the recorded session and socket and the recovery command for
+	// a missing tmux target. Every other hold's detail is path-free; the Core
+	// outage's ends with the next step, which is its clear command.
 	HoldDetail string `json:"holdDetail,omitempty"`
 
 	// The wait between ticks (#1712). All three are additive with no
@@ -373,6 +378,8 @@ type State struct {
 	// probe is the tick's one has-session answer for the recorded target (#1711),
 	// never persisted: see recordedTargetProbe.
 	probe *targetProbe
+	// coreDown is the Core readiness refusal of the current tick, never persisted.
+	coreDown *herdr.CoreReadiness
 }
 
 // automergePin is State.AutomergePin (#870): the sorted, de-duplicated closing

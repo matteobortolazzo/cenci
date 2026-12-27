@@ -245,6 +245,8 @@ func TestLaunchPassesRecordedSessionAndDir(t *testing.T) {
 			}
 			assertFlagValue(t, args, "--session", "work")
 			assertFlagValue(t, args, "--dir", "/repo/root")
+			// #2124: every site passes the repository the supervisor was armed for.
+			assertFlagValue(t, args, "--repo", "o/r")
 			if arg, _ := launchArg(calls, tc.workflow); tc.wantArg != "" && arg != tc.wantArg {
 				t.Errorf("launch argument = %q, want %q (the wrong attention site was driven)", arg, tc.wantArg)
 			}
@@ -352,17 +354,17 @@ func requireNoRun(t *testing.T, calls [][]string) {
 	}
 }
 
-// All six launch sites of a Core target hold: nothing is run, spent, reserved or
-// marked as sent, and the rest of the tick still happens.
-func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
-	green := []string{openPR(), ciCapGreen, `[]`, `[]`}
-	failing := []string{openPR(), ciCapFailing, `[]`, `[]`}
-	conflicting := []string{conflictingOpenPR("abc"), ciCapGreen, `[]`, `[]`}
-	for _, tc := range []struct {
-		name, workflow string
-		edit           func(*State)
-		responses      []string
-	}{
+// coreSites are the six launch sites of a supervisor, three branch writers and
+// three attention notices.
+type coreSite struct {
+	name, workflow string
+	edit           func(*State)
+	responses      []string
+}
+
+func coreSites() []coreSite {
+	green, failing, conflicting := greenResponses(), failingResponses(), conflictingResponses()
+	return []coreSite{
 		{"ci repair", "ci-repair", func(*State) {}, failing},
 		{"merge repair", "merge-repair", func(*State) {}, conflicting},
 		{"review", "babysit-review", func(*State) {},
@@ -372,7 +374,18 @@ func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
 		{"branch update attention", "babysit-attention", func(s *State) {
 			s.BranchUpdate = &branchUpdate{Outcome: branchUpdateUnsupported, Reason: unsupportedMergeQueue}
 		}, green},
-	} {
+	}
+}
+
+// noticeUnsent reports that no held notice or review key was marked as sent.
+func noticeUnsent(s State) bool {
+	return !s.CICapNotified && s.ConflictNotifiedSHA == "" && len(s.LaunchedKeys) == 0 && (s.BranchUpdate == nil || !s.BranchUpdate.Notified)
+}
+
+// P181: with no recorded endpoint all six launch sites start nothing, spend no
+// attempt and mark no notice as sent, and the rest of the tick still happens.
+func TestCoreArmedSupervisorWithNoEndpointHoldsEveryWorkerLaunch(t *testing.T) {
+	for _, tc := range coreSites() {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newCapHarness(t, 3)
 			withFleetAutomergeEnabled(t, true)
@@ -383,7 +396,14 @@ func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
 				t.Error("a Core target was probed on tmux")
 				return false, nil
 			}
+			previousRun := runCenci
+			runCenci = func([]string, string, ...string) (string, string, error) {
+				t.Error("a supervisor with no endpoint ran cenci run")
+				return "", "", errCenciNotStarted
+			}
+			t.Cleanup(func() { runCenci = previousRun })
 			s := coreState()
+			s.LaunchEndpoint = ""
 			tc.edit(&s)
 			before := s
 
@@ -392,6 +412,9 @@ func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
 			}
 
 			requireNoRun(t, calls)
+			if s.CurrentDelaySeconds != s.IntervalSeconds && tc.name == "ci repair" {
+				t.Errorf("delay = %d, want the base interval", s.CurrentDelaySeconds)
+			}
 			if s.FixAttempts != before.FixAttempts || s.ConflictFixAttempts != before.ConflictFixAttempts {
 				t.Errorf("attempts = %d/%d, want none spent", s.FixAttempts, s.ConflictFixAttempts)
 			}
@@ -404,13 +427,16 @@ func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
 			if s.AutomergeDecision == "" {
 				t.Error("no automerge decision recorded")
 			}
-			if s.HoldReason != reasonCoreLaunchUnavailable || s.Status != "needs-input" {
-				t.Errorf("hold = %q status %q, want the Core hold and needs-input", s.HoldReason, s.Status)
+			if s.HoldReason != noCoreEndpointReason("42") || s.Status != "needs-input" {
+				t.Errorf("hold = %q status %q, want the no-endpoint hold and needs-input", s.HoldReason, s.Status)
+			}
+			if !strings.Contains(s.HoldReason, "cenci babysit reset 42 --backend herdr") || s.ClearCommand != "cenci babysit reset 42 --backend herdr" {
+				t.Errorf("hold = %q clear %q, want the --backend herdr reset", s.HoldReason, s.ClearCommand)
 			}
 			if !strings.Contains(s.HoldDetail, tc.workflow) || strings.Contains(s.HoldDetail, "/") {
 				t.Errorf("HoldDetail = %q, want a path-free detail naming %s", s.HoldDetail, tc.workflow)
 			}
-			if s.CICapNotified || s.ConflictNotifiedSHA != "" || len(s.LaunchedKeys) != 0 || s.BranchUpdate != nil && s.BranchUpdate.Notified {
+			if !noticeUnsent(s) {
 				t.Errorf("a held notice or key was marked as sent: %+v", s)
 			}
 			// A used-up CI budget is recorded even though its notice is held, so a
@@ -422,6 +448,71 @@ func TestCoreArmedSupervisorHoldsEveryWorkerLaunch(t *testing.T) {
 				t.Errorf("pane inventory reads = %v, want none", *reads)
 			}
 		})
+	}
+}
+
+// With an endpoint the three attention sites on Core start nothing, leave the
+// notice unsent and show the cap or branch-update reason.
+func TestCoreArmedAttentionSitesStartNothingAndShowTheirReason(t *testing.T) {
+	want := map[string]string{
+		"ci cap attention":           reasonCIRetryCap,
+		"merge repair cap attention": reasonMergeRepairRetryCap,
+		"branch update attention":    "input needed: branch update unsupported",
+	}
+	for _, tc := range coreSites() {
+		if tc.workflow != "babysit-attention" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCapHarness(t, 3)
+			var calls [][]string
+			withCommands(t, tc.responses, &calls)
+			previousRun := runCenci
+			runCenci = func([]string, string, ...string) (string, string, error) {
+				t.Error("an attention site ran cenci run")
+				return "", "", errCenciNotStarted
+			}
+			t.Cleanup(func() { runCenci = previousRun })
+			s := coreState()
+			tc.edit(&s)
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+
+			requireNoRun(t, calls)
+			if len(h.entries()) != 0 || !noticeUnsent(s) {
+				t.Errorf("entries %+v state %+v, want nothing sent", h.entries(), s)
+			}
+			if s.HoldReason != "" || s.Status != "needs-input" || !strings.HasPrefix(s.WaitReason, want[tc.name]) {
+				t.Errorf("hold %q status %q wait %q, want needs-input with %q", s.HoldReason, s.Status, s.WaitReason, want[tc.name])
+			}
+			if s.ClearCommand != "cenci babysit reset 42" {
+				t.Errorf("ClearCommand = %q, want the reset", s.ClearCommand)
+			}
+		})
+	}
+}
+
+// A tmux target keeps launching on tmux with --session and makes no Core entry.
+func TestTmuxTargetStillLaunchesOnTmuxWithNoCoreEntry(t *testing.T) {
+	h := newCapHarness(t, 3)
+	var calls [][]string
+	withCommands(t, failingResponses(), &calls)
+	s := coreState()
+	s.LaunchBackend, s.LaunchEndpoint, s.LaunchSession = refinerun.BackendTmux, "", "work"
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	argv, found := launchCallArgs(calls, "ci-repair")
+	if !found {
+		t.Fatalf("no ci-repair launch: %q", calls)
+	}
+	assertFlagValue(t, argv, "--session", "work")
+	if slices.Contains(argv, "--reservation") || slices.ContainsFunc(h.entries(), capacity.Entry.Core) {
+		t.Errorf("argv %q entries %+v, want no Core reservation", argv, h.entries())
 	}
 }
 
@@ -470,14 +561,15 @@ func TestTargetChangeClearsTheEarlierHoldAndCapacityWait(t *testing.T) {
 		{"Core hold, moved back to tmux", func() State {
 			s := coreState()
 			s.LaunchBackend, s.LaunchSession = refinerun.BackendTmux, "work"
-			s.HoldReason, s.Status = reasonCoreLaunchUnavailable, "needs-input"
+			s.HoldReason, s.Status = reasonCoreOutage, "needs-input"
 			return s
 		}, green, ""},
 		{"inherited capacity wait", func() State {
 			s := coreState()
+			s.LaunchEndpoint = ""
 			s.CapacityWait = &capacityWait{Reason: capacity.ReasonMachineCap}
 			return s
-		}, []string{openPR(), ciCapFailing, `[]`, `[]`}, reasonCoreLaunchUnavailable},
+		}, []string{openPR(), ciCapFailing, `[]`, `[]`}, noCoreEndpointReason("42")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newCapHarness(t, 3)
@@ -1189,7 +1281,7 @@ func TestLaunchCIRepairArgumentIsNumericFirst(t *testing.T) {
 	}
 	want := []string{os.Args[0], "run", "ci-repair",
 		"42 PR #42 (" + branch + ") has failing CI checks: lint, test (3.11), e2e #2. Diagnose, fix, test, commit, and push without force-pushing.",
-		"--agent", "codex", "--session", "work", "--dir", "/repo/root", "--unattended"}
+		"--agent", "codex", "--session", "work", "--dir", "/repo/root", "--repo", "o/r", "--unattended"}
 	if !slices.Equal(got, want) {
 		t.Errorf("cenci run argv =\n %q\nwant\n %q", got, want)
 	}
@@ -1197,9 +1289,10 @@ func TestLaunchCIRepairArgumentIsNumericFirst(t *testing.T) {
 
 // #1497: launch() pins every worker it starts as unattended. Called directly,
 // one row per workflow (both babysit-attention sites included), the argv is the
-// exact `cenci run` line ending in `--dir <d> --unattended`; merge-repair keeps
-// its forced `--agent claude --model opus`. The empty-LaunchDir row proves the
-// pin does not ride on the optional `--dir`.
+// exact `cenci run` line ending in `--dir <d> --repo <o/r> --unattended` (#2124:
+// the state's repository, before the pin); merge-repair keeps its forced
+// `--agent claude --model opus`. The empty-LaunchDir row proves neither rides on
+// the optional `--dir`.
 func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 	const (
 		session = "work"
@@ -1208,7 +1301,7 @@ func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 	for _, tc := range []struct {
 		name, workflow, arg, agent, launchDir string
 		enrollment                            string   // dispatch.repos[] entries for o/r; empty means none
-		wantTail                              []string // everything after `run <workflow> <arg>`
+		wantTail                              []string // after `run <workflow> <arg>`, without the --repo pair
 	}{
 		{"babysit-review", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "codex", dir, "",
 			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
@@ -1258,12 +1351,30 @@ func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 			if !found {
 				t.Fatalf("no %s launch recorded: %#v", tc.workflow, calls)
 			}
-			want := append([]string{os.Args[0], "run", tc.workflow, tc.arg}, tc.wantTail...)
+			tail := slices.Insert(slices.Clone(tc.wantTail), len(tc.wantTail)-1, "--repo", "o/r")
+			want := append([]string{os.Args[0], "run", tc.workflow, tc.arg}, tail...)
 			if !slices.Equal(got, want) {
 				t.Errorf("cenci run argv =\n %q\nwant\n %q", got, want)
 			}
 		})
 	}
+}
+
+// #2124: a state that names no repository still passes the flag, so `cenci run`
+// refuses the empty value instead of reading the checkout's origin.
+func TestLaunchPassesAnEmptyRepositoryRatherThanOmittingIt(t *testing.T) {
+	var calls [][]string
+	withCommands(t, nil, &calls)
+	s := State{PR: "42", Agent: "codex", LaunchSession: "work"}
+
+	if err := launch(&s, "babysit-attention", "42 CI retry cap reached", nil); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	args, found := launchCallArgs(calls, "babysit-attention")
+	if !found {
+		t.Fatalf("no launch recorded: %#v", calls)
+	}
+	assertFlagValue(t, args, "--repo", "")
 }
 
 // #1455: `cenci run` exit status 3 (window spawned, post-spawn setup failed)
