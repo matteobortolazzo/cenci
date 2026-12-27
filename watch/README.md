@@ -2120,6 +2120,12 @@ cenci dispatch status   [--dir <path>] [--config <path>] [--json]
 | `unenroll` | `--dir`, `--config`, `--repo owner/name` | Removes the `repos` entry. Idempotent: unenrolling a repo that isn't enrolled exits `0` with `Not enrolled: owner/name`. `--repo` unenrolls by name without touching git — use it when the repo's directory has moved or been deleted. `--repo` and an explicitly-passed `--dir` are mutually exclusive (exit `2`) since only one can identify the target. |
 | `status` | `--dir`, `--config`, `--json` | Prints the current enrollment state without mutating anything. `--json` emits a single pinned line: `{"repo":"owner/name","dir":"/abs/path","enrolled":true,"session":"a-work","loop":{...}}`; when not enrolled, `dir` is still the **detected** absolute dir (not empty) and `session` is empty, even if the config file doesn't exist yet. Human output likewise names the session: `Enrolled owner/name (dir) → session a-work`, or `Enrolled owner/name (dir); no tmux session set` when unset. It then prints `Memory headroom: <N>%`, then `dailyQuota: off` or `dailyQuota: N per local day (used X)` (the unreadable variant is `dailyQuota: N per local day (daily quota state unreadable: <reason>)`), the repo's effective [machine-local filters](#machine-local-filters), a `Default holds:` line and `Config: <path>`, the config file actually loaded. The `Default holds:` line names the [default-held labels](#machine-local-filters) still held for the repo after positive-filter releases, plus the fixed parent rule: `Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with sub-issues`, or `Default holds: parents with sub-issues` when every label is released. The filter lines are `Filters: unrestricted`, or one `Filters: <dimension> <values>` line per configured dimension in the order `milestones`, `labelsAll`, `labelsAny`, `labelsNone` (labels quoted, e.g. `Filters: labelsAny ["bug" "enhancement"]`). `--json` adds `"configPath":"/abs/config.json"` and `"filters":{"restricted":true,"milestones":[3],"labelsAll":[],"labelsAny":[],"labelsNone":[],"defaultHolds":["Manual","Host","Followup","epic"]}` — the five lists are always arrays, never `null`, and a repo with no filters, or that is not enrolled, reports `restricted:false` with empty arrays. `filters.defaultHolds` is the held label names only (default spelling, in the order `Manual`, `Host`, `Followup`, `epic`); the parent rule appears only in the human line. Duplicates are already collapsed. Filters are read from the selected user config only; an invalid `filters` block makes `status` exit `1`. |
 
+An enrollment also holds `cenci babysit` to its repository: forwarded requests and
+host commands from inside `dir` are bound to it (see
+[`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786)). Enroll the
+primary checkout, so that the worktrees under it are covered, and check the
+`owner/name` that `enroll` prints, because enrollment reads `origin` once.
+
 Exit codes are consistent across all three verbs: `0` when the verb ran successfully
 (enrolled/not-enrolled is a result, not a failure), `1` on a detection/IO error
 (`cenci dispatch <verb>: <reason>` on stderr), `2` on bad flags (including the
@@ -4712,9 +4718,15 @@ When upgrading, two mixed versions still let the child look the repository up in
 checkout: a new daemon whose installed `cenci` binary is older (update `cenci` on the
 host, then `cenci daemon restart`), and a daemon older than the generation marker
 (`cenci daemon restart`). Separately, commands you run on the host (arm, `status`,
-`stop`, `reset`, `resolve`, `wake`) resolve the repository in the current directory, so
-do not trust them inside a sandbox-writable checkout; see "Remaining gaps" in
-[`docs/tmux.md`](docs/tmux.md).
+`stop`, `reset`, `resolve`, `wake`) use the repository
+[enrolled](#enrollment-cenci-dispatch-enrollunenrollstatus) for the current directory
+(#2112). In a checkout that is not enrolled they refuse a repository enrolled at another
+directory and name that directory: run the command there. A host config that exists but
+cannot be read or parsed fails them all, `stop` included, with an error naming the file.
+The advice not to trust them inside a sandbox-writable checkout still applies to
+unenrolled checkouts; see "Remaining gaps" in [`docs/tmux.md`](docs/tmux.md). Enroll
+the primary checkout and check the repository name that `cenci dispatch enroll` prints,
+because enrollment reads `origin` once.
 The wait, the reaper and the cost comparison with the previous flow are in
 [`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786).
 
@@ -5056,9 +5068,18 @@ container or runtime all nack **arm request could not be matched to its sandbox
 launch**. A bound container that is gone
 (sandbox containers run with `--rm`, so a stopped one is removed and inspect reports
 it missing; the daemon does not read the container's running state), has no
-`/workspace` mount or whose `origin` does not match nacks **host repo not found**, and
-a failed or unparsable container inspect nacks as a **probe failed** rather than being
-treated as "no match". An unresolvable pane nacks separately.
+`/workspace` mount or whose `origin` does not match nacks **host repo could not be
+resolved**, and
+a failed or unparsable container inspect nacks **host repo resolution failed** rather than
+being treated as "no match". An unresolvable pane nacks separately.
+
+The resolved checkout must then pass the
+[enrollment rule](docs/babysit.md#forwarded-acknowledgement-1786) (#2112), for paned and
+paneless arms alike. An enrolled checkout is held to its repository, and a repository
+enrolled at another directory is refused from an unenrolled one, both with **host repo
+could not be resolved**. A host config that exists but cannot be read or parsed, or two
+repositories enrolled at one directory, nacks **host repo resolution failed**. The check
+takes effect once `cenci` is updated on the host and the daemon restarted.
 
 A missing identity has its own refusal, sent before any tmux, container or process
 work (ticket #1601):
@@ -5088,9 +5109,11 @@ open` have no record, so arm their PRs on the host.
 The host also caps live supervisors: a new (repo, PR) is refused with **arm supervisor
 limit reached** once that repo has 8 live supervisors or the host has 24, counting the
 host babysit state directory plus arms still spawning. The per-repo count is keyed by
-the repo the daemon verified against the container's `origin`, which the spawned
-supervisor takes from the daemon and records, so a container that rewrites its `origin`
-can still consume slots under another repo's name and fill the shared host-wide limit.
+the repo the daemon verified against the container's `origin` and the host enrollment of
+its checkout, which the spawned
+supervisor takes from the daemon and records, so a container in an unenrolled checkout
+that rewrites its `origin` can still consume slots under another unenrolled repo's name
+and fill the shared host-wide limit.
 A forwarded arm is admitted only for the spelling GitHub itself reports, so a re-cased
 `origin` cannot start a second supervisor. Another spelling is refused with **host repo
 could not be resolved** (a failed or slow host lookup with **host repo resolution failed**
@@ -5135,8 +5158,13 @@ runtime, and a record that is missing, not Active (for example Exited) or cannot
 checked because Herdr Core is unreachable — nacks **babysit control request could
 not be matched to its sandbox launch**, so the caller cannot tell which check failed.
 A container or record that does not resolve to the requested repo nacks **host repo
-not found**, and a check that runs past its time budget nacks with the timeout
-reason. Finally the host acts only on a state file whose recorded repository is the
+could not be resolved**, and a check that runs past its time budget nacks with the timeout
+reason. The arm's [enrollment rule](docs/babysit.md#forwarded-acknowledgement-1786)
+applies here too (#2112): a checkout enrolled for another repository, or an unenrolled
+one naming a repository enrolled elsewhere, nacks **host repo could not be resolved**,
+and a broken host config or an ambiguous directory nacks **host repo resolution failed**,
+so a broken config blocks forwarded stop and status as well. Neither reply carries a host
+path or the enrolled repository's name. Finally the host acts only on a state file whose recorded repository is the
 verified one (compared case-insensitively): a state file recorded for another
 repository is answered as **no supervisor found** and is left untouched, with
 nothing signalled and no status returned. The host CLI `cenci babysit stop` and

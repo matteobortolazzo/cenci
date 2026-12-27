@@ -266,13 +266,17 @@ func (c *armSeamCalls) recordedResolves() []armResolveCall {
 	return slices.Clone(c.resolves)
 }
 
-// isolateArmEnv points XDG_STATE_HOME at a fresh temp directory and clears
-// CENCI_LAUNCH_ID, returning the babysit state directory under it (not yet
-// created: a missing directory counts as zero live supervisors).
+// isolateArmEnv points XDG_STATE_HOME and XDG_CONFIG_HOME at fresh temp
+// directories and clears CENCI_LAUNCH_ID, returning the babysit state directory
+// under the first (not yet created: a missing directory counts as zero live
+// supervisors). The config home holds no host config, so nothing is enrolled
+// until a test writes one (writeHostConfig), and a developer's real enrollment
+// is never read (#2112).
 func isolateArmEnv(t *testing.T) string {
 	t.Helper()
 	stateHome := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv(sandbox.LaunchIDEnvName, "")
 	return filepath.Join(stateHome, "cenci", "babysit")
 }
@@ -3455,25 +3459,31 @@ func TestForwardedArm_SeamCounts(t *testing.T) {
 var armCoreRun = ctlRun{key: refinerun.Key{Repo: "o/a", Issue: 21, Workflow: refinerun.WorkflowRefine}, backend: refinerun.BackendHerdr,
 	launchID: armTestLaunchID, address: "t5c6", container: "claude-cenci-r-6", runtime: "docker"}
 
-// placeCoreRun places armCoreRun in w, whose probes then answer for it as a live
-// terminal, and returns a launch lookup over the store. gone, once set, makes the
-// launch read as ended.
+// placeCoreRun is placeRun of armCoreRun.
 func placeCoreRun(t *testing.T, w *ctlRecordWorld, gone *atomic.Bool) func(context.Context, string) (refinerun.LaunchMatch, error) {
+	t.Helper()
+	return placeRun(t, w, gone, armCoreRun)
+}
+
+// placeRun places run, a Core run with armCoreRun's issue, workflow and address,
+// in w, whose probes then answer for it as a live terminal, and returns a launch
+// lookup over the store. gone, once set, makes the launch read as ended.
+func placeRun(t *testing.T, w *ctlRecordWorld, gone *atomic.Bool, run ctlRun) func(context.Context, string) (refinerun.LaunchMatch, error) {
 	t.Helper()
 	terminal, processes := w.seams.Terminal, w.seams.LaunchProcesses
 	w.seams.Terminal = func(ctx context.Context, target string) (herdr.Terminal, herdr.Result) {
-		if target != armCoreRun.address || gone.Load() {
+		if target != run.address || gone.Load() {
 			return terminal(ctx, target)
 		}
 		return herdr.Terminal{Address: target, Name: "21-refine", CreatedMs: ctlCreatedMs, Pid: ctlTermPid, State: "live"}, herdr.Present
 	}
 	w.seams.LaunchProcesses = func(ctx context.Context, rt, container, id string) ([]sandbox.ProcTarget, error) {
-		if id != armCoreRun.launchID || gone.Load() {
+		if id != run.launchID || gone.Load() {
 			return processes(ctx, rt, container, id)
 		}
 		return make([]sandbox.ProcTarget, 1), nil
 	}
-	w.place(t, armCoreRun)
+	w.place(t, run)
 	return refinerun.New(w.dir, refinerun.Options{Seams: w.seams}).LookupLaunch
 }
 
@@ -3488,11 +3498,17 @@ type paneless struct {
 
 func newPaneless(t *testing.T, start func(*exec.Cmd) error) *paneless {
 	t.Helper()
+	return newPanelessRun(t, armCoreRun, start)
+}
+
+// newPanelessRun is newPaneless over a store holding run instead (placeRun).
+func newPanelessRun(t *testing.T, run ctlRun, start func(*exec.Cmd) error) *paneless {
+	t.Helper()
 	p := &paneless{d: newArmSpawnTestDaemon()}
 	p.d.armSpawn = p.d.hostArmSpawn
 	p.calls = installArmSeams(t, failingPane(errArmPaneGone), fixedRepoDir("/repo"), start)
 	p.records = newCtlRecordWorld(t, filepath.Join(t.TempDir(), "cenci", "refine-runs"))
-	lookup := placeCoreRun(t, p.records, &p.gone)
+	lookup := placeRun(t, p.records, &p.gone, run)
 	p.d.babysitLaunchLookup = func(ctx context.Context, id string) (refinerun.LaunchMatch, error) {
 		p.lookups.Add(1)
 		return lookup(ctx, id)
@@ -3685,4 +3701,247 @@ func TestForwardedArm_CoreUnreachableIsRefusedAndStartsNothing(t *testing.T) {
 			p.requireNothingStarted(t)
 		})
 	}
+}
+
+// -- #2112: the host enrollment -------------------------------------------------
+//
+// The host config maps a checkout to its repository, and a sandbox cannot write
+// it. These tests run the real container resolver over real git checkouts, so
+// whatever the checkout's git config claims passes the origin check.
+
+// writeHostConfig writes body as the host config under the XDG_CONFIG_HOME
+// isolateArmEnv pinned and returns its path. Call it after the harness is built.
+func writeHostConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := hostConfigPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func hostConfigPath(t *testing.T) string {
+	t.Helper()
+	home := os.Getenv("XDG_CONFIG_HOME")
+	if home == "" {
+		t.Fatal("XDG_CONFIG_HOME is not pinned: isolateArmEnv must run first")
+	}
+	return filepath.Join(home, "cenci", "config.json")
+}
+
+type hostEnrollment struct {
+	Repo string `json:"repo"`
+	Dir  string `json:"dir"`
+}
+
+// enrollRepos writes a host config holding exactly these enrollments.
+func enrollRepos(t *testing.T, repos ...hostEnrollment) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"dispatch": map[string]any{"repos": repos}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeHostConfig(t, string(body))
+}
+
+// useRealResolver resolves through the real hostrepo.ResolveContainer over a fake
+// docker reporting checkout as container's /workspace source. installArmSeams'
+// cleanup restores the seam.
+func useRealResolver(t *testing.T, container, checkout string) {
+	t.Helper()
+	shimDir := t.TempDir()
+	writeFakeRuntime(t, shimDir, "docker", filepath.Join(t.TempDir(), "docker.log"), map[string]string{container: checkout})
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	armResolveContainerRepo = hostrepo.ResolveContainer
+}
+
+// linkedWorktreePath is what a sandbox in an unenrolled checkout can make of one
+// of its worktrees: a path under it that is a link into target.
+func linkedWorktreePath(t *testing.T, target string) string {
+	t.Helper()
+	worktrees := filepath.Join(t.TempDir(), ".worktrees")
+	if err := os.MkdirAll(worktrees, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(worktrees, "y")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// addWorktree gives primary a first commit and a linked worktree at path. The
+// commit identity comes from isolateGitEnv.
+func addWorktree(t *testing.T, primary, path string) {
+	t.Helper()
+	wtGit(t, primary, "commit", "-q", "--allow-empty", "-m", "init")
+	wtGit(t, primary, "worktree", "add", "-q", path)
+}
+
+// countCanonical counts the daemon's gh calls. installArmSeams' cleanup restores
+// the seam.
+func countCanonical() *atomic.Int32 {
+	n := &atomic.Int32{}
+	armCanonicalRepo = func(_ context.Context, repo string) (string, error) {
+		n.Add(1)
+		return repo, nil
+	}
+	return n
+}
+
+// requireRefusedBeforeAnything is a refused arm of (repo, 42) that also made no
+// gh call.
+func requireRefusedBeforeAnything(t *testing.T, d *Daemon, calls *armSeamCalls, ghCalls *atomic.Int32, resp ipc.ArmResponse, reason, repo string) {
+	t.Helper()
+	if resp != nack(reason) {
+		t.Errorf("resp = %+v, want %+v", resp, nack(reason))
+	}
+	if n := ghCalls.Load(); n != 0 {
+		t.Errorf("gh calls = %d, want 0", n)
+	}
+	requireArmLeftNoTrace(t, d, calls, repo)
+}
+
+// Each row builds a sandbox's checkout and the host enrollment, then arms repo
+// from that checkout with a bound pane. Every row's origin check passes.
+func TestHostArmSpawn_Enrollment_Refusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		repo string
+		// setup returns the container's checkout and writes the host config.
+		setup func(t *testing.T) string
+		want  string
+	}{
+		{"rewritten origin in an enrolled checkout", "o/b", func(t *testing.T) string {
+			dir := newOriginCheckout(t, "https://github.com/o/b.git")
+			enrollRepos(t, hostEnrollment{"o/a", dir})
+			return dir
+		}, ReasonArmHostRepoNotFound},
+		{"url insteadOf in an enrolled checkout", "o/b", func(t *testing.T) string {
+			dir := newOriginCheckout(t, "https://github.com/o/a.git")
+			wtGit(t, dir, "config", "url.https://github.com/o/b.insteadOf", "https://github.com/o/a")
+			if got := wtGit(t, dir, "remote", "get-url", "origin"); got != "https://github.com/o/b.git" {
+				t.Fatalf("get-url = %q, want the rewrite to apply", got)
+			}
+			enrollRepos(t, hostEnrollment{"o/a", dir})
+			return dir
+		}, ReasonArmHostRepoNotFound},
+		{"unenrolled checkout, repository enrolled elsewhere", "o/b", func(t *testing.T) string {
+			enrollRepos(t, hostEnrollment{"o/b", t.TempDir()})
+			return newOriginCheckout(t, "https://github.com/o/b.git")
+		}, ReasonArmHostRepoNotFound},
+		{"unenrolled worktree path linking into an enrolled directory", "o/b", func(t *testing.T) string {
+			enrolledDir := newOriginCheckout(t, "https://github.com/o/b.git")
+			enrollRepos(t, hostEnrollment{"o/b", enrolledDir})
+			return linkedWorktreePath(t, enrolledDir)
+		}, ReasonArmHostRepoNotFound},
+		{"linked worktree outside the enrolled directory", "o/a", func(t *testing.T) string {
+			primary := newOriginCheckout(t, "https://github.com/o/a.git")
+			outside := filepath.Join(t.TempDir(), "outside")
+			addWorktree(t, primary, outside)
+			enrollRepos(t, hostEnrollment{"o/a", primary})
+			return outside
+		}, ReasonArmHostRepoNotFound},
+		{"two repositories at one directory", "o/a", func(t *testing.T) string {
+			dir := newOriginCheckout(t, "https://github.com/o/a.git")
+			enrollRepos(t, hostEnrollment{"o/a", dir}, hostEnrollment{"o/b", dir})
+			return dir
+		}, ReasonArmHostRepoProbeFailed},
+		{"config that is not JSON", "o/a", func(t *testing.T) string {
+			writeHostConfig(t, `{"dispatch":`)
+			return newOriginCheckout(t, "https://github.com/o/a.git")
+		}, ReasonArmHostRepoProbeFailed},
+		{"config that cannot be read", "o/a", func(t *testing.T) string {
+			if err := os.MkdirAll(hostConfigPath(t), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return newOriginCheckout(t, "https://github.com/o/a.git")
+		}, ReasonArmHostRepoProbeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateGitEnv(t)
+			d := newArmSpawnTestDaemon()
+			calls := installArmSeams(t, fixedPane(boundPane()), nil, okStart())
+			checkout := tc.setup(t)
+			useRealResolver(t, armTestContainer, checkout)
+			// Positive control: without the enrollment check, the checkout passes.
+			if _, err := hostrepo.ResolveContainer(t.Context(), armTestRuntime, armTestContainer, tc.repo); err != nil {
+				t.Fatalf("ResolveContainer = %v, want the fixture to pass the origin check", err)
+			}
+			ghCalls := countCanonical()
+
+			resp := d.hostArmSpawn(armReqFor(tc.repo, 42))
+
+			requireRefusedBeforeAnything(t, d, calls, ghCalls, resp, tc.want, tc.repo)
+		})
+	}
+}
+
+// An admitted arm starts its supervisor in the container's own checkout, not in
+// the enrolled directory.
+func TestHostArmSpawn_Enrollment_Admitted(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) string
+	}{
+		{"the enrolled directory", func(t *testing.T) string {
+			dir := newOriginCheckout(t, "https://github.com/o/a.git")
+			enrollRepos(t, hostEnrollment{"o/a", dir})
+			return dir
+		}},
+		{"a linked worktree under the enrolled directory", func(t *testing.T) string {
+			primary := newOriginCheckout(t, "https://github.com/o/a.git")
+			worktree := filepath.Join(primary, ".worktrees", "slug")
+			addWorktree(t, primary, worktree)
+			enrollRepos(t, hostEnrollment{"o/a", primary})
+			return worktree
+		}},
+		{"unenrolled checkout, repository enrolled nowhere", func(t *testing.T) string {
+			enrollRepos(t, hostEnrollment{"o/other", t.TempDir()})
+			return newOriginCheckout(t, "https://github.com/o/a.git")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateGitEnv(t)
+			d := newArmSpawnTestDaemon()
+			calls := installArmSeams(t, fixedPane(boundPane()), nil, okStart())
+			checkout := tc.setup(t)
+			useRealResolver(t, armTestContainer, checkout)
+
+			resp := d.hostArmSpawn(armReqFor("o/a", 42))
+
+			if !resp.OK {
+				t.Fatalf("nack %q, want an ack", resp.Reason)
+			}
+			cmd := calls.capturedCmd()
+			assertArgAfter(t, cmd.Args, "--dir", checkout)
+			if cmd.Dir != checkout {
+				t.Errorf("cmd.Dir = %q, want the container's own checkout %q", cmd.Dir, checkout)
+			}
+		})
+	}
+}
+
+// A paneless arm's run record names o/b, which the checkout's rewritten origin
+// agrees with, but the checkout is enrolled as o/a.
+func TestForwardedArm_PanelessRecordOfAnotherThanTheEnrolledRepoIsRefused(t *testing.T) {
+	isolateGitEnv(t)
+	run := armCoreRun
+	run.key.Repo = "o/b"
+	p := newPanelessRun(t, run, okStart())
+	checkout := newOriginCheckout(t, "https://github.com/o/b.git")
+	useRealResolver(t, run.container, checkout)
+	enrollRepos(t, hostEnrollment{"o/a", checkout})
+	ghCalls := countCanonical()
+	captureLog(t)
+
+	resp := p.request(func(r *ipc.ArmRequest) { r.Repo = "o/b" })
+
+	if n := p.lookups.Load(); n != 1 {
+		t.Errorf("record lookups = %d, want 1", n)
+	}
+	requireRefusedBeforeAnything(t, p.d, p.calls, ghCalls, resp, ReasonArmHostRepoNotFound, "o/b")
 }

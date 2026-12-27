@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
@@ -238,6 +239,27 @@ func enrolledEntry(path, repo string) (json.RawMessage, bool) {
 // repo might be this one's. Every error text is a fixed string: it is recorded
 // as a reason and must not echo config content.
 func Load(path string) (Index, error) {
+	repos, err := enrollments(path)
+	if err != nil || repos == nil {
+		return nil, err
+	}
+	index := Index{}
+	for _, r := range repos {
+		index.Add(r.Repo, r.Mode, r.Agent, r.PlanAgent, r.ImplementAgent)
+	}
+	return index, nil
+}
+
+// enrollment is one dispatch.repos[] element that names a repository. Dir stays
+// raw so that only PlaceCheckout judges it.
+type enrollment struct {
+	Repo                                        string
+	Dir, Mode, Agent, PlanAgent, ImplementAgent json.RawMessage
+}
+
+// enrollments is the strict decoding Load and PlaceCheckout share: nil when
+// there is no file or no repos list, else the entries with a non-blank repo.
+func enrollments(path string) ([]enrollment, error) {
 	if path == "" {
 		return nil, errors.New("unresolved fleet config path")
 	}
@@ -262,19 +284,175 @@ func Load(path string) (Index, error) {
 	if dispatch == nil || len(dispatch.Repos) == 0 {
 		return nil, nil
 	}
-	var repos []struct {
-		Repo                                   string
-		Mode, Agent, PlanAgent, ImplementAgent json.RawMessage
-	}
+	var repos []enrollment
 	if err := json.Unmarshal(dispatch.Repos, &repos); err != nil {
 		return nil, errors.New("dispatch.repos is not an array of repository objects")
 	}
-	index := Index{}
+	return slices.DeleteFunc(repos, func(r enrollment) bool { return strings.TrimSpace(r.Repo) == "" }), nil
+}
+
+// Placement is what the host enrollment says about one checkout (#2112).
+type Placement struct {
+	// Repo is the repository enrolled at the checkout, as enrolled; "" when the
+	// checkout is in no enrolled directory.
+	Repo string
+	// PathEnrolled says the checkout's cleaned path is itself in an enrolled
+	// directory, so Repo is not only what a link at that path points into.
+	PathEnrolled bool
+	dirs         map[string][]string
+}
+
+// DirsOf returns the directories repo (matched ignoring case) is enrolled at,
+// none when it is not enrolled.
+func (p Placement) DirsOf(repo string) []string {
+	return p.dirs[strings.ToLower(strings.TrimSpace(repo))]
+}
+
+// PlaceCheckout maps checkout, an absolute directory, to the repository the
+// host config at path enrolls there, and records where each repository is
+// enrolled. The config is the authority because a sandbox cannot write it.
+//
+// The checkout's cleaned path and its symlink-resolved path are each matched
+// against every enrolled directory, cleaned and resolved. For each form the
+// deepest directory wins. Two different repositories, at one depth or across
+// the two forms, are an error naming both, so replacing a checkout's directory
+// with a symlink never moves it out of its enrollment.
+//
+// A sandbox can replace anything inside the directory it is mounted at. An
+// enrolled directory's resolved path therefore stops counting when it is an
+// ancestor of the directory itself, or does not follow an enrolled directory
+// around the recorded path (dropSwappedLinks). An enrollment below the checkout
+// never holds it, however its link points. An enrolled directory whose resolved
+// path does not count, or cannot be read, still counts by its cleaned path, and
+// none of this is an error.
+//
+// Known gap: the config cannot tell an operator's alias from a swapped link.
+// An enrolled directory under a sandbox mount that is not itself enrolled (an
+// unenrolled parent such as ~/Repos) can be replaced with a link, and the
+// link's target then counts.
+//
+// A missing file enrolls nothing. Everything else that leaves the answer
+// unknown is an error: a file Load refuses, a dir that is neither blank nor an
+// absolute path string, and a checkout that cannot be resolved while some
+// directory is enrolled.
+func PlaceCheckout(path, checkout string) (Placement, error) {
+	repos, err := enrollments(path)
+	if err != nil {
+		return Placement{}, err
+	}
+	var placed []enrolledDir
+	p := Placement{dirs: map[string][]string{}}
 	for _, r := range repos {
-		if strings.TrimSpace(r.Repo) == "" {
+		if len(r.Dir) == 0 || string(r.Dir) == "null" {
 			continue
 		}
-		index.Add(r.Repo, r.Mode, r.Agent, r.PlanAgent, r.ImplementAgent)
+		value, err := stringValue(r.Dir)
+		if err != nil {
+			return Placement{}, errors.New("a dispatch.repos dir is not a string")
+		}
+		dir := strings.TrimSpace(value)
+		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			return Placement{}, errors.New("a dispatch.repos dir is not an absolute path")
+		}
+		dir = filepath.Clean(dir)
+		repo := strings.TrimSpace(r.Repo)
+		key := strings.ToLower(repo)
+		p.dirs[key] = append(p.dirs[key], dir)
+		// A directory that cannot be resolved keeps only its cleaned path, and so
+		// does a link to its own ancestor, which is never another name for it.
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil || strictlyWithin(resolved, dir) {
+			resolved = ""
+		}
+		placed = append(placed, enrolledDir{repo, dir, resolved})
 	}
-	return index, nil
+	if len(placed) == 0 {
+		return p, nil
+	}
+	if !filepath.IsAbs(checkout) {
+		return Placement{}, errors.New("the checkout path is not absolute")
+	}
+	resolved, err := filepath.EvalSymlinks(checkout)
+	if err != nil {
+		return Placement{}, fmt.Errorf("the checkout path %s cannot be resolved: %w", checkout, err)
+	}
+	// Recorded paths are judged first, so a resolved path dropped there cannot go
+	// on to judge the others.
+	placed = dropSwappedLinks(placed, func(e enrolledDir) string { return e.dir })
+	placed = dropSwappedLinks(placed, func(e enrolledDir) string { return e.resolved })
+	cleaned := filepath.Clean(checkout)
+	for _, form := range []string{cleaned, resolved} {
+		var found []string // the repositories of the deepest directory holding form
+		depth := 0
+		for _, e := range placed {
+			// An enrollment below the checkout does not hold it. Only the recorded
+			// path of the checkout rules one out for both forms: a checkout swapped
+			// for a link to an ancestor of its enrollment stays enrolled.
+			if strictlyWithin(cleaned, e.dir) || strictlyWithin(form, e.dir) {
+				continue
+			}
+			for _, dir := range []string{e.dir, e.resolved} {
+				// Every directory holding form is a prefix of it: longer is deeper.
+				if dir == "" || len(dir) < depth || !within(dir, form) {
+					continue
+				}
+				if len(dir) > depth {
+					found, depth = nil, len(dir)
+				}
+				found = append(found, e.repo)
+			}
+		}
+		if form == cleaned && len(found) > 0 {
+			p.PathEnrolled = true
+		}
+		for _, repo := range found {
+			switch {
+			case p.Repo == "":
+				p.Repo = repo
+			case !strings.EqualFold(p.Repo, repo):
+				return Placement{}, fmt.Errorf("the checkout is in the enrolled directories of two repositories, %s and %s", p.Repo, repo)
+			}
+		}
+	}
+	return p, nil
 }
+
+// enrolledDir is one enrolled directory: its cleaned path, and its
+// symlink-resolved path while that counts, else "".
+type enrolledDir struct {
+	repo, dir, resolved string
+}
+
+// dropSwappedLinks returns placed without each resolved path that does not
+// follow the enrolled directories around it. base names the path an enrollment
+// encloses others by. A directory recorded under it must resolve to the same
+// place under that enrollment's resolved path.
+func dropSwappedLinks(placed []enrolledDir, base func(enrolledDir) string) []enrolledDir {
+	kept := slices.Clone(placed)
+	for i, e := range placed {
+		for _, outer := range placed {
+			// Nesting is decided by the recorded path, never by where it resolves.
+			from := base(outer)
+			if e.resolved == "" || from == "" || !strictlyWithin(from, e.dir) {
+				continue
+			}
+			rel, err := filepath.Rel(from, e.dir)
+			if err != nil || e.resolved != filepath.Join(outer.resolved, rel) {
+				kept[i].resolved = ""
+			}
+		}
+	}
+	return kept
+}
+
+// within reports whether path is dir or lies under it.
+func within(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// strictlyWithin reports whether path lies under dir.
+func strictlyWithin(dir, path string) bool { return path != dir && within(dir, path) }

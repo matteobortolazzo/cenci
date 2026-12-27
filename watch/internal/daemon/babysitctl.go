@@ -9,7 +9,8 @@ package daemon
 // -- the #1135 pane binding (bindPaneLaunch) when it carries a pane, an Active
 // refine-run record looked up by its launch ID (refinerun.Store.LookupLaunch)
 // otherwise -- and only for the repo resolved from that launch's own container
-// (hostrepo.ResolveContainer). The forwarded seams then refuse a state file
+// (hostrepo.ResolveContainer) and allowed by the host enrollment of its checkout
+// (#2112). The forwarded seams then refuse a state file
 // recorded for another repo (babysit.StopForwarded/StatusForwarded). Every log
 // line carries only the PR, the repo, the fixed reason and a fixed step label.
 
@@ -164,11 +165,13 @@ func (d *Daemon) handleBabysitStatus(req ipc.BabysitStatusRequest) ipc.BabysitSt
 //  4. a host-verified launch (verifyBabysitLaunch): the pane binding for a
 //     request with a pane, else an Active refine-run record;
 //  5. the repo resolved from that launch's own container
-//     (armResolveContainerRepo), which must be the requested repo.
+//     (armResolveContainerRepo), which must be the requested repo and allowed
+//     by the host enrollment of that checkout (armResolveEnrolledRepo, #2112).
 //
 // Steps 4 and 5 share armSpawnBudget; a deadline that passed during either is
-// the timeout reason. The resolved directory is discarded: it is a host path
-// and must never reach a reply.
+// the timeout reason. The resolved directory is discarded, and a resolution
+// error is never logged: both can name host paths, which must never reach a
+// reply.
 func (d *Daemon) admitBabysitControl(kind string, req ipc.BabysitStopRequest) (int, string) {
 	n, err := strconv.Atoi(req.PR)
 	if err != nil || n <= 0 {
@@ -196,13 +199,13 @@ func (d *Daemon) admitBabysitControl(kind string, req ipc.BabysitStopRequest) (i
 		return 0, reason
 	}
 
-	_, err = armResolveContainerRepo(ctx, runtime, container, req.Repo)
+	_, step, err = armResolveEnrolledRepo(ctx, runtime, container, req.Repo)
 	if err == nil && ctx.Err() != nil {
-		err = ctx.Err()
+		step, err = "container resolution", ctx.Err()
 	}
 	if err != nil {
 		reason = armHostRepoFailureReason(err)
-		d.logBabysitControlReject(kind, req.PR, req.Repo, reason, "container resolution")
+		d.logBabysitControlReject(kind, req.PR, req.Repo, reason, step)
 		return 0, reason
 	}
 	return n, ""
