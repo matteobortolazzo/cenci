@@ -153,6 +153,10 @@ func newCoreRig(t *testing.T) *coreRig {
 			return []sandbox.ProcTarget{{}}, nil
 		},
 		RunningContainers: func(context.Context, string) ([]string, error) { return []string{coreContainer}, nil },
+		// A dead reservation finds no process on the host or in a sandbox, and
+		// never reads the real process table or runtimes.
+		HostLaunch: func(context.Context, string, string) refinerun.HostScan { return refinerun.HostClear },
+		Runtimes:   func() []string { return nil },
 		KillLaunch: func(_ context.Context, _, _, launchID string) error {
 			r.launchKills = append(r.launchKills, launchID)
 			if r.launchKillErr == nil {

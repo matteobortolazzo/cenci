@@ -65,6 +65,17 @@ func osReadEnv(int) ([]byte, bool, error) {
 	return nil, false, errEnvUnreadable
 }
 
+// osListPids always fails on Darwin: with no readable environment the host scan
+// can never prove a launch gone.
+func osListPids() ([]int, error) {
+	return nil, errProcUnreadable
+}
+
+// osProcOwner is never reached on Darwin, where the listing fails.
+func osProcOwner(int) (int, error) {
+	return 0, errProcUnreadable
+}
+
 // psCapWriter buffers up to limit bytes; a write past the cap fails, which stops
 // the copy from `ps`, and over reports it.
 type psCapWriter struct {

@@ -1408,7 +1408,9 @@ window), or `<number>-refine-<8 hex>` or `<number>-implement-<8 hex>` (the Herdr
 terminal), or wait for the backend that could not be read to answer, then run
 the command again. There is deliberately no release flag. A refusal for legacy tmux
 work has its own recovery line: see
-[Draining legacy tmux runs](#draining-legacy-tmux-runs).
+[Draining legacy tmux runs](#draining-legacy-tmux-runs). So does a reservation held
+because its launcher died and its program may still run: see
+[Recovering a held reservation](docs/herdr-run-identity.md#recovering-a-held-reservation).
 
 When Herdr Core still lists the run's own terminal as `finished` but its exit is
 not proven, there is nothing to close. The reason is `the run's Herdr terminal

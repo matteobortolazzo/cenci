@@ -135,8 +135,10 @@ func TestTicketClaimRetainsChangingRunWithCorruptNeighbor(t *testing.T) {
 
 func TestInventoryDeadReservationIsNotAnExit(t *testing.T) {
 	s, dir := newTestStore(t, Seams{
-		Process: func(int) (string, bool) { return "", false },
-		Herdr:   func(context.Context, string) herdr.Result { return herdr.Absent },
+		Process:    func(int) (string, bool) { return "", false },
+		Herdr:      func(context.Context, string) herdr.Result { return herdr.Absent },
+		HostLaunch: func(context.Context, string, string) HostScan { return HostClear },
+		Runtimes:   func() []string { return nil },
 	})
 	mustReserve(t, s, testKey(), Launch{LauncherPID: testPID, Backend: BackendHerdr, LaunchID: testLaunchID})
 	before := imageOf(t, dir)
