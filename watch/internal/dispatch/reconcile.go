@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
@@ -136,6 +137,9 @@ type Recovery struct {
 	Detail       string // human-readable log context
 }
 
+// WindowRef names one tmux pane of the daemon snapshot.
+type WindowRef struct{ Socket, PaneID string }
+
 // ReconcileInputs is the full, explicit input to Reconcile. Observations maps
 // ticketKey→first-seen-failing (the grace clock) and Attempts maps
 // ticketKey→prior durable attempt-comment count. Snapshot is nil when the
@@ -202,6 +206,14 @@ type ReconcileInputs struct {
 	OOMLastSeen   map[string]int64
 	OOMBaselines  map[string]map[string]int64
 	OOMRetries    map[string]int
+
+	// WindowRepos maps a tmux window to the enrolled repository whose directory
+	// it was launched in (resolveWindowRepos). A window with no entry may belong
+	// to any repository.
+	WindowRepos map[WindowRef]string
+	// CoreHeld marks, by planKey, the tickets the ledger still holds a Herdr
+	// Core entry or handoff mark for.
+	CoreHeld map[string]bool
 }
 
 // ReconcileResult is Reconcile's output. NextObservations is the grace map to
@@ -223,6 +235,9 @@ type ReconcileResult struct {
 	Escalated        []Ticket
 	NextOOMLastSeen  map[string]int64
 	NextOOMBaselines map[string]map[string]int64
+	// Unseen lists the tickets whose recovery was deferred because no window of
+	// theirs is visible while a Herdr Core worker may still be running.
+	Unseen []Ticket
 }
 
 // Reconcile is pure: identical ReconcileInputs yield an identical ordered
@@ -255,6 +270,16 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 	}
 
 	res := ReconcileResult{NextObservations: make(map[string]time.Time)}
+	// unseen defers a ticket with no window visible while a Herdr Core worker of
+	// it may still be running.
+	unseen := func(t Ticket, key string) bool {
+		if !in.CoreHeld[key] && !in.Snapshot.OwnedIncomplete {
+			return false
+		}
+		res.Unseen = append(res.Unseen, t)
+		deferObservation(in.Observations, res.NextObservations, key)
+		return true
+	}
 	// Holds include previously observed tickets whose repository could not
 	// be read at all. Those tickets won't appear in the loop below.
 	for key, held := range in.HeldTickets {
@@ -388,7 +413,10 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 					deferObservation(in.Observations, res.NextObservations, key)
 					continue
 				}
-				if hasLiveWindow(t.Number, in.Snapshot) || t.HasOpenPR {
+				if hasLiveWindow(t, in.Snapshot, in.WindowRepos) || t.HasOpenPR {
+					continue
+				}
+				if unseen(t, key) {
 					continue
 				}
 				firstSeen, ok := in.Observations[key]
@@ -445,6 +473,9 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 				}
 				if deferred {
 					deferObservation(in.Observations, res.NextObservations, key)
+					continue
+				}
+				if in.LaunchVerdicts[key] == LaunchVerdictNone && unseen(t, key) {
 					continue
 				}
 				firstSeen, ok := in.Observations[key]
@@ -544,8 +575,11 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 						deferObservation(in.Observations, res.NextObservations, key)
 						continue
 					}
-					if hasLiveWindow(t.Number, in.Snapshot) || t.HasOpenPR {
+					if hasLiveWindow(t, in.Snapshot, in.WindowRepos) || t.HasOpenPR {
 						deferObservation(in.Observations, res.NextObservations, key)
+						continue
+					}
+					if unseen(t, key) {
 						continue
 					}
 					firstSeen, ok := in.Observations[key]
@@ -606,7 +640,10 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 				deferObservation(in.Observations, res.NextObservations, key)
 				continue
 			}
-			if hasLiveWindow(t.Number, in.Snapshot) || t.HasOpenPR {
+			if hasLiveWindow(t, in.Snapshot, in.WindowRepos) || t.HasOpenPR {
+				continue
+			}
+			if unseen(t, key) {
 				continue
 			}
 			firstSeen, ok := in.Observations[key]
@@ -671,8 +708,11 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 					deferObservation(in.Observations, res.NextObservations, key)
 					continue
 				}
-				if hasLiveWindow(t.Number, in.Snapshot) || t.HasOpenPR {
+				if hasLiveWindow(t, in.Snapshot, in.WindowRepos) || t.HasOpenPR {
 					deferObservation(in.Observations, res.NextObservations, key)
+					continue
+				}
+				if unseen(t, key) {
 					continue
 				}
 				firstSeen, ok := in.Observations[key]
@@ -733,6 +773,9 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 			deferObservation(in.Observations, res.NextObservations, key)
 			continue
 		}
+		if in.LaunchVerdicts[key] == LaunchVerdictNone && unseen(t, key) {
+			continue
+		}
 
 		// The failure signal holds. Start or continue the grace clock, keeping the
 		// original first-seen time so the window survives restart/renumber races.
@@ -754,7 +797,7 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 			continue
 		}
 		attempts := in.Attempts[key]
-		win := matchingWindow(t.Number, in.Snapshot)
+		win := matchingWindow(t, in.Snapshot, in.WindowRepos)
 		name, lastStatus := windowDetail(t.Number, win)
 		// Dead in a surviving pane (#1292): the launch is provably dead but a
 		// window named for the ticket is still open, so the comments say so
@@ -1063,19 +1106,35 @@ func planHealPastPlanning(t Ticket) (past, known bool) {
 	}
 }
 
-// hasLiveWindow reports whether the snapshot holds a window for this ticket that
-// is not stopped. A window named "<number>" or "<number>-..." with any status
-// other than "stopped" is live; a missing or stopped window is dead.
-func hasLiveWindow(number int, snap *watch.StateSnapshot) bool {
+// numberedWindow reports whether name is "<number>" or "<number>-...".
+func numberedWindow(number int, name string) bool {
+	prefix := strconv.Itoa(number)
+	return name == prefix || strings.HasPrefix(name, prefix+"-")
+}
+
+// ticketWindow reports whether w may be a window of t: named for its number and
+// not positively another repository's. An owned run names its repository, and a
+// tmux window is placed by repos (resolveWindowRepos). A row that says neither
+// counts.
+func ticketWindow(t Ticket, w watch.WindowState, repos map[WindowRef]string) bool {
+	if !numberedWindow(t.Number, w.WindowName) {
+		return false
+	}
+	if w.IsOwnedRun() {
+		return w.RepoKey == "" || w.RepoKey == herdr.RepoKey(t.Repo)
+	}
+	repo, placed := repos[WindowRef{Socket: w.Socket, PaneID: w.PaneID}]
+	return !placed || strings.EqualFold(repo, t.Repo)
+}
+
+// hasLiveWindow reports whether the snapshot holds a window of t (ticketWindow)
+// that is not stopped; a missing or stopped window is dead.
+func hasLiveWindow(t Ticket, snap *watch.StateSnapshot, repos map[WindowRef]string) bool {
 	if snap == nil {
 		return false
 	}
-	prefix := strconv.Itoa(number)
 	for _, w := range snap.Windows {
-		if w.WindowName != prefix && !strings.HasPrefix(w.WindowName, prefix+"-") {
-			continue
-		}
-		if w.Status != "stopped" {
+		if ticketWindow(t, w, repos) && w.Status != "stopped" {
 			return true
 		}
 	}
@@ -1096,7 +1155,7 @@ func hasLiveWindow(number int, snap *watch.StateSnapshot) bool {
 func sessionLive(t Ticket, key string, in ReconcileInputs) (live, deferred bool) {
 	switch in.LaunchVerdicts[key] {
 	case LaunchVerdictNone:
-		return hasLiveWindow(t.Number, in.Snapshot), false
+		return hasLiveWindow(t, in.Snapshot, in.WindowRepos), false
 	case LaunchVerdictLive:
 		return true, false
 	case LaunchVerdictDead:
@@ -1106,17 +1165,15 @@ func sessionLive(t Ticket, key string, in ReconcileInputs) (live, deferred bool)
 	}
 }
 
-// matchingWindow returns the first window named for this ticket, regardless of
+// matchingWindow returns the first window of t (ticketWindow), regardless of
 // status, so a recovery can report the dead window's name and last status.
-func matchingWindow(number int, snap *watch.StateSnapshot) *watch.WindowState {
+func matchingWindow(t Ticket, snap *watch.StateSnapshot, repos map[WindowRef]string) *watch.WindowState {
 	if snap == nil {
 		return nil
 	}
-	prefix := strconv.Itoa(number)
 	for i := range snap.Windows {
-		w := &snap.Windows[i]
-		if w.WindowName == prefix || strings.HasPrefix(w.WindowName, prefix+"-") {
-			return w
+		if ticketWindow(t, snap.Windows[i], repos) {
+			return &snap.Windows[i]
 		}
 	}
 	return nil

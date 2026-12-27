@@ -60,6 +60,7 @@ const (
 	reasonStopKilled           = "the run's Herdr terminal was killed; its record is kept until a later lookup proves the exit"
 	reasonStopRunChanged       = "the run's Herdr terminal or its process no longer matches what was verified, so nothing was stopped"
 	reasonStopStale            = "the last check of the run took too long, so nothing was stopped; try again"
+	ReasonStopNotIdle          = "the run's Herdr terminal does not report done or idle, so nothing was stopped"
 )
 
 // maxObservationAge caps how old Stop's final Core observation may be when the
@@ -119,6 +120,16 @@ const maxObservationAge = 500 * time.Millisecond
 // cleaned up is nothing to signal and counts as stopped. Errors from the seams are
 // never shown: every reason is fixed.
 func (s *Store) Stop(ctx context.Context, handle string) (StopResult, error) {
+	return s.stop(ctx, handle, false)
+}
+
+// StopIdle is Stop for an unattended caller: the final Core observation must
+// also report the terminal done or idle, so a resumed program is not killed.
+func (s *Store) StopIdle(ctx context.Context, handle string) (StopResult, error) {
+	return s.stop(ctx, handle, true)
+}
+
+func (s *Store) stop(ctx context.Context, handle string, idleOnly bool) (StopResult, error) {
 	nr, err := s.resolveHandle(handle)
 	if err != nil {
 		outcome := OutcomeUnknown
@@ -162,7 +173,7 @@ func (s *Store) Stop(ctx context.Context, handle string) (StopResult, error) {
 	// terminal and its process again on the same endpoint, with the lock released.
 	// The clock is read first, so a slow read counts toward the observation's age.
 	observed := s.seams.Now()
-	if reason := s.stillVerified(ctx, socket, rec); reason != "" {
+	if reason := s.stillVerified(ctx, socket, rec, idleOnly); reason != "" {
 		return StopResult{Outcome: OutcomeUnknown, Reason: reason}, nil
 	}
 
@@ -202,8 +213,9 @@ func (s *Store) Stop(ctx context.Context, handle string) (StopResult, error) {
 // identity (herdr.Match, with the Core instance the host process reads now), and
 // the recorded terminal process is not gone and has its recorded start. It
 // returns "" when all hold, reasonTerminalUnreadable when Core could not be read
-// and reasonStopRunChanged for everything else.
-func (s *Store) stillVerified(ctx context.Context, socket string, rec Record) string {
+// and reasonStopRunChanged for everything else. With idleOnly, a verified
+// terminal that is not Idle returns ReasonStopNotIdle.
+func (s *Store) stillVerified(ctx context.Context, socket string, rec Record, idleOnly bool) string {
 	term, res := s.seams.TerminalAt(ctx, socket, rec.Address)
 	switch res {
 	case herdr.Present:
@@ -217,6 +229,9 @@ func (s *Store) stillVerified(ctx context.Context, socket string, rec Record) st
 	ident := herdr.Identity{Address: rec.Address, Name: rec.Name, CreatedMs: ev.createdMs, Pid: ev.pid, Instance: ev.instance}
 	if herdr.Match(ident, term, host.Instance) != herdr.VerifyVerified || host.Gone || host.Start != ev.start {
 		return reasonStopRunChanged
+	}
+	if idleOnly && !term.Idle() {
+		return ReasonStopNotIdle
 	}
 	return ""
 }

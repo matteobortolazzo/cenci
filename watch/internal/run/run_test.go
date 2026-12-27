@@ -1714,7 +1714,7 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"refine herdr", "", func(o *Opts) {
 			o.Workflow, o.Ticket, o.Backend, o.Dir = "refine", "42", "herdr", "/work/repo"
-		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN CENCI_STOP_QUESTIONS; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"implement tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "implement", "42" },
 			"session: work\nwindow:  42-implement\ncommand: cenci open -- '/cenci:implement 42'\ntemplate: built-in\n"},
 		{"refine codex", "", func(o *Opts) { o.Workflow, o.Ticket, o.Agent = "refine", "42", "codex" },

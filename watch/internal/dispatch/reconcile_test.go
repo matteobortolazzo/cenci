@@ -181,6 +181,132 @@ func TestReconcileStoppedWindowIsDead(t *testing.T) {
 	}
 }
 
+// livenessBranches is one past-grace fixture per branch that reads window
+// liveness; each produces exactly one recovery with no window visible.
+func livenessBranches() map[string]func() ReconcileInputs {
+	return map[string]func() ReconcileInputs{
+		"failure path":   workingInputs,
+		"stray working":  inputNeededAndWorkingInputs,
+		"heal refined":   planHealRefinedInputs,
+		"heal escalated": func() ReconcileInputs { return planHealInputNeededInputs("Input Needed") },
+		"heal awaiting":  planHealPlannedAwaitingInputInputs,
+		"plan missing": func() ReconcileInputs {
+			in := workingInputs()
+			in.Tickets = []Ticket{{Repo: "o/r", Number: 42, Labels: []string{"Planned"}}}
+			in.Plans = nil
+			return in
+		},
+	}
+}
+
+// A live worker of one repository does not mark the same issue number live in
+// another (#2053). Only a positive match to another repository excludes a row.
+func TestReconcileRepositoryScopedLiveness(t *testing.T) {
+	ref := WindowRef{Socket: "/s", PaneID: "%1"}
+	tmuxRow := watch.WindowState{WindowName: "42-implement", Status: "running", Socket: ref.Socket, PaneID: ref.PaneID}
+	ownedRow := func(repoKey string) watch.WindowState {
+		return watch.WindowState{WindowName: "42-implement-0123abcd", Status: "running", Owned: watch.OwnedHerdr, RepoKey: repoKey}
+	}
+	for name, tt := range map[string]struct {
+		row   watch.WindowState
+		repos map[WindowRef]string
+		live  bool
+	}{
+		"owned run of another repository": {row: ownedRow(herdr.RepoKey("o/other"))},
+		"owned run of this repository":    {row: ownedRow(herdr.RepoKey("O/R")), live: true},
+		"owned run with no repo key":      {row: ownedRow(""), live: true},
+		"tmux window of another repo":     {row: tmuxRow, repos: map[WindowRef]string{ref: "o/other"}},
+		"tmux window of this repo":        {row: tmuxRow, repos: map[WindowRef]string{ref: "O/R"}, live: true},
+		"tmux window not mapped":          {row: tmuxRow, live: true},
+		"mapping of another socket":       {row: tmuxRow, repos: map[WindowRef]string{{Socket: "/t", PaneID: "%1"}: "o/other"}, live: true},
+		"mapping of another pane":         {row: tmuxRow, repos: map[WindowRef]string{{Socket: "/s", PaneID: "%2"}: "o/other"}, live: true},
+	} {
+		for branch, inputs := range livenessBranches() {
+			t.Run(name+"/"+branch, func(t *testing.T) {
+				in := inputs()
+				in.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{tt.row}}
+				in.WindowRepos = tt.repos
+				res := Reconcile(in)
+				if want := map[bool]int{true: 0, false: 1}[tt.live]; len(res.Recoveries) != want {
+					t.Fatalf("got %d recoveries, want %d: %+v", len(res.Recoveries), want, res.Recoveries)
+				}
+			})
+		}
+	}
+}
+
+// The recovery comment never names another repository's window.
+func TestReconcileRecoveryIgnoresAnotherRepositorysWindow(t *testing.T) {
+	in := workingInputs()
+	in.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{
+		{WindowName: "42-theirs", Status: "stopped", PaneID: "%1"},
+	}}
+	in.WindowRepos = map[WindowRef]string{{PaneID: "%1"}: "o/other"}
+	rec := onlyRecovery(t, Reconcile(in))
+	if strings.Contains(rec.Comment, "42-theirs") || !strings.Contains(rec.Comment, "`42` is gone") {
+		t.Errorf("comment names another repository's window: %q", rec.Comment)
+	}
+}
+
+// With no window visible, a ledger Core entry or mark, or incomplete owned
+// runs, makes liveness unknown: every branch keeps its grace clock and recovers
+// nothing (#2053).
+func TestReconcileUnseenCoreWorkerDefers(t *testing.T) {
+	causes := map[string]func(*ReconcileInputs){
+		"ledger holds the ticket": func(in *ReconcileInputs) { in.CoreHeld = map[string]bool{"o/r#42": true} },
+		"owned runs incomplete":   func(in *ReconcileInputs) { in.Snapshot.OwnedIncomplete = true },
+	}
+	for cause, apply := range causes {
+		for branch, inputs := range livenessBranches() {
+			t.Run(cause+"/"+branch, func(t *testing.T) {
+				in := inputs()
+				apply(&in)
+				res := Reconcile(in)
+				if len(res.Recoveries) != 0 {
+					t.Fatalf("unknown liveness recovered: %+v", res.Recoveries)
+				}
+				if ts := res.NextObservations["o/r#42"]; !ts.Equal(in.Observations["o/r#42"]) {
+					t.Errorf("grace clock = %v, want preserved %v", ts, in.Observations["o/r#42"])
+				}
+				if len(res.Unseen) != 1 || res.Unseen[0].Number != 42 {
+					t.Errorf("Unseen = %+v, want #42", res.Unseen)
+				}
+			})
+		}
+	}
+}
+
+// What is not unknown: a dead launch verdict still recovers, another ticket's
+// entry defers nothing, and a visible window or open PR is judged as before.
+func TestReconcileUnseenCoreWorkerNarrow(t *testing.T) {
+	for name, tt := range map[string]struct {
+		apply      func(*ReconcileInputs)
+		recoveries int
+	}{
+		"dead verdict": {func(in *ReconcileInputs) {
+			in.LaunchVerdicts = map[string]LaunchVerdict{"o/r#42": LaunchVerdictDead}
+		}, 1},
+		"another ticket is held": {func(in *ReconcileInputs) { in.CoreHeld = map[string]bool{"o/r#7": true, "o/x#42": true} }, 1},
+		"window is visible": {func(in *ReconcileInputs) {
+			in.Snapshot.Windows = []watch.WindowState{{WindowName: "42-x", Status: "running"}}
+		}, 0},
+		"open PR": {func(in *ReconcileInputs) { in.Tickets[0].HasOpenPR = true }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := workingInputs()
+			in.CoreHeld = map[string]bool{"o/r#42": true}
+			tt.apply(&in)
+			res := Reconcile(in)
+			if len(res.Recoveries) != tt.recoveries || len(res.Unseen) != 0 {
+				t.Fatalf("recoveries = %+v, Unseen = %+v; want %d and none", res.Recoveries, res.Unseen, tt.recoveries)
+			}
+			if _, ok := res.NextObservations["o/r#42"]; ok {
+				t.Error("the observation must be cleared")
+			}
+		})
+	}
+}
+
 // An owned Herdr run's row (#2062) counts for liveness like any window: a
 // running or waiting run holds the ticket, a stopped one is recovered.
 func TestReconcileOwnedRowLiveness(t *testing.T) {

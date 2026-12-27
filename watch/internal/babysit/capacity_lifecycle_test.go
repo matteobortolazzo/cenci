@@ -2456,6 +2456,32 @@ func TestCoreRepair_SlotIsKeptUntilAProvenExitAndFreedOnce(t *testing.T) {
 	}
 }
 
+// #2053: a babysit reconcile reads tmux, which never names a Core worker, so a
+// complete inventory with no window releases no dispatch Core entry.
+func TestCoreDispatch_ACompleteTmuxInventoryNeverReleasesADispatchCoreEntry(t *testing.T) {
+	h := newCoreHost(t)
+	h.key = refinerun.Key{Repo: capRepo, Issue: 42, Workflow: refinerun.WorkflowImplement}
+	permit := h.admitAs(os.Getpid(), capacity.Request{
+		Kind: capacity.KindImplement, Repo: capRepo, Ticket: 42,
+		Socket: capacity.CoreSocket, Window: h.key.TerminalName(), Dir: capRepoDir, LaunchID: coreLaunch,
+	})
+	h.record(true)
+	if err := h.ledger.Confirm(permit, capacity.Confirmation{Socket: capacity.CoreSocket, Window: h.key.TerminalName(), LaunchID: coreLaunch}); err != nil {
+		t.Fatal(err)
+	}
+	// A tmux worker whose window is gone makes the reconcile read a tmux listing;
+	// freeing its entry proves the listing was read and was complete.
+	h.seedImplement(1)
+	h.removeWindow("", "100-implement")
+	h.advance(refinerun.CoreLaunchGrace)
+
+	h.reconcile()
+
+	if got := h.entries(); len(got) != 1 || !got[0].Core() || h.released != 1 {
+		t.Errorf("entries = %+v, freed %d; want the tmux worker freed and the dispatch Core entry kept", got, h.released)
+	}
+}
+
 // A reservation this supervisor could not settle is settled from the same run
 // evidence by its next tick.
 func TestCoreRepair_AReservationLeftReservedIsSettledFromTheRunEvidence(t *testing.T) {

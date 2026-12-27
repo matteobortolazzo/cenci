@@ -13,6 +13,7 @@ Captures the lesson from ticket #265: when a bounded-retry counter is added alon
 - **Carry the grace observation forward on apply failure**: When an apply mutation fails, the pure engine assumed the observation would clear because the mutation would land. It didn't, so re-inject the original first-seen time from the loaded state rather than letting the grace clock silently restart. This preserves the timing across retries (same pattern as the pure engine's grace-period logic).
 
 - **First observation always defers mutations**: A ticket observed for the first time gets `firstSeen = Now`, so `Now.Sub(firstSeen) == 0 < GracePeriod` on that initial pass regardless of what `Now` is set to in the test. Tests expecting mutations from a single `applyReconcile` call against a virgin ticket will fail silently — either seed a prior observation timestamp in the initial `ReconcileState.Observations` before calling `applyReconcile`, or use a two-pass test where pass 1 records the observation and pass 2 (with advanced time) crosses the grace period. Tickets without prior state are always Write Only on their first pass (#883).
+- **Print a recovery command only for a state that can act on it**: `Store.Stop` refuses any run that is not `Active`, so a hold that names `cenci runs stop <handle>` must carry the `if it still lists the run as active` condition, on every later pass too (#2053).
 
 ## Example Pattern
 
@@ -286,6 +287,33 @@ enrolled `dispatch.repos[]` entry holding the checkout, else its GitHub `origin`
 `GH_REPO` or an `upstream` remote cannot point it at another issue of the same number. An
 `awaiting-input` draft is refused before any of this, and the refusal names the attended
 re-run too, because only the ticket thread shows whether a gate stop ended auto-resume.
+
+## Repository-scoped window liveness (#2053)
+
+Issue numbers repeat across repositories, so `hasLiveWindow`, `matchingWindow` and
+sibling serialization (`ticketActive`) share one matcher, `ticketWindow`. A window named
+for the number counts unless it is positively another repository's:
+
+- an owned run row with a non-empty `repo_key` of another repository does not count;
+- a tmux window is excluded only when its name matches the tmux inventory's and its
+  recorded directory is exactly another enrolled repository's (`resolveWindowRepos`, read
+  only with two or more enrolled directories);
+- everything else counts, including a subdirectory, a worktree, a second checkout, a
+  directory two repositories share and an unreadable inventory.
+
+A `Decide` dry run reads no tmux. A `--reconcile` dry run reads tmux and the ledger and
+writes nothing.
+
+**Unknown liveness defers recovery.** A missing row proves nothing about a Herdr Core
+worker (a stale Core view removes rows). So with no live window, recovery defers
+(`deferObservation`) while the ledger holds a Core entry or handoff mark for the ticket,
+or the snapshot sets `ownedIncomplete`. This covers the plan heals, the inverse leak and
+the `Working` paths; a `dead` launch verdict still recovers. An unreadable ledger keeps the
+old rules and logs `reconcile: <reason>; recovery does not wait for Herdr Core workers
+this pass`. A deferring pass logs one line: `reconcile: recovery deferred for
+<owner/repo>#<n>[, ...]: no live window, but a Herdr Core worker may still be
+running (a capacity ledger entry or handoff mark, or incomplete owned runs, which one
+unreadable run record can cause)`.
 
 ## Launch-ID liveness (#1292)
 
@@ -1254,7 +1282,9 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   worker that finished for now is free for this pass's admissions.
 - **Reconcile housekeeping.** `RunReconcileOnce` calls `reconcileCapacity` first (not on a dry
   run, and not stopped by a held reconcile state): it reads the ledger without a lock, and with
-  no entry does nothing and reads no tmux. Otherwise it reads the inventory of each ledger
+  no entry and no handoff mark does nothing and reads no tmux or Core. It also drops the marks
+  of runs proven gone (**Finished Core workers** below). With entries it reads the inventory of
+  each ledger
   socket and calls `Reconcile`, logging `reconcile: capacity: released the <kind> reservation
   of "<owner/repo>#<n>" (no worker window "<name>")` per freed entry (the ledger's strings are
   printed quoted, and a ledger entry whose strings carry a control character or are over-long
@@ -1276,7 +1306,7 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   or an `Input Needed` stop: a planning or sizing escalation, the rebase-conflict stop, the
   review-stage stop) keeps its slot, and its `worker already reserved` entry refuses the
   resume of an answered `Input Needed` ticket, until a human closes the window. A pass
-  releases that entry, never the window: nothing is closed or killed, `windowcleanup.go`
+  releases that tmux entry, never the window: nothing is closed or killed, `windowcleanup.go`
   stays the only closer, and the release leaves the ledger at schema 3. `releaseFinishedWorkers`
   (`capacity.go`) runs at two call sites, both outside a dry run: in `applyDispatch`'s
   non-dry-run branch after `settleOwnReservations` and before `admitDecisions`, and in
@@ -1312,6 +1342,48 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   unaccounted slot (`Unjoined`). Known residual: a resume launched after the release can sit
   beside the stale `done` `<n>-implement` window, which `hasLiveWindow` treats as live for a
   resumed run with no launch-ID verdict.
+- **Finished Core workers (#2053, `core_capacity.go`).** A Herdr Core entry is never released
+  by the rule above. No production path creates a dispatch Core entry until dispatch launches
+  on Core (#1681), so the handoff and close below are inert until then.
+  - **Handoff.** At the same two call sites, a `confirmed` dispatch-kind Core entry with a run
+    handle, unchanged since the snapshot stamp, is moved to a slot-free handoff mark
+    (`Ledger.HandOff`) when all hold: exactly one owned row has the repository's implement
+    terminal name, its `repo_key` and workflow `implement`; the row is `done`; `Inspect` on the
+    handle is `verified` with the same repository, number, workflow, address and launch ID; and
+    the ticket carries `In Review` or `Input Needed`, or `Planned`, without `Working`, or the
+    row reads `workflow complete`. It stops nothing and logs `<prefix>: capacity: handed off
+    the <kind> reservation of "<owner/repo>#<n>" (finished at <label>; its terminal stays
+    open)`.
+  - **Close.** Only after `Admit` granted the ticket's next launch, so every other gate has
+    passed, and before any label edit or spawn. For each mark of the ticket, a run already
+    proven gone just drops the mark. Otherwise the run must verify, a fresh issue read must
+    show it open, assigned to you alone, with `Input Needed` for a resume or `Planned`
+    otherwise, no `Working` and no default hold, and a fresh snapshot read last must be
+    complete (`ownedIncomplete` unset) and show the same address `done`. Dispatch then calls
+    `Store.Stop`, the only kill path, and launches only once the run is proven gone and, after
+    a stop, the pre-launch re-read passes again. **It kills an idle finished terminal even if the owner is attached to it and has typed
+    text without sending it; that text is lost.** Typing that the daemon has published makes
+    the row `running`, which holds. A terminal that resumed is not killed: Core must still report
+    it done or idle at the last check. Time bounds are in
+    [herdr-run-identity.md](herdr-run-identity.md#dispatch-close-and-its-time-bounds-2053).
+  - **Holds.** Anything else releases the permit (slot and unmarked quota unit), edits no label
+    and skips the ticket with one of these reasons:
+
+    ```
+    capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise see the logged cause
+    capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop <handle>`
+    capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise `cenci sandbox reap-orphans`
+    ```
+
+    A failed second pre-launch re-read skips with its own `pre-launch:` reason. A terminal killed whose sandbox launch kill then fails holds with the "not proven
+    finished" reason.
+  - **Mark drop.** A mark is dropped once its run is proven gone: `Inspect` says `exited`, or,
+    only when no record holds the handle, the no-record rule finds no run behind the terminal
+    name. This runs in **Reconcile housekeeping** above and before a launch, and logs
+    `<prefix>: capacity: dropped the handoff mark of "<owner/repo>#<n>"; its run is gone`. Every
+    other answer keeps the mark.
+  - A run with no entry and no mark (a person's `cenci run`, a babysit worker) is never closed.
+    Every other terminal close and all orphan cleanup belong to #1744.
 - **Skip reasons added.** `worker already reserved`, `repo concurrency cap reached`,
   `branch writer active`, `capacity reserved for repairs` (#1714),
   `capacity ledger unreadable: <path>: <reason>`,
@@ -1627,7 +1699,9 @@ finds then.
 `dispatch.repos[].stopQuestions: "pane"` makes a dispatched Claude session carry
 `CENCI_STOP_QUESTIONS=pane` beside `CENCI_ATTENDED=0` (`run.StopQuestionsEnv`; the
 launcher forwards it per exec only when its own environment holds exactly `pane` and the
-attended value is `0`, and a Codex launch never carries it). The session then asks its
+attended value is `0`, and a Codex launch never carries it). A Herdr Core launch (#2053)
+first clears an inherited value in the launcher script and sets `pane` only when the launch
+is unattended and pane mode is set. The session then asks its
 stop question in the pane instead of escalating to the ticket. Watch has no pane-mode
 state and branches on none of it: a pane-mode session is an ordinary `Working` ticket
 whose plan draft reads `status: awaiting-input`, so every guarantee below is existing

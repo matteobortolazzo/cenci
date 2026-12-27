@@ -176,9 +176,9 @@ All consumers:
 `active` only for `verified`. Keep unreadable records as `unknown` rows. A store
 error means the answer is unknown, even with an empty list, never "no runs". A
 reader of the daemon's snapshot sees a store error as `ownedIncomplete`
-([when it is set](herdr-observation.md#owned-runs-in-the-daemon)). Dispatch does
-not read that field yet (#2053). `Owned` rows carry the launch ID, so they stay in
-process: never log them or send that ID over the daemon socket.
+([when it is set](herdr-observation.md#owned-runs-in-the-daemon)). Dispatch reads
+it (#2053): it blocks a close, not a handoff, and defers recovery. `Owned` rows carry the
+launch ID, so they stay in process: never log them or send that ID over the daemon socket.
 
 **Dispatch (#1681)** launches only through Reserve, spawn, then Confirm or Release,
 and only on `fresh`. `starting`, `active` and `unknown` all hold the ticket. Release
@@ -186,6 +186,31 @@ only when nothing was provably created; after a timeout, a signal or an unreadab
 receipt, keep the reservation. A refine-run record takes no
 `dispatch.concurrencyCap` slot today, and changing that, like the storage for shared
 admission, is #1681's decision. The identity rules above do not depend on it.
+
+### Dispatch close and its time bounds (#2053)
+
+Dispatch is a `Store.Stop` caller: it stops its own finished terminal only when that alone
+blocks the ticket's next launch ([conditions](dispatch-reconcile.md)). No production path
+creates a dispatch Core entry until #1681, so this is inert until then. It kills an idle
+finished terminal even if the owner is attached and has unsent typed text; that text is lost.
+
+`Store.Stop` keeps its own open race, the address-reuse window: from its final Core read to
+the kill (500ms plus the time to issue the kill), a Core restart or terminal exit that frees
+the address for reuse is not detected. Dispatch adds these bounds:
+
+- A `done` row can be up to 60s old when read (daemon resync plus a queued start check), and
+  the fresh snapshot read does not remove that. So dispatch calls `StopIdle`: the final Core
+  read must also report `status.state` `done` or `idle` with no record in any other state,
+  and **a terminal that resumed is not killed**. The program writes that report, so it can
+  only refuse a kill. `cenci runs stop` does not check it, and neither does the slot handoff,
+  which can still free the slot of a worker that resumed.
+- Dispatch gives `Store.Stop` a 5s deadline counted from just before that fresh read, so the
+  kill can follow up to that much later. Text typed in that gap can be lost.
+- The sandbox launch kill after a successful terminal kill keeps its own bound, so a close can
+  exceed a minute, and then waits up to 10s more for proof the run is gone.
+- A release or mark-drop pass spends at most 20s on probes (one last probe can overrun).
+
+A terminal killed whose launch kill fails leaves the ticket held as "not proven finished".
 
 **Repair slots (#2045).** A run holds a `dispatch.concurrencyCap` slot only through a
 ledger entry that names it: `socket` `herdr-core` plus its launch ID, which

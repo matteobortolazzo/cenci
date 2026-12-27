@@ -1,13 +1,16 @@
 package dispatch
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -627,6 +630,91 @@ func TestDecideMultiDispatchRespectsCaps(t *testing.T) {
 		{2, ActionDispatch, "dispatch", ""},
 		{3, ActionSkip, "concurrency cap reached", ""},
 	})
+}
+
+// siblingWindowTickets is child #42 of parent #40 beside sibling #41, which has
+// no label: only a running window can make #41 block it.
+func siblingWindowTickets(repo string) ([]Ticket, []Plan) {
+	tickets := []Ticket{
+		{Repo: repo, Number: 41},
+		authorized(Ticket{Repo: repo, Number: 42, Labels: []string{"Planned"}, Assignees: []string{"octocat"}}),
+	}
+	var plans []Plan
+	for _, n := range []int{41, 42} {
+		plans = append(plans, Plan{Repo: repo, Path: fmt.Sprintf(".plans/%d.md", n), TicketID: n, Status: "planned", IsChild: true, ParentID: 40, Sha256: testPlanSha})
+	}
+	return tickets, plans
+}
+
+// A sibling's window blocks only in its own repository (#2053).
+func TestDecideSiblingWindowRepositoryScoped(t *testing.T) {
+	tmuxRow := watch.WindowState{WindowName: "41-implement", Status: "running", PaneID: "%1"}
+	ownedRow := func(repoKey string) watch.WindowState {
+		return watch.WindowState{WindowName: "41-implement-0123abcd", Status: "running", Owned: watch.OwnedHerdr, RepoKey: repoKey}
+	}
+	for name, tt := range map[string]struct {
+		row     watch.WindowState
+		repos   map[WindowRef]string
+		blocked bool
+	}{
+		"owned run of another repository": {row: ownedRow(herdr.RepoKey("o/other"))},
+		"owned run of this repository":    {row: ownedRow(herdr.RepoKey("o/r")), blocked: true},
+		"owned run with no repo key":      {row: ownedRow(""), blocked: true},
+		"tmux window of another repo":     {row: tmuxRow, repos: map[WindowRef]string{{PaneID: "%1"}: "o/other"}},
+		"tmux window not mapped":          {row: tmuxRow, blocked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := baseInputs()
+			in.Tickets, in.Plans = siblingWindowTickets("o/r")
+			in.Snapshot = snapshot(1, 0, tt.row)
+			in.WindowRepos = tt.repos
+			want := wantDecision{42, ActionDispatch, "dispatch", ""}
+			if tt.blocked {
+				want = wantDecision{42, ActionSkip, "waiting on sibling #41", ""}
+			}
+			assertDecisions(t, Decide(in), []wantDecision{{41, ActionSkip, "not Planned", ""}, want})
+		})
+	}
+}
+
+// A real pass reads tmux to scope the sibling's window; a dry run reads nothing
+// and keeps counting it (#2053).
+func TestApplyDispatchScopesSiblingWindowByRepository(t *testing.T) {
+	for name, dryRun := range map[string]bool{"real pass": false, "dry run": true} {
+		t.Run(name, func(t *testing.T) {
+			useLedger(t)
+			spawns := captureSpawns(t)
+			other := t.TempDir()
+			reads := 0
+			useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
+				reads++
+				return tmux.CleanupInventory{Windows: []tmux.CleanupWindow{{
+					WindowID: "@1", Name: "41-implement", RepoDir: other, Panes: []tmux.CleanupPane{{ID: "%1"}},
+				}}}, nil
+			})
+			cfg := testConfig()
+			cfg.Repos = []RepoConfig{{Repo: "o/a", Dir: t.TempDir(), Session: "s"}, {Repo: "o/b", Dir: other, Session: "s"}}
+			tickets, plans := siblingWindowTickets("o/a")
+			deps := dispatchDeps{
+				Tickets: tickets, Plans: plans, Now: time.Now(), CurrentUser: "octocat",
+				Snapshot: snapshot(1, 0, watch.WindowState{WindowName: "41-implement", Status: "running", PaneID: "%1"}),
+			}
+			ctrl := &sessionProbeController{t: t, live: map[string]bool{"s": true}}
+			var buf bytes.Buffer
+			if _, err := applyDispatch(cfg, deps, ctrl, &fakeMutator{}, dryRun, &buf); err != nil {
+				t.Fatalf("applyDispatch: %v\n%s", err, buf.String())
+			}
+			if dryRun {
+				if reads != 0 || !strings.Contains(buf.String(), "waiting on sibling #41") {
+					t.Fatalf("dry run: %d tmux reads, log:\n%s", reads, buf.String())
+				}
+				return
+			}
+			if got := spawnIdentities(*spawns); !reflect.DeepEqual(got, []string{"42@s"}) {
+				t.Fatalf("spawns = %v, want #42:\n%s", got, buf.String())
+			}
+		})
+	}
 }
 
 func TestDecideSiblingSerialization(t *testing.T) {
