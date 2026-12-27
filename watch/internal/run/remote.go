@@ -390,11 +390,12 @@ const (
 )
 
 // ownEntry is the ledger entry --reservation names. ok is true only for the open
-// reservation of a Core worker of this repository, number and workflow, under
-// this run's terminal name: the slot's evidence reader probes Core by it.
+// reservation of a Core worker of this repository and number whose kind runs this
+// workflow, under this run's terminal name: the slot's evidence reader probes Core
+// by it.
 func (r *remoteRun) ownEntry(snap capacity.Snapshot) (capacity.Entry, bool) {
 	e, ok := snap.Holder(r.opts.Reservation)
-	return e, ok && e.Core() && e.State == capacity.StateReserved && string(e.Kind) == r.key.Workflow &&
+	return e, ok && e.Core() && e.State == capacity.StateReserved && e.Kind.Workflow() == r.key.Workflow &&
 		e.Ticket == r.key.Issue && strings.EqualFold(e.Repo, r.key.Repo) && e.Window == r.name
 }
 

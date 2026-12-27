@@ -871,10 +871,10 @@ effect with `filters.labelsNone`:
 
 **Pre-launch re-read.** In a real pass, after `Decide` and before capacity admission, label
 edits and the spawn, dispatch re-reads each dispatching ticket's labels, assignees and state,
-and the plan file's fingerprint when the decision has a plan. A ticket that gained a held label,
-is no longer assigned solely to the current user, was closed, or whose plan changed since the
+and the plan file's fingerprint when the decision has a plan. A ticket that gained a held label
+or `Working`, is no longer assigned solely to the current user, was closed, or whose plan changed since the
 pass collected it is skipped for that pass and nothing is claimed. Only those four things are
-re-checked; the repo filter and the other pickup labels are not re-run. The check fails closed: a
+re-checked; the repo filter and the pickup labels other than `Working` are not re-run. The check fails closed: a
 read that fails or times out skips the ticket too, and the next pass tries again. A dry run
 does no re-read.
 
@@ -1174,6 +1174,7 @@ follow the reason after `; `; it never changes the outcome.
 | `skip: pre-launch: issue re-read failed` | The re-read just before launch failed, timed out or returned an unrecognized state, so the ticket is skipped for this pass |
 | `skip: pre-launch: issue closed` | The issue was closed after the pass collected it |
 | `skip: pre-launch: default hold: label "<Label>"` | A held label was added after the pass collected the ticket |
+| `skip: pre-launch: already Working` | The ticket gained `Working` after the pass collected it |
 | `skip: pre-launch: assignees changed` | The assignees are no longer exactly the current user |
 | `skip: pre-launch: plan re-read failed` | The plan file could not be re-read to prove it is unchanged |
 | `skip: pre-launch: plan changed` | The plan file changed after `Decide` approved it |

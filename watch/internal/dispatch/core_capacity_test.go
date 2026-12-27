@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -31,14 +33,18 @@ const (
 	coreStart    = "9000@0123abcd-0123-4abc-8def-0123456789ab"
 	corePid      = 5150
 
-	notFinishedReason = "capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise see the logged cause"
+	// coreContainer is the sandbox of a run placed in one.
+	coreContainer = "claude-cenci-r-1a2b3c4d"
+
+	notFinishedReason = "capacity held: the earlier worker's terminal is not proven finished; see the logged cause and check `cenci runs ls`: if it still lists the run as active and its terminal is not working, `cenci runs stop %s`"
 	resumedReason     = "capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop %s`"
 	notGoneReason     = "capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise `cenci sandbox reap-orphans`"
 	heldLog           = "dispatch: #42 held for the earlier worker's terminal: "
 )
 
 // coreRig is a host with one admission ledger and one run store. The fields are
-// what the store's probes answer now.
+// what the store's probes answer now. A stop ends only the terminal it names:
+// each terminal has its own pid and each launch its own processes.
 type coreRig struct {
 	t       *testing.T
 	ledger  *capacity.Ledger
@@ -59,6 +65,16 @@ type coreRig struct {
 	report           string // Core's status of the terminal
 	kills            []string
 
+	pidOffsets map[string]int  // terminal pid, as an offset from pid, by address
+	stopped    map[string]bool // addresses a kill ended
+
+	// container, when set, places the runs written next in a sandbox, whose
+	// launch processes end only when launchKillErr lets the launch kill through.
+	container     string
+	launchKillErr error
+	launchKills   []string
+	launchDead    map[string]bool // launch IDs a launch kill ended
+
 	fresh    *watch.StateSnapshot // what the close step reads
 	freshErr error
 }
@@ -71,9 +87,22 @@ func newCoreRig(t *testing.T) *coreRig {
 		cfg: capacityConfig(t, 3, capRepo{name: coreRepo}), spawned: recordSpawns(t), mut: &fakeMutator{},
 		names: map[string]string{}, terminal: herdr.Present, byName: herdr.Absent, pid: corePid, instance: coreInstance,
 		fresh: snapshotOf(doneRow()), report: "done",
+		pidOffsets: map[string]int{}, stopped: map[string]bool{}, launchDead: map[string]bool{},
 	}
 	terminalAt := func(address string) (herdr.Terminal, herdr.Result) {
-		return herdr.Terminal{Address: address, Name: r.names[address], CreatedMs: 1700000000000, Pid: r.pid, State: "live", Status: r.report}, r.terminal
+		result := r.terminal
+		if r.stopped[address] {
+			result = herdr.Absent
+		}
+		return herdr.Terminal{Address: address, Name: r.names[address], CreatedMs: 1700000000000, Pid: r.pid + r.pidOffsets[address], State: "live", Status: r.report}, result
+	}
+	gone := func(pid int) bool {
+		for address, offset := range r.pidOffsets {
+			if r.pid+offset == pid && r.stopped[address] {
+				return true
+			}
+		}
+		return r.processGone
 	}
 	r.store = refinerun.New(r.runs, refinerun.Options{Seams: refinerun.Seams{
 		Process:  func(int) (string, bool) { return "1000", false },
@@ -87,14 +116,30 @@ func newCoreRig(t *testing.T) *coreRig {
 		Kill: func(_ context.Context, _, address string) error {
 			r.kills = append(r.kills, address)
 			if r.killErr == nil && !r.killLeavesRun {
-				r.terminal, r.processGone = herdr.Absent, true
+				r.stopped[address] = true
 			}
 			return r.killErr
 		},
-		HostProcess: func(int) refinerun.HostState {
-			return refinerun.HostState{Start: coreStart, Instance: r.instance, Gone: r.processGone}
+		HostProcess: func(pid int) refinerun.HostState {
+			return refinerun.HostState{Start: coreStart, Instance: r.instance, Gone: gone(pid)}
 		},
-		LaunchEnv: func(int, string, string) (bool, bool) { return !r.processGone, r.processGone },
+		LaunchEnv: func(pid int, _, _ string) (bool, bool) { return !gone(pid), gone(pid) },
+		// The three sandbox seams, so a run placed in a container never reads a real
+		// runtime, container or process.
+		LaunchProcesses: func(_ context.Context, _, _, launchID string) ([]sandbox.ProcTarget, error) {
+			if r.processGone || r.launchDead[launchID] {
+				return nil, nil
+			}
+			return []sandbox.ProcTarget{{}}, nil
+		},
+		RunningContainers: func(context.Context, string) ([]string, error) { return []string{coreContainer}, nil },
+		KillLaunch: func(_ context.Context, _, _, launchID string) error {
+			r.launchKills = append(r.launchKills, launchID)
+			if r.launchKillErr == nil {
+				r.launchDead[launchID] = true
+			}
+			return r.launchKillErr
+		},
 	}})
 
 	prevRuns, prevSnap, prevInv := coreRunsFn, coreSnapshotFn, coreInventoryFn
@@ -112,21 +157,30 @@ func newCoreRig(t *testing.T) *coreRig {
 	return r
 }
 
-func implementKey(repo string) refinerun.Key {
-	return refinerun.Key{Repo: repo, Issue: coreTicket, Workflow: refinerun.WorkflowImplement}
+func implementKey(repo string) refinerun.Key { return implementKeyOf(repo, coreTicket) }
+
+func implementKeyOf(repo string, ticket int) refinerun.Key {
+	return refinerun.Key{Repo: repo, Issue: ticket, Workflow: refinerun.WorkflowImplement}
 }
 
 // run writes the confirmed run record `cenci run` would and returns its handle.
 func (r *coreRig) run(k refinerun.Key, address, launchID string) string {
 	r.t.Helper()
 	r.names[address] = k.TerminalName()
+	if _, known := r.pidOffsets[address]; !known {
+		r.pidOffsets[address] = len(r.pidOffsets)
+	}
+	placement := refinerun.Placement{Address: address}
+	if r.container != "" {
+		placement.Container, placement.Runtime = r.container, "docker"
+	}
 	res, err := r.store.Reserve(context.Background(), k, refinerun.Launch{
 		LauncherPID: 4242, LauncherStart: "1000", Backend: refinerun.BackendHerdr, LaunchID: launchID, Name: k.TerminalName(),
 	})
 	if err != nil || res.State != refinerun.Fresh {
 		r.t.Fatalf("Reserve = %v, %v", res.State, err)
 	}
-	if err := r.store.Confirm(k, launchID, res.Record.Generation, refinerun.Placement{Address: address}); err != nil {
+	if err := r.store.Confirm(k, launchID, res.Record.Generation, placement); err != nil {
 		r.t.Fatal(err)
 	}
 	entries, err := r.store.List(context.Background())
@@ -145,10 +199,15 @@ func (r *coreRig) run(k refinerun.Key, address, launchID string) string {
 // worker is dispatch's own confirmed Core worker: a run and its ledger entry.
 func (r *coreRig) worker(repo string, kind capacity.Kind, address, launchID string) (string, capacity.Permit) {
 	r.t.Helper()
-	handle := r.run(implementKey(repo), address, launchID)
-	name := implementKey(repo).TerminalName()
+	return r.workerFor(repo, coreTicket, kind, address, launchID)
+}
+
+func (r *coreRig) workerFor(repo string, ticket int, kind capacity.Kind, address, launchID string) (string, capacity.Permit) {
+	r.t.Helper()
+	handle := r.run(implementKeyOf(repo, ticket), address, launchID)
+	name := implementKeyOf(repo, ticket).TerminalName()
 	d, err := r.ledger.Admit(capacity.Request{
-		Kind: kind, Repo: repo, Ticket: coreTicket, Socket: capacity.CoreSocket, Window: name, Dir: "/repo", LaunchID: launchID,
+		Kind: kind, Repo: repo, Ticket: ticket, Socket: capacity.CoreSocket, Window: name, Dir: "/repo", LaunchID: launchID,
 		Limits: capacity.Limits{Machine: 99},
 	})
 	if err != nil || !d.Admitted {
@@ -163,7 +222,12 @@ func (r *coreRig) worker(repo string, kind capacity.Kind, address, launchID stri
 // marked is a finished worker already handed off: no slot, one mark.
 func (r *coreRig) marked(repo, address, launchID string) string {
 	r.t.Helper()
-	handle, permit := r.worker(repo, capacity.KindImplement, address, launchID)
+	return r.markedFor(repo, coreTicket, address, launchID)
+}
+
+func (r *coreRig) markedFor(repo string, ticket int, address, launchID string) string {
+	r.t.Helper()
+	handle, permit := r.workerFor(repo, ticket, capacity.KindImplement, address, launchID)
 	moved, err := r.ledger.HandOff(permit.HolderID, time.Now().Add(time.Minute))
 	if err != nil || !moved {
 		r.t.Fatalf("HandOff = %v, %v", moved, err)
@@ -239,6 +303,12 @@ func rowWith(mutate func(*watch.WindowState)) watch.WindowState {
 	row := doneRow()
 	mutate(&row)
 	return row
+}
+
+func doneRowFor(ticket int, address string) watch.WindowState {
+	return rowWith(func(w *watch.WindowState) {
+		w.WindowName, w.HerdrTerminal = implementKeyOf(coreRepo, ticket).TerminalName(), address
+	})
 }
 
 func snapshotOf(rows ...watch.WindowState) *watch.StateSnapshot { return snapshot(0, 0, rows...) }
@@ -356,6 +426,32 @@ func TestCoreHandOff_AnExpectedHandoffThatFailsVerificationSaysSo(t *testing.T) 
 		if !strings.Contains(log, want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
 		}
+	}
+}
+
+// A run of another launch than the reservation's proves nothing about it (#2122).
+func TestCoreHandOff_AnotherLaunchIDKeepsTheSlot(t *testing.T) {
+	r := newCoreRig(t)
+	handle := r.run(implementKey(coreRepo), coreAddress, coreLaunch)
+	name := implementKey(coreRepo).TerminalName()
+	d, err := r.ledger.Admit(capacity.Request{
+		Kind: capacity.KindImplement, Repo: coreRepo, Ticket: coreTicket, Socket: capacity.CoreSocket, Window: name,
+		LaunchID: otherLaunch, Limits: capacity.Limits{Machine: 99},
+	})
+	if err != nil || !d.Admitted {
+		t.Fatalf("Admit: %+v, %v", d, err)
+	}
+	if err := r.ledger.Confirm(d.Permit, capacity.Confirmation{Socket: capacity.CoreSocket, Window: name, LaunchID: otherLaunch, RunHandle: handle}); err != nil {
+		t.Fatal(err)
+	}
+
+	log := r.release(snapshotOf(doneRow()), "Planned")
+
+	if snap := r.snapshot(); len(snap.Entries) != 1 || len(snap.Handoffs) != 0 {
+		t.Errorf("entries = %+v, marks = %+v; want the slot kept and no mark\n%s", snap.Entries, snap.Handoffs, log)
+	}
+	if !strings.Contains(log, "the run is not this reservation's launch") {
+		t.Errorf("log lacks the mismatch:\n%s", log)
 	}
 }
 
@@ -492,13 +588,261 @@ func TestCoreClose_AHoldAppearingDuringTheCloseStopsTheLaunch(t *testing.T) {
 	}
 }
 
+// The daemon shows no running session, so Decide passes the ticket, and the
+// ledger refuses it: another launcher's live worker holds the one slot.
 func TestCoreClose_ARefusedAdmissionStopsNothing(t *testing.T) {
 	r := newCoreRig(t)
 	r.marked(coreRepo, coreAddress, coreLaunch)
-	r.cfg = capacityConfig(t, 0, capRepo{name: coreRepo})
+	r.cfg = capacityConfig(t, 1, capRepo{name: coreRepo})
+	useLiveWindows(t, "7-implement")
+	d, err := r.ledger.Admit(capacity.Request{
+		Kind: capacity.KindImplement, Repo: "o/other", Ticket: 7, Socket: "/s/other", Window: "7-implement", Limits: capacity.Limits{Machine: 99},
+	})
+	if err != nil || !d.Admitted {
+		t.Fatalf("Admit: %+v, %v", d, err)
+	}
+	if err := r.ledger.Confirm(d.Permit, capacity.Confirmation{Socket: "/s/other", Window: "7-implement"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+
 	log := r.pass(plannedDeps())
+
+	if !slices.Equal(*asked, []int{coreTicket}) {
+		t.Errorf("issue reads = %v, want the one pre-launch read: Decide passed the ticket", *asked)
+	}
+	r.assertSoleSkip(log, coreTicket, capacity.ReasonMachineCap)
 	if len(r.kills) != 0 || len(*r.spawned) != 0 {
 		t.Errorf("kills = %v, spawned = %v, want none\n%s", r.kills, *r.spawned, log)
+	}
+	if snap := r.snapshot(); len(snap.Handoffs) != 1 || len(snap.Entries) != 1 {
+		t.Errorf("ledger = %+v; want the mark and the other worker's slot kept", snap)
+	}
+}
+
+// -- the re-check after a stop (#2122) ----------------------------------------
+
+var otherLaunch = strings.Repeat("b", 32)
+
+// coreDeps is plannedDeps over several tickets of coreRepo.
+func coreDeps(numbers ...int) dispatchDeps {
+	refs := make([]ticketRef, 0, len(numbers))
+	for _, n := range numbers {
+		refs = append(refs, ticketRef{repo: coreRepo, number: n})
+	}
+	return capacityDeps(refs...)
+}
+
+// issueAfterStop answers every issue read with the collected ticket, with mutate
+// applied to the reads made once a terminal has been stopped.
+func (r *coreRig) issueAfterStop(mutate func(Ticket, *liveIssue) error) {
+	r.t.Helper()
+	stubPrelaunchIssue(r.t, func(tk Ticket) (liveIssue, error) {
+		live, err := echoIssue(tk, nil)
+		if err == nil && len(r.kills) > 0 {
+			err = mutate(tk, &live)
+		}
+		return live, err
+	})
+}
+
+// addManual holds the numbered tickets with Manual.
+func addManual(numbers ...int) func(Ticket, *liveIssue) error {
+	return func(tk Ticket, l *liveIssue) error {
+		if slices.Contains(numbers, tk.Number) {
+			l.Labels = append(l.Labels, "Manual")
+		}
+		return nil
+	}
+}
+
+// assertSoleSkip: the ticket's one decision line is a skip with reason.
+func (r *coreRig) assertSoleSkip(log string, number int, reason string) {
+	r.t.Helper()
+	want := skipLine(coreRepo, number, reason)
+	if lines := logLinesWith(log, fmt.Sprintf("%s#%d ", coreRepo, number)); len(lines) != 1 || lines[0] != want {
+		r.t.Errorf("decision lines of #%d = %q, want exactly [%q]\n%s", number, lines, want, log)
+	}
+}
+
+// assertOnlyLaunched: exactly these tickets spawned and hold a slot and a quota
+// unit, and no other ticket got a label edit.
+func (r *coreRig) assertOnlyLaunched(log string, numbers ...int) {
+	r.t.Helper()
+	want := make([]string, 0, len(numbers))
+	for _, n := range numbers {
+		want = append(want, fmt.Sprintf("%d", n))
+	}
+	if got := slices.Sorted(slices.Values(*r.spawned)); !slices.Equal(got, want) {
+		r.t.Errorf("spawned = %v, want %v\n%s", got, want, log)
+	}
+	var held []int
+	for _, e := range r.snapshot().Entries {
+		held = append(held, e.Ticket)
+	}
+	slices.Sort(held)
+	if !slices.Equal(held, numbers) {
+		r.t.Errorf("slots held by %v, want %v\n%s", held, numbers, log)
+	}
+	if used, err := r.ledger.DailyUsed(time.Now()); err != nil || used != len(numbers) {
+		r.t.Errorf("daily quota used = %d, %v; want %d", used, err, len(numbers))
+	}
+	for _, edit := range r.mut.labelEdits {
+		if !slices.Contains(numbers, edit.number) {
+			r.t.Errorf("label edit %+v of a ticket that did not launch", edit)
+		}
+	}
+}
+
+// 40 and 41 are admitted before the closing ticket 42, 43 and 44 after it.
+func TestCoreClose_ATicketThatChangedDuringTheCloseIsSkipped(t *testing.T) {
+	r := newCoreRig(t)
+	r.cfg = capacityConfig(t, 5, capRepo{name: coreRepo})
+	r.marked(coreRepo, coreAddress, coreLaunch)
+	r.issueAfterStop(addManual(41, 43))
+
+	log := r.pass(coreDeps(40, 41, 42, 43, 44))
+
+	if len(r.kills) != 1 {
+		t.Errorf("kills = %v, want one\n%s", r.kills, log)
+	}
+	r.assertOnlyLaunched(log, 40, 42, 44)
+	r.assertSoleSkip(log, 41, `pre-launch: default hold: label "Manual"`)
+	r.assertSoleSkip(log, 43, `pre-launch: default hold: label "Manual"`)
+}
+
+func TestCoreClose_APassWithNoStopReadsEachIssueOnce(t *testing.T) {
+	cases := map[string]func(*coreRig){
+		"no mark": func(*coreRig) {},
+		"an already exited run": func(r *coreRig) {
+			r.marked(coreRepo, coreAddress, coreLaunch)
+			r.terminal, r.processGone = herdr.Absent, true
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newCoreRig(t)
+			setup(r)
+			asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+
+			log := r.pass(coreDeps(41, 42, 43))
+
+			if got := slices.Sorted(slices.Values(*asked)); !slices.Equal(got, []int{41, 42, 43}) {
+				t.Errorf("issue reads = %v, want each ticket once\n%s", got, log)
+			}
+			if len(r.kills) != 0 {
+				t.Errorf("kills = %v, want none", r.kills)
+			}
+			r.assertOnlyLaunched(log, 41, 42, 43)
+		})
+	}
+}
+
+// Each ticket is read before admission, each closing ticket once more before its
+// own stop, and every held ticket exactly once after the last admission, when
+// both terminals are stopped and all five slots are reserved.
+func TestCoreClose_TwoClosesReReadEveryHeldTicketOnceAfterTheLastAdmission(t *testing.T) {
+	r := newCoreRig(t)
+	r.cfg = capacityConfig(t, 5, capRepo{name: coreRepo})
+	r.markedFor(coreRepo, 41, coreAddress, coreLaunch)
+	r.markedFor(coreRepo, 43, "t8", otherLaunch)
+	r.fresh = snapshotOf(doneRowFor(41, coreAddress), doneRowFor(43, "t8"))
+	reads := map[int]int{}
+	var last []int
+	stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+		reads[tk.Number]++
+		if len(r.kills) == 2 {
+			if n := len(r.snapshot().Entries); n != 5 {
+				t.Errorf("#%d was re-read with %d slots reserved, want all 5", tk.Number, n)
+			}
+			last = append(last, tk.Number)
+		}
+		return echoIssue(tk, nil)
+	})
+
+	log := r.pass(coreDeps(40, 41, 42, 43, 44))
+
+	if got := slices.Sorted(slices.Values(r.kills)); !slices.Equal(got, []string{coreAddress, "t8"}) {
+		t.Errorf("kills = %v, want both terminals\n%s", got, log)
+	}
+	if got := slices.Sorted(slices.Values(last)); !slices.Equal(got, []int{40, 41, 42, 43, 44}) {
+		t.Errorf("reads after both stops = %v, want each held ticket once\n%s", got, log)
+	}
+	if want := map[int]int{40: 2, 41: 3, 42: 2, 43: 3, 44: 2}; !maps.Equal(reads, want) {
+		t.Errorf("issue reads = %v, want %v", reads, want)
+	}
+	r.assertOnlyLaunched(log, 40, 41, 42, 43, 44)
+}
+
+// The terminal was killed and its sandbox launch kill failed: the stop's outcome
+// is unknown, but it was attempted, so the other tickets are checked again.
+func TestCoreClose_AFailedLaunchKillHoldsAndStillReChecksTheOthers(t *testing.T) {
+	r := newCoreRig(t)
+	r.container, r.launchKillErr = coreContainer, errors.New("docker: boom")
+	handle := r.marked(coreRepo, coreAddress, coreLaunch)
+	r.issueAfterStop(addManual(41))
+
+	log := r.pass(coreDeps(41, 42, 43))
+
+	if len(r.kills) != 1 || !slices.Equal(r.launchKills, []string{coreLaunch}) {
+		t.Errorf("kills = %v, launch kills = %v; want one of each\n%s", r.kills, r.launchKills, log)
+	}
+	r.assertSoleSkip(log, 41, `pre-launch: default hold: label "Manual"`)
+	r.assertSoleSkip(log, coreTicket, fmt.Sprintf(notFinishedReason, handle))
+	r.assertOnlyLaunched(log, 43)
+	if got := r.snapshot().Handoffs; len(got) != 1 || got[0].RunHandle != handle {
+		t.Errorf("marks = %+v, want the held ticket's kept", got)
+	}
+}
+
+func TestCoreClose_AFailedReCheckSkipsOnlyThatTicket(t *testing.T) {
+	cases := map[string]struct {
+		reason string
+		setup  func(t *testing.T, r *coreRig)
+	}{
+		"the issue re-read fails": {"pre-launch: issue re-read failed", func(_ *testing.T, r *coreRig) {
+			r.issueAfterStop(func(tk Ticket, _ *liveIssue) error {
+				if tk.Number == 41 {
+					return errors.New("gh: boom")
+				}
+				return nil
+			})
+		}},
+		"the plan changes": {"pre-launch: plan changed", func(t *testing.T, r *coreRig) {
+			stubPrelaunchPlan(t, func(p Plan) (string, error) {
+				if p.TicketID == 41 && len(r.kills) > 0 {
+					return changedPlanFingerprint, nil
+				}
+				return p.Sha256, nil
+			})
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newCoreRig(t)
+			r.marked(coreRepo, coreAddress, coreLaunch)
+			tc.setup(t, r)
+
+			log := r.pass(coreDeps(41, 42, 43))
+
+			r.assertSoleSkip(log, 41, tc.reason)
+			r.assertOnlyLaunched(log, 42, 43)
+		})
+	}
+}
+
+// A planning or resume worker runs under the implement terminal name, so it is
+// handed off and stopped like an implement one.
+func TestCoreClose_APlanOrResumeWorkerIsHandedOffAndStopped(t *testing.T) {
+	for _, kind := range []capacity.Kind{capacity.KindPlan, capacity.KindResume} {
+		t.Run(string(kind), func(t *testing.T) {
+			r := newCoreRig(t)
+			r.worker(coreRepo, kind, coreAddress, coreLaunch)
+			deps := plannedDeps()
+			deps.Snapshot, deps.SnapshotReadAt = snapshotOf(doneRow()), time.Now().Add(time.Millisecond)
+			log := r.pass(deps)
+			r.assertLaunched(1, log)
+		})
 	}
 }
 

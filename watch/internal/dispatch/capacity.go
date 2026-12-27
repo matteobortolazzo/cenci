@@ -386,6 +386,10 @@ type admitter struct {
 	// unavailable is the reason the host's load could not be observed: every
 	// admission of the pass is refused with it.
 	unavailable string
+
+	// stopTried records that the pass attempted to stop an earlier worker's
+	// terminal, so every held ticket is re-read before it launches.
+	stopTried bool
 }
 
 func newAdmitter(cfg Config, deps dispatchDeps, modes localmode.Index, sockets, dirByRepo map[string]string, out io.Writer) *admitter {
@@ -509,6 +513,10 @@ func (a *admitter) admitInFlight(req capacity.Request) (capacity.Decision, error
 // never admitted, and neither is one the spawn loop would leave untouched for lack
 // of a session verdict. An admitted ticket whose earlier Herdr Core worker is not
 // proven gone is refused too (closeFinished).
+//
+// A stop can take over a minute, so once one was attempted, successful or not,
+// every ticket still holding a permit is checked again after the last admission
+// (recheckBeforeLaunch), and one that no longer qualifies gives its permit back.
 func (a *admitter) admitDecisions(decisions []Decision, eligibility map[string]SessionEligibility) map[int]*capacity.Permit {
 	permits := map[int]*capacity.Permit{}
 	for i, d := range decisions {
@@ -529,6 +537,16 @@ func (a *admitter) admitDecisions(decisions []Decision, eligibility map[string]S
 			continue
 		}
 		permits[i] = permit
+	}
+	if a.stopTried {
+		// Every refused ticket is a skip by now, so this reads exactly the held ones.
+		recheckBeforeLaunch(a.cfg, decisions, eligibility, a.deps.CurrentUser, a.dirByRepo, a.out)
+		for i, d := range decisions {
+			if permit, held := permits[i]; held && !spawns(d) {
+				a.release(permit, d.Ticket.Number)
+				delete(permits, i)
+			}
+		}
 	}
 	return permits
 }

@@ -1360,23 +1360,31 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
     show it open, assigned to you alone, with `Input Needed` for a resume or `Planned`
     otherwise, no `Working` and no default hold, and a fresh snapshot read last must be
     complete (`ownedIncomplete` unset) and show the same address `done`. Dispatch then calls
-    `Store.Stop`, the only kill path, and launches only once the run is proven gone and, after
-    a stop, the pre-launch re-read passes again. **It kills an idle finished terminal even if the owner is attached to it and has typed
+    `Store.Stop`, the only kill path, and launches only once the run is proven gone. **It kills
+    an idle finished terminal even if the owner is attached to it and has typed
     text without sending it; that text is lost.** Typing that the daemon has published makes
     the row `running`, which holds. A terminal that resumed is not killed: Core must still report
     it done or idle at the last check. Time bounds are in
     [herdr-run-identity.md](herdr-run-identity.md#dispatch-close-and-its-time-bounds-2053).
+  - **Re-check after a stop (#2122).** A close can take over a minute, so a pass that tried to
+    stop a terminal re-reads every ticket it still holds. The trigger is the attempt, not its
+    success: a terminal killed whose sandbox launch kill then fails is the slowest case. After
+    the last admission and before the decision table is logged, `admitDecisions` runs
+    `recheckBeforeLaunch` once over the decisions; a ticket it rewrites keeps one decision line,
+    launches nothing, gets no label edit and returns its slot and unmarked quota unit. A pass
+    that tries no stop does not run it again, so each issue gets one pre-launch re-read; a marked
+    ticket held before its stop has also had the close's own issue read, so it is read twice.
   - **Holds.** Anything else releases the permit (slot and unmarked quota unit), edits no label
     and skips the ticket with one of these reasons:
 
     ```
-    capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise see the logged cause
+    capacity held: the earlier worker's terminal is not proven finished; see the logged cause and check `cenci runs ls`: if it still lists the run as active and its terminal is not working, `cenci runs stop <handle>`
     capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop <handle>`
     capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise `cenci sandbox reap-orphans`
     ```
 
-    A failed second pre-launch re-read skips with its own `pre-launch:` reason. A terminal killed whose sandbox launch kill then fails holds with the "not proven
-    finished" reason.
+    The re-check after a stop skips with its own `pre-launch:` reason. A terminal killed whose
+    sandbox launch kill then fails holds with the "not proven finished" reason.
   - **Mark drop.** A mark is dropped once its run is proven gone: `Inspect` says `exited`, or,
     only when no record holds the handle, the no-record rule finds no run behind the terminal
     name. This runs in **Reconcile housekeeping** above and before a launch, and logs
@@ -1416,7 +1424,9 @@ a `Working` swap.
 **Pre-launch re-read.** `Decide` works from what the pass collected. `recheckBeforeLaunch`
 (`prelaunch.go`) runs in the non-dry-run branch of `applyDispatch`, after `Decide` and
 **before** `newAdmitter`/`admitDecisions`, so a rewritten decision takes no worker slot,
-daily-quota unit, label edit or window. It covers exactly the decisions admission
+daily-quota unit, label edit or window. A pass that tried to stop a terminal re-reads every
+ticket it still holds: `admitDecisions` runs it again after the last admission (#2122, see
+**Re-check after a stop** above), and a ticket skipped then gives its permit back. It covers exactly the decisions admission
 considers: dispatching decisions of a repo with an explicit `SessionEligible` verdict. For
 each it reads the issue's labels, assignees and state (`gh issue view --json labels,assignees,state`) through the bounded gh helper
 (`execGhBoundedCtx`), and, for a
@@ -1430,8 +1440,10 @@ decision line:
 2. `pre-launch: issue closed`
 3. `pre-launch: default hold: label "<Label>"` (`defaultHoldSkip` over the live labels and
    the repo's filter)
-4. `pre-launch: assignees changed` (not exactly the current user)
-5. `pre-launch: plan re-read failed`, then `pre-launch: plan changed`
+4. `pre-launch: already Working` (the live labels carry `Working`; dispatch writes its own
+   claim only after the last re-read, so it cannot skip itself)
+5. `pre-launch: assignees changed` (not exactly the current user)
+6. `pre-launch: plan re-read failed`, then `pre-launch: plan changed`
 
 It is **fail-closed** (default-deny): every unreadable or unrecognized result skips the
 ticket for this pass and the next pass reads it again. Each rewrite also logs one
