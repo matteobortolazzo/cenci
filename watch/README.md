@@ -2828,6 +2828,7 @@ fan-out, not by this cap.
   hold) and the run (`done`), stops the terminal and launches only once the old run is proven
   gone and the pre-launch re-read passes again. **It kills an idle finished terminal even if
   you are attached to it and have typed text without sending it; that text is lost.**
+  A terminal that resumed (Core no longer reports it done or idle) is not killed.
   Otherwise nothing is launched, labels stay, the slot and quota unit are returned and the
   ticket is skipped with one of these reasons:
 

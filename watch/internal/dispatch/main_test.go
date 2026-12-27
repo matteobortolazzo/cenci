@@ -164,7 +164,7 @@ func (unreadCoreRuns) Inspect(context.Context, string) (refinerun.Entry, error) 
 	return refinerun.Entry{}, errCoreNotRead
 }
 
-func (unreadCoreRuns) Stop(context.Context, string) (refinerun.StopResult, error) {
+func (unreadCoreRuns) StopIdle(context.Context, string) (refinerun.StopResult, error) {
 	return refinerun.StopResult{}, errCoreNotRead
 }
 

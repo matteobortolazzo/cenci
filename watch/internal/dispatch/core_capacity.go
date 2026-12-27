@@ -41,7 +41,7 @@ const ownedStatusWorkflowComplete = "workflow complete"
 // coreRuns is the run-store surface dispatch reads and stops through.
 type coreRuns interface {
 	Inspect(ctx context.Context, handle string) (refinerun.Entry, error)
-	Stop(ctx context.Context, handle string) (refinerun.StopResult, error)
+	StopIdle(ctx context.Context, handle string) (refinerun.StopResult, error)
 }
 
 var (
@@ -305,7 +305,7 @@ func (a *admitter) closeMark(d Decision, mark capacity.Handoff, stopped *bool) s
 
 	stopCtx, cancelStop := context.WithDeadline(context.Background(), readAt.Add(coreStopBudget))
 	defer cancelStop()
-	res, err := runs.Stop(stopCtx, mark.RunHandle)
+	res, err := runs.StopIdle(stopCtx, mark.RunHandle)
 	if err != nil {
 		return hold("the stop of the earlier worker's terminal did not complete: " + err.Error())
 	}

@@ -108,6 +108,8 @@ type getReply struct {
 	Pid       json.RawMessage `json:"pid"`
 	CreatedMs json.RawMessage `json:"created_ms"`
 	State     json.RawMessage `json:"state"`
+	Status    json.RawMessage `json:"status"`
+	Records   json.RawMessage `json:"records"`
 }
 
 // stateLive is the Core-owned `state` of a running terminal.
@@ -116,7 +118,7 @@ const stateLive = "live"
 // Terminal is the Core-owned identity Inspect observed for a terminal. Only the
 // fields herdr-core 0.1.23's `get --json` reply owns are read: address, name,
 // pid, created_ms and state. Labels, title, status, identity, cwd and argv are
-// writable by the terminal's own process, so they are never evidence. The zero
+// writable by the terminal's own process, so they are never identity. The zero
 // value is "nothing observed".
 type Terminal struct {
 	// Address is the Core terminal address.
@@ -129,6 +131,16 @@ type Terminal struct {
 	Pid int
 	// State is Core's terminal state; only "live" can verify.
 	State string
+	// Status is the program's reported state ("" for none) and HelperBusy says a
+	// helper reports working or blocked. The program writes both, so they are
+	// never evidence of identity: they are read only to refuse a stop (Idle).
+	Status     string
+	HelperBusy bool
+}
+
+// Idle reports whether the terminal's own report allows an idle-only stop.
+func (t Terminal) Idle() bool {
+	return (t.Status == "done" || t.Status == "idle") && !t.HelperBusy
 }
 
 // Identity is the terminal identity a run recorded when it was launched, to be
@@ -233,6 +245,16 @@ func inspect(ctx context.Context, socket, target string, timeout time.Duration) 
 		json.Unmarshal(reply.Pid, &term.Pid) != nil || term.Pid <= 0 ||
 		json.Unmarshal(reply.CreatedMs, &term.CreatedMs) != nil || term.CreatedMs <= 0 {
 		return Terminal{}, Unreachable
+	}
+	// Anything unreadable in the report leaves the terminal not idle.
+	var report struct{ State string }
+	if json.Unmarshal(reply.Status, &report) == nil {
+		term.Status = report.State
+	}
+	var helpers map[string]struct{ State string }
+	term.HelperBusy = len(reply.Records) > 0 && json.Unmarshal(reply.Records, &helpers) != nil
+	for _, h := range helpers {
+		term.HelperBusy = term.HelperBusy || h.State == "working" || h.State == "blocked"
 	}
 	return term, Present
 }

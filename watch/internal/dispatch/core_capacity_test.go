@@ -55,6 +55,7 @@ type coreRig struct {
 	killLeavesRun    bool
 	killErr          error
 	slowStopCheck    time.Duration
+	report           string // Core's status of the terminal
 	kills            []string
 
 	fresh    *watch.StateSnapshot // what the close step reads
@@ -68,10 +69,10 @@ func newCoreRig(t *testing.T) *coreRig {
 		t: t, ledger: ledger, runs: filepath.Join(t.TempDir(), "cenci", "refine-runs"),
 		cfg: capacityConfig(t, 3, capRepo{name: coreRepo}), spawned: recordSpawns(t), mut: &fakeMutator{},
 		names: map[string]string{}, terminal: herdr.Present, byName: herdr.Absent, pid: corePid, instance: coreInstance,
-		fresh: snapshotOf(doneRow()),
+		fresh: snapshotOf(doneRow()), report: "done",
 	}
 	terminalAt := func(address string) (herdr.Terminal, herdr.Result) {
-		return herdr.Terminal{Address: address, Name: r.names[address], CreatedMs: 1700000000000, Pid: r.pid, State: "live"}, r.terminal
+		return herdr.Terminal{Address: address, Name: r.names[address], CreatedMs: 1700000000000, Pid: r.pid, State: "live", Status: r.report}, r.terminal
 	}
 	r.store = refinerun.New(r.runs, refinerun.Options{Seams: refinerun.Seams{
 		Process:  func(int) (string, bool) { return "1000", false },
@@ -433,6 +434,8 @@ func TestCoreClose_NothingIsStoppedWhenAnyConditionFails(t *testing.T) {
 		"another Core instance":  rig(func(r *coreRig) { r.instance = "1:2@other" }),
 		"a reused terminal":      rig(func(r *coreRig) { r.names[coreAddress] = "shell" }),
 		"an unreachable Core":    rig(func(r *coreRig) { r.terminal = herdr.Unreachable }),
+		"a working terminal":     rig(func(r *coreRig) { r.report = "working" }),
+		"a blocked terminal":     rig(func(r *coreRig) { r.report = "blocked" }),
 		"a kept shell": rig(func(r *coreRig) {
 			r.pid, r.fresh = corePid+1, snapshotOf()
 		}),

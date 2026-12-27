@@ -1363,7 +1363,8 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
     `Store.Stop`, the only kill path, and launches only once the run is proven gone and, after
     a stop, the pre-launch re-read passes again. **It kills an idle finished terminal even if the owner is attached to it and has typed
     text without sending it; that text is lost.** Typing that the daemon has published makes
-    the row `running`, which holds. Time bounds are in
+    the row `running`, which holds. A terminal that resumed is not killed: Core must still report
+    it done or idle at the last check. Time bounds are in
     [herdr-run-identity.md](herdr-run-identity.md#dispatch-close-and-its-time-bounds-2053).
   - **Holds.** Anything else releases the permit (slot and unmarked quota unit), edits no label
     and skips the ticket with one of these reasons:
