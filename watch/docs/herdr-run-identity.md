@@ -110,7 +110,7 @@ dispatch, `cenci dispatch status` and supervisors ask their own Core for the
 terminal's name. On a host with two Cores such a reader can free the entry of a
 terminal on the other one. `cenci run` writes the record before it spawns, so this
 needs a record that was never written or was removed by hand. Closing it needs a
-ledger field (#2122).
+ledger field (#2130).
 
 ## Generation and conditional updates
 
