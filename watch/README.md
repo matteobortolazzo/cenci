@@ -4565,6 +4565,13 @@ by an older daemon that names no repository is refused until the daemon is resta
 the arm ends with `the spawned process exited without taking over the arm`, and
 `cenci daemon restart` on the host fixes it. An older sandbox client sees `not armed: …`
 for `pending`, because the daemon's `ok` is true only for `confirmed` and `duplicate`.
+When upgrading, two mixed versions still let the child look the repository up in the
+checkout: a new daemon whose installed `cenci` binary is older (update `cenci` on the
+host, then `cenci daemon restart`), and a daemon older than the generation marker
+(`cenci daemon restart`). Separately, commands you run on the host (arm, `status`,
+`stop`, `reset`, `resolve`, `wake`) resolve the repository in the current directory, so
+do not trust them inside a sandbox-writable checkout; see "Remaining gaps" in
+[`docs/tmux.md`](docs/tmux.md).
 The wait, the reaper and the cost comparison with the previous flow are in
 [`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786).
 
