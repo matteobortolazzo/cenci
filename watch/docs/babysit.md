@@ -1106,7 +1106,7 @@ running worker cannot be ruled out`. Limits: a `cenci run` started by hand witho
 writes no entry, so it holds no automerge, branch update, retry or conflict episode or other writer;
 only a supervisor launch of the same workflow is refused, while that run is a tracked Core one. A
 human `address-review` window has no entry either. Core dying between the readiness check and the
-launch counts as started and spends an attempt.
+launch counts as started and spends an attempt. A CI repair blocked by an entry records the log's words as its wait; a refused launch records `cenci run`'s recovery line as its wait detail.
 
 **Core holds** are raised only when a worker is needed. They set `needs-input`, spend no attempt,
 add no ledger entry or wait, mark no notice sent and let the tick go on. A Core arm drops a leftover `launch target missing` hold.

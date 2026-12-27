@@ -377,6 +377,9 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 			// No launch and no attempt consumed, at this head or a new one:
 			// an ended worker is retried on the first tick after it ends.
 			fmt.Printf("PR #%s has failing CI checks at head commit %s; %s, no new window opened\n", s.PR, pr.HeadRefOID, w.describe(s.PR))
+			if w.unknown || len(w.held) > 0 {
+				recordWait(s, w.describe(s.PR), "", "") // a dead Core must not look like quiet polling
+			}
 			break
 		}
 		workflow := "ci-repair"

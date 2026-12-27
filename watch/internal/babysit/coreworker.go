@@ -91,6 +91,8 @@ func launchCore(s *State, workflow, arg string, permit *capacity.Permit) error {
 		return nil
 	}
 	// Printed whole: callers cut the error to detailMaxLen, short of the recovery's command.
+	// The status takes the recovery alone: stderr may name host paths.
+	recordWait(s, reasonWorkflowLaunchFailed+" (cenci run started no worker)", result.Recovery, "")
 	fmt.Printf("PR #%s: warning: %s: cenci run started no worker: %s: %s\n", s.PR, workflow, cause, note)
 	return fmt.Errorf("launch %s: cenci run started no worker: %s: %s", workflow, cause, note)
 }

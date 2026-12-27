@@ -1,6 +1,7 @@
 package babysit
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -110,6 +111,9 @@ func recordWait(s *State, reason, detail, command string) {
 // recordFailureWait records reason with err's leading clause, the way the log
 // names a failed read or launch without its output: `<reason> (<clause>)`.
 func recordFailureWait(s *State, reason string, err error, detail string) {
+	if strings.HasPrefix(s.WaitReason, reasonWorkflowLaunchFailed) {
+		detail = cmp.Or(s.WaitDetail, detail) // a Core recovery wins
+	}
 	recordWait(s, reason+" ("+sanitizeBounded(leadingClause(err.Error()), detailMaxLen)+")", detail, "")
 }
 

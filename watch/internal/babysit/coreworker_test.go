@@ -252,8 +252,8 @@ func TestCoreLaunch_ResultDecidesAttemptSlotAndNextWriter(t *testing.T) {
 				t.Fatalf("tick err = %v, want error %v\n%s", err, tc.wantErr, out)
 			}
 			// The output alone: the error is cut short of the command where it is kept.
-			if strings.HasPrefix(tc.name, "unknown") && !strings.Contains(out, "herdr-core rm t1") {
-				t.Errorf("stdout = %q, want the recovery line", out)
+			if strings.HasPrefix(tc.name, "unknown") && (!strings.Contains(out, "herdr-core rm t1") || tc.wantErr && !strings.Contains(h.state.WaitDetail, "herdr-core rm t1")) {
+				t.Errorf("stdout = %q WaitDetail = %q, want the recovery line", out, h.state.WaitDetail)
 			}
 			if h.state.FixAttempts != tc.attempts {
 				t.Errorf("FixAttempts = %d, want %d\n%s", h.state.FixAttempts, tc.attempts, out)
@@ -283,18 +283,18 @@ func TestCoreLaunch_ResultDecidesAttemptSlotAndNextWriter(t *testing.T) {
 
 // The merge-repair and review sites count a started worker and no blocked one.
 func TestCoreLaunch_EverySiteCountsAStartedWorkerAndNoBlockedOne(t *testing.T) {
-	for _, state := range []string{"launched", "active"} {
+	for _, state := range []string{"launched", "active", "unknown"} {
 		started := state == "launched"
 		answer := func(h *coreHost, r coreRun) (string, string, error) {
 			if started {
 				return answerLaunched(h, r)
 			}
-			return coreJSON(state), "", nil
+			return coreJSON(state), "", map[string]error{"unknown": shellErr("exit 1")}[state]
 		}
 		t.Run("merge-repair "+state, func(t *testing.T) {
 			h := newCoreSupervisor(t)
 			stubCoreRun(t, h, answer)
-			if _, out, err := coreTick(t, &h.state, conflictingResponses()); err != nil {
+			if _, out, err := coreTick(t, &h.state, conflictingResponses()); (err != nil) != (state == "unknown") {
 				t.Fatalf("tick: %v\n%s", err, out)
 			}
 			if got := h.state.ConflictFixAttempts; (got == 1) != started {
@@ -303,15 +303,26 @@ func TestCoreLaunch_EverySiteCountsAStartedWorkerAndNoBlockedOne(t *testing.T) {
 			if got := h.entries(); (len(got) == 1) != started {
 				t.Errorf("entries = %+v, want kept %v", got, started)
 			}
-			if got := h.state.WaitReason; !started && got != "another run holds this PR on Herdr Core; no new worker was started" {
+			if got := h.state.WaitReason; state == "active" && got != "another run holds this PR on Herdr Core; no new worker was started" {
 				t.Errorf("WaitReason = %q, want the other run named", got)
+			}
+			if state == "unknown" {
+				refused := h.state.WaitDetail
+				stubCoreRun(t, h, answerLaunched)
+				_, _, err := coreTick(t, &h.state, conflictingResponses())
+				if err != nil || !strings.Contains(refused, "herdr-core rm t1") || h.state.WaitDetail != "" {
+					t.Errorf("err %v, recovery %q then %q, want it recorded and cleared by the launch", err, refused, h.state.WaitDetail)
+				}
 			}
 		})
 		t.Run("babysit-review "+state, func(t *testing.T) {
 			h := newCoreSupervisor(t)
 			stubCoreRun(t, h, answer)
-			if _, out, err := coreTick(t, &h.state, []string{openPR(), `[]`, newComment, `[]`, unresolvedThreadFor(7)}); err != nil {
+			if _, out, err := coreTick(t, &h.state, []string{openPR(), `[]`, newComment, `[]`, unresolvedThreadFor(7)}); (err != nil) != (state == "unknown") {
 				t.Fatalf("tick: %v\n%s", err, out)
+			}
+			if got := h.state.WaitDetail; strings.Contains(got, "herdr-core rm t1") != (state == "unknown") {
+				t.Errorf("WaitDetail = %q, want the recovery only for a refused launch", got)
 			}
 			if got := h.state.LaunchedKeys; (len(got) == 1) != started || (h.state.ReviewLaunch != nil) != started {
 				t.Errorf("LaunchedKeys = %q ReviewLaunch = %+v, want recorded %v", got, h.state.ReviewLaunch, started)
@@ -523,8 +534,8 @@ func TestCoreWorker_ARestartStartsNoSecondWriter(t *testing.T) {
 
 	_, out, err := coreTick(t, &h.state, failingResponses())
 
-	if err != nil || len(*runs) != 0 || h.state.FixAttempts != 0 || len(h.entries()) != 1 {
-		t.Errorf("err %v, runs %d, attempts %d, entries %+v\n%s", err, len(*runs), h.state.FixAttempts, h.entries(), out)
+	if err != nil || len(*runs) != 0 || h.state.FixAttempts != 0 || len(h.entries()) != 1 || !strings.Contains(h.state.WaitReason, "capacity ledger") {
+		t.Errorf("err %v, runs %d, attempts %d, entries %+v wait %q\n%s", err, len(*runs), h.state.FixAttempts, h.entries(), h.state.WaitReason, out)
 	}
 }
 
@@ -587,8 +598,8 @@ func TestCoreWorker_AnUnreadableLedgerKeepsTheRecordedLiveness(t *testing.T) {
 		if err != nil || len(*runs) != 0 || h.state.RepairWorkerLive != live {
 			t.Errorf("err %v, runs %d, live %v want %v\n%s", err, len(*runs), h.state.RepairWorkerLive, live, out)
 		}
-		if !strings.Contains(out, "cannot be read") {
-			t.Errorf("stdout = %q, want the unknown writer named", out)
+		if !strings.Contains(out, "cannot be read") || !strings.Contains(h.state.WaitReason, "cannot be read") {
+			t.Errorf("stdout = %q wait = %q, want the unknown writer named", out, h.state.WaitReason)
 		}
 	}
 }
