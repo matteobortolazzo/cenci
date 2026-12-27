@@ -140,6 +140,78 @@ func TestFormatStreamRunsNoSttyWithoutATerminalStdin(t *testing.T) {
 	}
 }
 
+// The command reports to Herdr Core only when its stdout is a terminal and it
+// runs in a Core terminal (#2100). A tmux pane inherits Core's terminal ID and
+// gets nothing; TERM_PROGRAM is empty so cenci keeps the TMUX it was given.
+func TestFormatStreamReportsStatusOnlyOnACoreTerminal(t *testing.T) {
+	const (
+		working = "\x1b]7501;state=working:app=claude-code\x07"
+		done    = "\x1b]7501;state=done:app=claude-code\x07"
+	)
+	cases := []struct {
+		name       string
+		pty        bool
+		terminalID string
+		tmux       string
+		want       bool
+	}{
+		{name: "Core terminal", pty: true, terminalID: "t1", want: true},
+		{name: "piped stdout in a Core terminal", terminalID: "t1"},
+		{name: "tmux inside a Core terminal", pty: true, terminalID: "t1", tmux: "/tmp/cenci-test-no-tmux,1,0"},
+		{name: "terminal outside Core", pty: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, binaryPath, "format-stream", "--", "/bin/sh", "-c", streamResult)
+			cmd.Env = append(os.Environ(), "HC_TERMINAL_ID="+tc.terminalID, "HC_TERMINAL_SOCKET=",
+				"TERM_PROGRAM=", "TMUX="+tc.tmux, "TMUX_PANE=")
+
+			var out string
+			if tc.pty {
+				master, slave := openPty(t)
+				cmd.Stdout = slave
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				// With the test's copy closed, the read ends once the formatter exits.
+				if err := slave.Close(); err != nil {
+					t.Fatal(err)
+				}
+				raw, readErr := io.ReadAll(master)
+				if readErr != nil && !errors.Is(readErr, syscall.EIO) {
+					t.Fatalf("read the pty: %v", readErr)
+				}
+				out = string(raw)
+				if err := cmd.Wait(); err != nil {
+					t.Fatalf("format-stream exit error = %v, want exit 0 (stdout %q)", err, out)
+				}
+			} else {
+				raw, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("format-stream exit error = %v, want exit 0 (stdout %q)", err, raw)
+				}
+				out = string(raw)
+			}
+
+			if !strings.Contains(out, "[result] success") {
+				t.Fatalf("stdout = %q, want the rendered result", out)
+			}
+			if !tc.want {
+				if strings.Contains(out, "\x1b]7501;") {
+					t.Fatalf("stdout = %q, want no status report", out)
+				}
+				return
+			}
+			first, last := strings.Index(out, working), strings.Index(out, done)
+			if first < 0 || last < first || strings.Count(out, "\x1b]7501;") != 2 {
+				t.Fatalf("stdout = %q, want the working report and then the completed turn report", out)
+			}
+		})
+	}
+}
+
 // The real signal.Notify subscription, not an injected channel: a signal that
 // arrives before any result stops the child and ends the run with exit 1.
 func TestFormatStreamSignalBeforeResultStopsTheChildAndExitsOne(t *testing.T) {

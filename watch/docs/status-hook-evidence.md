@@ -30,6 +30,13 @@ in a container; batch runs reported nothing, `ci-repair` included. In a
 container, Ctrl+C on a Claude batch run ends the attach (`docker exec -i`, no
 tty) while the client keeps running.
 
+Since [#2100](https://github.com/matteobortolazzo/cenci/issues/2100),
+`cenci format-stream` reports a Claude batch run's state from its result stream
+([the adapter](status-hook-cutover.md#claude-batch-adapter)). The two Claude
+`ci-repair` rows below run that command and predate the adapter: they show the
+gap it covers, not the current behavior. The other batch rows run `claude -p`
+directly, without the formatter.
+
 ### Failed checks in attended runs
 
 In both placements, Claude Code passed every attended check. Codex failed three, and no ticket in the [#1677](https://github.com/matteobortolazzo/cenci/issues/1677) series budgets a fix for it reporting `done` while work runs or a question is open:

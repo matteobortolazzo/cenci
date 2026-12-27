@@ -39,7 +39,28 @@ workflow receipt. For example, the tmux frontend can read a Codex action
 title when the client omits the input-tool event. A paneless session has no
 such title. A workflow result can prove that step finished, but a live launch
 still needs a trusted identity and an exit check. Terminal idleness never
-proves that a turn finished. No new fallback adapter has been approved.
+proves that a turn finished. The one approved fallback adapter is for
+[Claude batch runs](#claude-batch-adapter).
+
+## Claude batch adapter
+
+**Gap.** A Claude batch run reports nothing to Core. `TestNativeStatusHost`
+and `TestNativeStatusContainer` in the [native test](../native_status_test.go)
+showed it on the host and in a container, recorded as the
+[batch verdict](status-hook-evidence.md#batch-verdict).
+
+**Adapter.** [`cenci format-stream`](../README.md#readable-progress-and-self-closing-windows-cenci-format-stream),
+which already reads Claude's result stream on the host for both placements,
+writes Core's OSC 7501 report to its own terminal: `working` once the agent
+starts, `done` at a success result, and `error` at an error result or when the
+run ends without a result or cannot start. A report carries only the state and
+the client name `claude-code`. It reports only when its stdout is a Core
+terminal, so a tmux window or a pipe gets nothing.
+
+It covers only the commands `cenci run` wraps in the formatter: the built-in
+Claude `ci-repair`, `babysit-review` and `merge-repair` workers. A `claude -p`
+run started any other way still reports nothing, and Codex batch runs have no
+adapter. It does not replace Watch coverage, so keep both publishers enabled.
 
 ## Integrations that stay separate
 

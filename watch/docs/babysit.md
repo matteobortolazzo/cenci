@@ -145,10 +145,23 @@ for its lifetime and restores the saved state on exit, so keys typed into the wi
 not echo. The sandbox attach for such a launch is `docker exec -i`, not `-it`; see
 `watch/README.md` for the `-i`/`-it` rule.
 
+**Status reports to Herdr Core (#2100).** When its stdout is a terminal and it runs in a
+Core terminal (`herdr.InTerminal()`), the formatter also writes Core's OSC 7501 report
+with the client name `claude-code`: `working` once the agent has started, `done` at a
+success `result`, and `error` at an error `result`, when the run ends without one (a
+signal before it included) or when the agent cannot start. Each change is reported once,
+at the result rather than at exit, and a report holds no output text. A failed write is
+ignored. The formatter exits no sooner than 500ms after its last report, because Core
+clears the status when the program exits. A tmux window reports nothing, so babysit's own
+windows, which are still tmux, get no status; tracked `cenci run` `ci-repair`,
+`merge-repair` and `babysit-review` runs on Core do. A side whose config `args` or
+`sandboxArgs` override runs unwrapped gets no report either.
+
 Known risk: Claude Code can emit an early `result` event for each background-task
 notification. The fixed 3s grace starts at the first `result`, so a run that is still
 working on a background task could be stopped. The grace is deliberately not adaptive; a
-follow-up may key the stop on the child's own exit or on `terminal_reason` instead.
+follow-up may key the stop on the child's own exit or on `terminal_reason` instead. On
+Core the same early `result` shows `done` or `error` until a later `result` changes it.
 
 A conflict episode allows three repair launches before
 opening `babysit-attention` for input while continuing to poll for recovery. A known

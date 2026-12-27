@@ -1811,6 +1811,14 @@ the agent the same way and prints the `run ended without a result` note. When st
 terminal the formatter runs `stty -echo` for its lifetime and restores the saved state on
 exit; with any other stdin it runs no `stty`.
 
+In a Herdr Core terminal the formatter also reports the run's status to Core (OSC 7501,
+client name `claude-code`): `working` once the agent has started, then `done` for a
+success `result` or `error` for an error `result`, a run that ends without one, or an
+agent that cannot start. A report holds only the state and the client name. It is sent
+only when stdout itself is a terminal outside tmux, so a tmux window or a pipe gets none,
+and a failed write changes neither the output nor the exit code. The formatter exits no
+sooner than 500ms after its last report, so the outcome can be read before Core clears it.
+
 Exit codes: `0` the result was not an error; `1` an error result, no result, or the
 command could not start; `2` usage error (no `--`, no command after it, or an unknown
 flag; one stderr line). `-h`/`--help` prints usage to stdout and exits `0`. Babysit does
