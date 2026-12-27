@@ -127,16 +127,19 @@ func (s *Store) Stop(ctx context.Context, handle string) (StopResult, error) {
 // StopIdle is Stop for an unattended caller: the final Core observation must
 // also report the terminal done or idle, so a resumed program is not killed.
 func (s *Store) StopIdle(ctx context.Context, handle string) (StopResult, error) {
-	return s.stop(ctx, handle, refuseNotIdle, nil)
+	return s.stop(ctx, handle, refuseNotIdle(ReasonStopNotIdle, "done", "idle"), nil)
 }
 
 // refuseNotIdle is the check StopIdle and Close make of the final Core
-// observation.
-func refuseNotIdle(term herdr.Terminal) string {
-	if !term.Idle() {
-		return ReasonStopNotIdle
+// observation: the terminal must report one of allowed with no helper busy, or
+// reason is returned.
+func refuseNotIdle(reason string, allowed ...string) func(herdr.Terminal) string {
+	return func(term herdr.Terminal) string {
+		if !term.AtRest(allowed...) {
+			return reason
+		}
+		return ""
 	}
-	return ""
 }
 
 // stop is Stop with two optional checks, each skipped when nil. refuse judges the

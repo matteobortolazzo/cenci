@@ -202,7 +202,8 @@ the address for reuse is not detected. Dispatch adds these bounds:
   the fresh snapshot read does not remove that. So dispatch calls `StopIdle`: the final Core
   read must also report `status.state` `done` or `idle` with no record in any other state,
   and **a terminal that resumed is not killed**. The program writes that report, so it can
-  only refuse a kill. `cenci close` without `--force` makes the same check (see Cleanup below).
+  only refuse a kill. `cenci close` without `--force` makes the same check but also takes
+  `error` (see Cleanup below).
   `cenci runs stop` does not check the report, and neither does the slot handoff, which can
   still free the slot of a worker that resumed.
 - Dispatch gives `Store.Stop` a 5s deadline counted from just before that fresh read, so the
@@ -259,10 +260,11 @@ unattended caller's. A caller keeps these rules:
   check to `Close` as its `Guard`: it runs after the stop's slow probes and just
   before the final identity read, so the 500ms cap on that read still holds.
   The published status can lag Core by up to 60s (above), so that final read
-  also applies `StopIdle`'s check: `status.state` `done` or `idle`, helper
-  records readable and none busy. Anything else (`working`, `blocked`, `error`,
-  unknown, unreadable or absent) makes the run `retained`, so a `failed` run
-  Core reports as `error` is kept without `--force`.
+  also requires `status.state` `done`, `idle` or `error`, with helper records
+  readable and none busy. `error` is what Core reports for a `failed` run, and
+  only `close` takes it: `StopIdle`, which no person watches, stays `done` or
+  `idle`. Anything else (`working`, `blocked`, unknown, unreadable or absent)
+  makes the run `retained`.
 - The guards are required. `Close` with a nil `Guard` stops nothing, and
   `closecmd.CloseRuns` without its babysit guard (unless forced) or its snapshot
   reader stops nothing and returns `ErrNoGuard`. Only `ForceClose` skips the

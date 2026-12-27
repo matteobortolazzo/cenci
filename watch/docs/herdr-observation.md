@@ -182,7 +182,7 @@ open hook question, so the run counts in `summary.failed` and not in
 
 `turn complete`, `workflow complete`, `interrupted` and `failed` do not alone
 let `cenci close` stop a run: without `--force` it also requires Core to report
-the terminal `done` or `idle`, so a run Core reports as `error` is kept
+the terminal `done`, `idle` or `error`, so a run that has resumed is kept
 ([Herdr run identity](herdr-run-identity.md), Cleanup).
 
 A helper's `done` is never evidence about its parent. A babysit launch-target hold

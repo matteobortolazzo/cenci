@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -133,14 +134,15 @@ type Terminal struct {
 	State string
 	// Status is the program's reported state ("" for none) and HelperBusy says a
 	// helper reports anything but done or idle. The program writes both, so they are
-	// never evidence of identity: they are read only to refuse a stop (Idle).
+	// never evidence of identity: they are read only to refuse a stop (AtRest).
 	Status     string
 	HelperBusy bool
 }
 
-// Idle reports whether the terminal's own report allows an idle-only stop.
-func (t Terminal) Idle() bool {
-	return (t.Status == "done" || t.Status == "idle") && !t.HelperBusy
+// AtRest reports whether the terminal's own report allows a stop that requires
+// one of states: the program reports one of them and no helper is busy.
+func (t Terminal) AtRest(states ...string) bool {
+	return slices.Contains(states, t.Status) && !t.HelperBusy
 }
 
 // Identity is the terminal identity a run recorded when it was launched, to be

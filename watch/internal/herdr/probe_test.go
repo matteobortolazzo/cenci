@@ -348,8 +348,8 @@ func TestInspect_OnlyADoneOrIdleReportIsIdle(t *testing.T) {
 	} {
 		fakeCore(t, replyBody(`{"address":"t1a2b","name":"42-refine-0a1b2c3d","pid":4242,"created_ms":1,"state":"live",`+tail+`}`))
 		got, res := Inspect(context.Background(), reportedAddress)
-		if res != Present || got.Idle() != want {
-			t.Errorf("%s: idle = %v (%v), want %v", tail, got.Idle(), res, want)
+		if rests := got.AtRest("done", "idle"); res != Present || rests != want {
+			t.Errorf("%s: at rest = %v (%v), want %v", tail, rests, res, want)
 		}
 	}
 }

@@ -534,23 +534,72 @@ func TestClose_HerdrRetained(t *testing.T) {
 	c.assertClose(c.closeIn(c.repo, rows, "42", "--force"), cliResult{stdout: stoppedLine}, 1, before)
 }
 
-// The daemon still publishes a finished turn of a run that has resumed, or a
-// failed one, while Core does not report the terminal done or idle.
-func TestClose_HerdrNotIdle(t *testing.T) {
+// reportsAt sets the state the Core stub reports for the terminal.
+func (c *herdrClose) reportsAt(state string) {
+	c.t.Helper()
+	if err := os.WriteFile(c.report, []byte(state+"\n"), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// The published statuses that may be closed are turn complete, workflow
+// complete, interrupted and failed (Core reports error for that one). Every
+// other status, and no row at all, keeps the run, whatever Core reports.
+func TestClose_HerdrOwnedStatus(t *testing.T) {
 	// Short names: the fixture's socket path holds the test's name.
-	for report, row := range map[string]string{"working": "turn complete", "error": "failed", "": "turn complete"} {
+	for _, tc := range []struct {
+		name, status, report string
+		noRow, closed        bool
+	}{
+		{name: "turn", status: "turn complete", report: "done", closed: true},
+		{name: "workflow", status: "workflow complete", report: "done", closed: true},
+		{name: "interrupted", status: "interrupted", report: "idle", closed: true},
+		{name: "failed", status: "failed", report: "error", closed: true},
+		{name: "working", status: "working", report: "done"},
+		{name: "waiting", status: "waiting for input", report: "done"},
+		{name: "escalated", status: "escalated", report: "done"},
+		{name: "unknown", status: "unknown", report: "done"},
+		{name: "empty", status: "", report: "done"},
+		{name: "resting", status: "resting", report: "done"},
+		{name: "no row", noRow: true, report: "done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newHerdrClose(t)
+			c.reportsAt(tc.report)
+			before := c.records()
+			var rows []ipc.WindowState
+			if !tc.noRow {
+				rows = []ipc.WindowState{herdrRow(tc.status)}
+			}
+
+			got := c.closeIn(c.repo, rows, "42")
+
+			if tc.closed {
+				c.assertClose(got, cliResult{stdout: stoppedLine}, 1, before)
+				return
+			}
+			if !strings.HasPrefix(got.stdout, "retained 42-refine (t1a): ") {
+				t.Errorf("stdout = %q, want the retained line", got.stdout)
+			}
+			c.assertClose(got, cliResult{stdout: got.stdout, stderr: oneLeftOpen, code: 1}, 0, before)
+		})
+	}
+}
+
+// The daemon still publishes a finished turn of a run that has resumed, while
+// Core does not report the terminal done, idle or error.
+func TestClose_HerdrNotIdle(t *testing.T) {
+	for _, report := range []string{"working", "blocked", ""} {
 		t.Run(report, func(t *testing.T) {
 			c := newHerdrClose(t)
-			if err := os.WriteFile(c.report, []byte(report+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			c.reportsAt(report)
 			before := c.records()
-			rows := []ipc.WindowState{herdrRow(row)}
+			rows := []ipc.WindowState{herdrRow("turn complete")}
 
 			got := c.closeIn(c.repo, rows, "42")
 
 			c.assertClose(got, cliResult{
-				stdout: "retained 42-refine (t1a): the run's Herdr terminal does not report done or idle, so nothing was stopped — cenci runs stop " + c.id + ", or use --force\n",
+				stdout: "retained 42-refine (t1a): the run's Herdr terminal does not report done, idle or error, so nothing was stopped — cenci runs stop " + c.id + ", or use --force\n",
 				stderr: oneLeftOpen, code: 1,
 			}, 0, before)
 			c.assertClose(c.closeIn(c.repo, rows, "42", "--force"), cliResult{stdout: stoppedLine}, 1, before)

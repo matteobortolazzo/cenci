@@ -287,8 +287,8 @@ type RunDecision struct {
 // run. A run is stopped only when the store verifies it, the daemon publishes a
 // finished status for it, no babysit supervisor holds it (both checked before the
 // stop and again by the store right before its kill) and Core reports its terminal
-// done or idle. Force skips all of these but the verification, so it can end a
-// working agent. An ended run whose terminal
+// done, idle or error. Force skips all of these but the verification, so it can
+// end a working agent. An ended run whose terminal
 // is gone gets no decision. A published run with no readable record is
 // unverified. Outside a repository, where no key can be named, an unreadable
 // record gets one unverified decision with no identity when the target starts
@@ -386,9 +386,9 @@ func closeRun(ctx context.Context, opts RunOpts, run refinerun.CloseRun) (RunDec
 		return d, readErr
 	}
 	// The store's own probes are slow, so it checks again right before the kill, and
-	// then stops only a terminal that itself reports done or idle.
+	// then stops only a terminal that itself reports done, idle or error.
 	d.CloseResult = opts.Store.Close(ctx, run.Handle, check)
-	d.Forceable = d.Forceable || d.Reason == refinerun.ReasonStopNotIdle
+	d.Forceable = d.Forceable || d.Reason == refinerun.ReasonCloseNotIdle
 	return d, readErr
 }
 
@@ -422,8 +422,8 @@ func guardRun(opts RunOpts, run refinerun.CloseRun) (*refinerun.CloseResult, boo
 
 // statusHold returns why the run's published status keeps it open, or "" when
 // the status is one that may be closed. Every other value, and no row at all,
-// keeps it. Passing it is not enough: the store then requires Core to report done
-// or idle, so a "failed" run, which Core reports as error, is still kept.
+// keeps it. Passing it is not enough: the store then requires Core to report
+// done, idle or error (a "failed" run's terminal reports error).
 func statusHold(snap *watch.StateSnapshot, run refinerun.CloseRun) string {
 	if snap == nil {
 		return reasonNoRow

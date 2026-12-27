@@ -31,6 +31,7 @@ const (
 	reasonCloseLegacy          = "the run was recorded by an older release and its launch processes are not proven gone"
 	reasonCloseEndedUnprobed   = "the run had already ended, but its recorded terminal may still be listed"
 	reasonCloseNoGuard         = "the close has no guard, so nothing was stopped"
+	ReasonCloseNotIdle         = "the run's Herdr terminal does not report done, idle or error, so nothing was stopped"
 )
 
 // CloseOutcome is what a close did, or would do, with a run. The zero value is
@@ -44,7 +45,8 @@ const (
 	// verified and would be stopped.
 	CloseClosed
 	// CloseRetained: the run is left open on purpose: it is still starting, its
-	// terminal does not report done or idle, or its terminal is a kept shell.
+	// terminal does not report done, idle or error, or its terminal is a kept
+	// shell.
 	CloseRetained
 )
 
@@ -158,26 +160,29 @@ func (s *Store) ClosePlan(ctx context.Context, q CloseQuery) (CloseSet, error) {
 }
 
 // Close stops the run handle names through Stop, which asks guard and then
-// re-verifies the run right before the kill. As StopIdle, that last read also
-// requires the terminal to report done or idle (ReasonStopNotIdle otherwise),
-// because the status a guard reads can lag Core. A nil guard stops nothing and is
-// CloseUnverified: a caller that forgets it never kills.
+// re-verifies the run right before the kill. That last read also requires the
+// terminal to report done, idle or error with no helper busy (ReasonCloseNotIdle
+// otherwise), because the status a guard reads can lag Core. Unlike StopIdle it
+// takes error: a person asked to close, and the last turn has ended. A nil guard
+// stops nothing and is CloseUnverified: a caller that forgets it never kills.
 //
 // It reports CloseClosed only once the exit is proven. The proof runs on its own
 // deadline, because a launch kill can use up the caller's context. A run Stop did
-// not stop is closed when it has already ended, retained when it is not idle,
-// still starting or a kept shell, and unverified with Stop's reason otherwise.
+// not stop is closed when it has already ended, retained when that read refuses
+// it, it is still starting or it is a kept shell, and unverified with Stop's
+// reason otherwise.
 func (s *Store) Close(ctx context.Context, handle string, guard Guard) CloseResult {
 	if guard == nil {
 		return CloseResult{Outcome: CloseUnverified, Reason: reasonCloseNoGuard}
 	}
 	var held *CloseResult
 	// The error is the reason's own fixed text, and the outcome says the rest.
-	stop, _ := s.stop(ctx, handle, refuseNotIdle, func() bool { held = guard(); return held == nil })
+	refuse := refuseNotIdle(ReasonCloseNotIdle, "done", "idle", "error")
+	stop, _ := s.stop(ctx, handle, refuse, func() bool { held = guard(); return held == nil })
 	if held != nil {
 		return *held
 	}
-	if stop.Reason == ReasonStopNotIdle {
+	if stop.Reason == ReasonCloseNotIdle {
 		return CloseResult{Outcome: CloseRetained, Reason: stop.Reason}
 	}
 	return s.closeResult(ctx, handle, stop)

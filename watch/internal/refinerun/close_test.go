@@ -269,24 +269,30 @@ func reportOf(t *testing.T, tail string) herdr.Terminal {
 }
 
 // The published status can lag Core, so without --force the last read must find
-// the terminal idle by StopIdle's rule. Everything else is retained; only
-// ForceClose goes past it.
-func TestClose_P140_OnlyATerminalCoreReportsIdleIsStoppedWithoutForce(t *testing.T) {
+// the terminal reporting done, idle or error with no helper busy. Everything
+// else is retained; only ForceClose goes past it.
+func TestClose_P140_OnlyATerminalCoreReportsAtRestIsStoppedWithoutForce(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		tail string
-		idle bool
+		name     string
+		tail     string
+		closable bool
 	}{
 		{"done", `"status":{"state":"done"}`, true},
 		{"idle with a done helper", `"status":{"state":"idle"},"records":{"a":{"state":"done"}}`, true},
+		{"error", `"status":{"state":"error"}`, true},
+		{"done with null records", `"status":{"state":"done"},"records":null`, true},
 		{"working", `"status":{"state":"working"}`, false},
 		{"blocked", `"status":{"state":"blocked"}`, false},
-		{"error", `"status":{"state":"error"}`, false},
 		{"unknown status", `"status":{"state":"resting"}`, false},
 		{"absent status", `"title":"no status"`, false},
+		{"null status", `"status":null`, false},
+		{"empty status state", `"status":{"state":""}`, false},
 		{"string-shaped status", `"status":"done"`, false},
 		{"done with a working helper", `"status":{"state":"done"},"records":{"a":{"state":"working"}}`, false},
 		{"done with unreadable helper records", `"status":{"state":"done"},"records":"unreadable"`, false},
+		{"error with a working helper", `"status":{"state":"error"},"records":{"a":{"state":"working"}}`, false},
+		{"error with a failed helper", `"status":{"state":"error"},"records":{"a":{"state":"error"}}`, false},
+		{"error with unreadable helper records", `"status":{"state":"error"},"records":"unreadable"`, false},
 	} {
 		for _, force := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, force=%v", tc.name, force), func(t *testing.T) {
@@ -309,14 +315,41 @@ func TestClose_P140_OnlyATerminalCoreReportsIdleIsStoppedWithoutForce(t *testing
 					got = f.s.Close(context.Background(), f.handle, resume)
 				}
 
-				if !tc.idle && !force {
-					assertCloseResult(t, got, CloseRetained, ReasonStopNotIdle)
+				if !tc.closable && !force {
+					assertCloseResult(t, got, CloseRetained, ReasonCloseNotIdle)
 					f.assertNothingDone(before)
 					return
 				}
 				assertCloseResult(t, got, CloseClosed, reasonCloseStopped)
 			})
 		}
+	}
+}
+
+// Dispatch stops with no person watching, so a terminal whose last turn ended in
+// error is not one StopIdle kills, although Close does.
+func TestStopIdle_OnlyADoneOrIdleTerminalIsStopped(t *testing.T) {
+	for status, stopped := range map[string]bool{"done": true, "idle": true, "error": false, "working": false, "": false} {
+		t.Run("status "+status, func(t *testing.T) {
+			f := newStopFixture(t, modified(healthyWorld(), func(w *world) { w.term.Status = status }), containerPlacement)
+			before := imageOf(t, f.dir)
+
+			got, err := f.s.StopIdle(context.Background(), f.handle)
+
+			if err != nil {
+				t.Fatalf("StopIdle: %v", err)
+			}
+			if stopped {
+				if got.Outcome != OutcomeStopped {
+					t.Errorf("result = %+v; want stopped", got)
+				}
+				return
+			}
+			if want := (StopResult{Outcome: OutcomeUnknown, Reason: ReasonStopNotIdle}); got != want {
+				t.Errorf("result = %+v; want %+v", got, want)
+			}
+			f.assertNothingDone(before)
+		})
 	}
 }
 
@@ -390,6 +423,33 @@ func TestClosePlan_P137_AnOlderReleaseRunCarriesNoHandle(t *testing.T) {
 	}
 }
 
+// launchKillFails makes the launch kill fail after the terminal kill, with a
+// launch process surviving.
+func launchKillFails(f *stopFixture) {
+	f.launchKillErr = f.leaky()
+	kill := f.s.seams.Kill
+	f.s.seams.Kill = func(ctx context.Context, socket, address string) error {
+		f.check = modified(healthyWorld(), func(w *world) { w.term.State = "finished" })
+		return kill(ctx, socket, address)
+	}
+}
+
+// The unforced close reports a failed launch kill as ForceClose does.
+func TestClose_P137_ALaunchKillFailureWithoutForceIsUnverified(t *testing.T) {
+	fastProof(t, 10*time.Second)
+	f := newStopFixture(t, doneWorld(healthyWorld()), containerPlacement)
+	launchKillFails(f)
+	before := imageOf(t, f.dir)
+
+	got := f.s.Close(context.Background(), f.handle, allow)
+
+	assertCloseResult(t, got, CloseUnverified, reasonStopLaunchKillFailed)
+	if got.Ended || len(f.log.kills) != 1 {
+		t.Errorf("result = %+v, Kill calls = %v; want not ended after one kill", got, f.log.kills)
+	}
+	before.assertSame(t, f.dir)
+}
+
 func TestClose_P137_ClosedOnlyAfterTheExitIsProven(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -425,12 +485,7 @@ func TestClose_P137_ClosedOnlyAfterTheExitIsProven(t *testing.T) {
 			f.killErr = f.leaky()
 		}, CloseUnverified, reasonStopKillFailed, 1},
 		{"the launch kill fails and a launch process survives", func(f *stopFixture, _ context.CancelFunc) {
-			f.launchKillErr = f.leaky()
-			kill := f.s.seams.Kill
-			f.s.seams.Kill = func(ctx context.Context, socket, address string) error {
-				f.check = modified(healthyWorld(), func(w *world) { w.term.State = "finished" })
-				return kill(ctx, socket, address)
-			}
+			launchKillFails(f)
 		}, CloseUnverified, reasonStopLaunchKillFailed, 1},
 		{"the run ended between preview and stop", func(f *stopFixture, _ context.CancelFunc) {
 			f.check = finishedWorld()
