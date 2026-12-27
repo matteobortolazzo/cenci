@@ -7924,7 +7924,7 @@ clears and what else it does not cover.
 | `UserPromptSubmit` | Running | User just submitted a prompt |
 | `Notification` | NeedInput or Done | The kind is the top-level `notification_type`. `permission_prompt`, `agent_needs_input`, `elicitation_dialog`, `elicitation_url_dialog` and `quota_auto_resume_stale` request attention. A main-agent `agent_completed` finishes the turn. `idle_prompt` and every other kind leave status alone. During an input-tool wait, the `input-tool:<name>` attention source is kept. |
 | `PreToolUse` | NeedInput or Running | `AskUserQuestion`, `request_user_input`, `EnterPlanMode` and `ExitPlanMode` wait for input. Other tools indicate work. |
-| `PermissionRequest` | NeedInput | Approval prompt shown |
+| `PermissionRequest` | NeedInput | Approval prompt shown. A request for an input tool uses the `input-tool:<name>` attention source. |
 | `PermissionDenied` | Running | The classifier denied the call and the agent can continue |
 | `PostToolUse` | Running | Work continues. Late completions from other tools cannot clear an input question. |
 | `PostToolUseFailure` | Stopped or Running | An explicit interruption stops the turn. A tool failure alone allows another attempt. |

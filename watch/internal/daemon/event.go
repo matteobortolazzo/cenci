@@ -549,6 +549,9 @@ func (d *Daemon) recordModelSwitch(key string, sess *frontend.SessionState, even
 //     so a prior tool's completion can be delivered after the
 //     PreToolUse(AskUserQuestion) that set NeedInput.
 //
+// AttentionSource names the input tool whether its PreToolUse or its
+// PermissionRequest set the wait, so the two hooks protect it in either order.
+//
 // A PreToolUse from the main agent itself is never suppressed — it always
 // means the agent has resumed and is doing new work (see
 // TestDaemon_AskUserQuestionSetsNeedInput).
@@ -563,11 +566,20 @@ func suppressNeedInputClear(event ipc.HookEvent, sess *frontend.SessionState) bo
 	return ok && expectedTool != "" && expectedTool != event.ToolName
 }
 
+// isInputTool reports whether the tool pauses the agent for user input.
+func isInputTool(name string) bool {
+	switch name {
+	case "AskUserQuestion", "request_user_input", "EnterPlanMode", "ExitPlanMode":
+		return true
+	}
+	return false
+}
+
 func attentionSource(event ipc.HookEvent) string {
-	if event.EventType == "PermissionRequest" {
+	if event.EventType == "PermissionRequest" && !isInputTool(event.ToolName) {
 		return "permission-request"
 	}
-	if event.EventType == "PreToolUse" {
+	if event.EventType == "PreToolUse" || event.EventType == "PermissionRequest" {
 		return "input-tool:" + event.ToolName
 	}
 	if event.EventType == "Notification" {
@@ -615,8 +627,7 @@ func (d *Daemon) mapEventToStatusRaw(event ipc.HookEvent) detect.Status {
 		return detect.StatusUnknown
 	case "PreToolUse":
 		// Tools that pause for user input, same as permission prompts.
-		switch event.ToolName {
-		case "AskUserQuestion", "request_user_input", "EnterPlanMode", "ExitPlanMode":
+		if isInputTool(event.ToolName) {
 			return detect.StatusNeedInput
 		}
 		// Any non-input tool means the agent is actively working.
