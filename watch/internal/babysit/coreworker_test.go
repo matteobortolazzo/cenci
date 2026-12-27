@@ -93,6 +93,10 @@ func coreJSON(state string) string {
 func shellErr(script string) error { return exec.Command("sh", "-c", script).Run() }
 
 func answerLaunched(h *coreHost, r coreRun) (string, string, error) {
+	// An attention launch is untracked: no record, and only the address printed.
+	if r.args[1] == "babysit-attention" {
+		return coreAddress + "\n", "", nil
+	}
 	h.startRun(r, r.entry.LaunchID, true)
 	return coreJSON("launched"), "", nil
 }
@@ -624,6 +628,89 @@ func TestCoreWorker_AnUnreadableLedgerKeepsTheRecordedLiveness(t *testing.T) {
 		if !strings.Contains(out, "cannot be read") || !strings.Contains(h.state.WaitReason, "cannot be read") {
 			t.Errorf("stdout = %q wait = %q, want the unknown writer named", out, h.state.WaitReason)
 		}
+	}
+}
+
+// #2125: an attention launch takes no slot and writes no record, so the exit
+// status of `cenci run` alone says whether a session opened.
+func TestCoreAttention_ExitStatusDecidesTheNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		sent bool
+	}{
+		{"exit 0", nil, true},
+		{"exit 3", shellErr("exit 3"), true},
+		{"killed", shellErr("kill -9 $$"), true},
+		{"refused, exit 1", shellErr("exit 1"), false},
+		{"usage error, exit 2", shellErr("exit 2"), false},
+		{"never started", errCenciNotStarted, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreSupervisor(t)
+			h.state.Agent, h.state.FixAttempts = "codex", fixCap
+			runs := stubCoreRun(t, h, func(*coreHost, coreRun) (string, string, error) { return "", "core said no", tc.err })
+			t.Setenv("HC_SOCKET", "/run/other.sock")
+
+			_, out, err := coreTick(t, &h.state, failingResponses())
+
+			if (err != nil) == tc.sent {
+				t.Errorf("tick err = %v, want an error only when nothing was opened\n%s", err, out)
+			}
+			if h.state.CICapNotified != tc.sent {
+				t.Errorf("CICapNotified = %v, want %v", h.state.CICapNotified, tc.sent)
+			}
+			if len(*runs) != 1 || len(h.entries()) != 0 || len(h.waits()) != 0 {
+				t.Fatalf("runs %d entries %+v waits %+v, want one run that takes no slot", len(*runs), h.entries(), h.waits())
+			}
+			r := (*runs)[0]
+			want := []string{"run", "babysit-attention", "42 CI retry cap reached", "--agent", "codex", "--backend", "herdr",
+				"--dir", capRepoDir, "--repo", capRepo, "--unattended"}
+			if !slices.Equal(r.args, want) {
+				t.Errorf("args = %q, want %q (an untracked launch takes no --reservation and no --json)", r.args, want)
+			}
+			if got := slices.DeleteFunc(slices.Clone(r.env), func(kv string) bool { return !strings.HasPrefix(kv, "HC_SOCKET=") }); !slices.Equal(got, []string{"HC_SOCKET=" + coreSocketPath}) {
+				t.Errorf("HC_SOCKET entries = %q, want only the recorded endpoint", got)
+			}
+		})
+	}
+}
+
+// #2125: Core down holds an unsent notice with the outage reason. A sent one asks
+// Core nothing.
+func TestCoreAttention_OutageHoldsOnlyAnUnsentNotice(t *testing.T) {
+	sent := map[string]func(*State){
+		"ci cap attention":           func(s *State) { s.CICapNotified = true },
+		"merge repair cap attention": func(s *State) { s.ConflictNotifiedSHA = "abc" },
+		"branch update attention":    func(s *State) { s.BranchUpdate.Notified = true },
+	}
+	for _, tc := range coreSites() {
+		if tc.workflow != "babysit-attention" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreSupervisor(t)
+			runs := stubCoreRun(t, h, answerLaunched)
+			asked := stubReadiness(t, coreDown)
+			s := coreState()
+			tc.edit(&s)
+
+			if _, out, err := coreTick(t, &s, tc.responses); err != nil {
+				t.Fatalf("tick: %v\n%s", err, out)
+			}
+			if len(*runs) != 0 || !noticeUnsent(s) || s.HoldReason != reasonCoreOutage || s.Status != "needs-input" {
+				t.Errorf("runs %d hold %q status %q state %+v, want the outage hold and an unsent notice", len(*runs), s.HoldReason, s.Status, s)
+			}
+
+			*asked = nil
+			sent[tc.name](&s)
+			if _, out, err := coreTick(t, &s, tc.responses); err != nil {
+				t.Fatalf("tick: %v\n%s", err, out)
+			}
+			if len(*runs) != 0 || len(*asked) != 0 || s.HoldReason != "" {
+				t.Errorf("runs %d readiness asked %q hold %q, want a sent notice to ask nothing", len(*runs), *asked, s.HoldReason)
+			}
+		})
 	}
 }
 

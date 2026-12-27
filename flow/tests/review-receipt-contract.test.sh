@@ -286,12 +286,131 @@ check_producer "address-review/SKILL.md" "${SKILL_CONTENT}" "${FINITE_HEADING_SK
 check_producer "address-review/codex.md" "${CODEX_CONTENT}" "${FINITE_HEADING_CODEX}"
 
 # =====================================================================
+# Supplied repository (#2125, P185): both producers use the launch's
+# repository, and `origin` is only compared with it, to stop.
+# =====================================================================
+
+# extract_repository_rule <content> -- pure: the `**Repository.**` paragraph, newlines folded.
+extract_repository_rule() {
+  awk 'index($0, "**Repository.**") == 1 {on=1} on && /^$/ {exit} on {print}' <<<"$1" | tr '\n' ' ' | tr -s ' '
+}
+
+# extract_gh_calls <content> -- pure: every `gh` invocation that takes an argument, one per line.
+extract_gh_calls() {
+  tr '\n' ' ' <<<"$1" | tr -s ' ' | grep -oE 'gh (pr (view|checks|checkout|comment|edit)|run view|issue view) <[^`]*' || true
+}
+
+# check_repository <label> <file-content> <finite-heading>
+check_repository() {
+  local label="$1" content="$2" heading="$3"
+  local rule section calls call phrase
+
+  rule="$(extract_repository_rule "${content}")"
+  for phrase in 'run `printenv CENCI_RUN_REPO` as its own shell call' 'the repository the launch supplies' \
+    'a set, non-empty value that fails this check stops the run with no write' \
+    'pass `--repo <owner>/<repo>` on each one' 'never choose the repository from `origin`' \
+    '`origin` is read only to compare, ignoring letter case' \
+    'an `origin` that names another repository, cannot be read, or has any other shape stops the run before any write' \
+    'with a supplied value also run `git remote get-url --push --all origin` and parse every line it prints the same way' \
+    'any push URL that names another repository or has any other shape stops the run before any write too, as does a failed or empty read' \
+    'advise the user to update `origin`' "a renamed repository's old name stops this way too" \
+    'unset only when that call exits 1 and prints nothing, and empty only when it exits 0 and prints an empty line' \
+    'stops the run with no write and is never read as unset' \
+    'a URL containing `?`, `#`, `\`, whitespace or a control character' \
+    'in the https form only, first drop any userinfo from the host segment' \
+    'then strip one trailing `/`; in every form then strip one trailing `.git`' \
+    'the host is exactly `github.com`, so a URL with a port stops' \
+    "this rule adds no check and no stop: the repository is resolved as this procedure's own 'Without a supplied repository' line says"; do
+    assert_contains "${rule}" "${phrase}" "${label} Repository rule"
+  done
+
+  calls="$(extract_gh_calls "${content}")"
+  [[ -n "${calls}" ]] || fail "${label}: no gh call found, so the --repo sweep proves nothing"
+  while IFS= read -r call; do
+    [[ -n "${call}" ]] || continue
+    [[ "${call}" == *'--repo <owner>/<repo>'* ]] || fail "${label}: gh call without the supplied repository: ${call}"
+  done <<<"${calls}"
+
+  section="$(extract_section_raw "${content}" "${heading}" | tr '\n' ' ' | tr -s ' ')"
+  assert_contains "${section}" 'A stop under the **Repository.** rule takes precedence over' "${label} finite section must state the repository stop wins over the failure mapping"
+  assert_contains "${section}" 'post nothing, not even a receipt with `failed` keys, because a receipt is a write' "${label} finite section must post no receipt on a repository stop"
+  assert_contains "$(tr '\n' ' ' <<<"${content}" | tr -s ' ')" 'Skip the **Repository.** rule in local notes mode, which makes no `gh` call and no push.' "${label} must skip the rule in local notes mode"
+  assert_not_contains "${content}" 'Extract owner/repo from `git remote get-url origin`' "${label} retired origin derivation"
+}
+
+check_repository "address-review/SKILL.md" "${SKILL_CONTENT}" "${FINITE_HEADING_SKILL}"
+check_repository "address-review/codex.md" "${CODEX_CONTENT}" "${FINITE_HEADING_CODEX}"
+
+# Without a supplied repository each client resolves it as it did before the rule.
+SKILL_FOLDED="$(tr '\n' ' ' <<<"${SKILL_CONTENT}" | tr -s ' ')"
+CODEX_FOLDED="$(tr '\n' ' ' <<<"${CODEX_CONTENT}" | tr -s ' ')"
+assert_contains "${SKILL_FOLDED}" '**Without a supplied repository.** Take `<owner>/<repo>` from the URL `git remote get-url origin` prints, whatever its form' "address-review/SKILL.md must take any origin URL form without a supplied repository"
+assert_contains "${SKILL_FOLDED}" '`gh pr checkout`, which runs without `--repo`' "address-review/SKILL.md checkout without a supplied repository"
+assert_contains "${CODEX_FOLDED}" '**Without a supplied repository.** Omit `--repo <owner>/<repo>` from every `gh` command below' "address-review/codex.md must omit --repo without a supplied repository"
+assert_contains "${CODEX_FOLDED}" 'write each `gh api` path as `repos/{owner}/{repo}/`' "address-review/codex.md gh api path without a supplied repository"
+
+# Codex names its push destination, and a fork PR gets no edit and no push.
+for phrase in 'With a supplied repository the only push is `git -C <worktree> push origin HEAD:refs/heads/<headRefName>`' \
+  'gh pr view <pr> --repo <owner>/<repo> --json headRefName,isCrossRepository' \
+  '`git check-ref-format refs/heads/<headRefName>`' 'push only when `isCrossRepository` reads exactly `false`' \
+  '`true`, a missing value, a failed or unreadable read or a rejected branch name means no push' \
+  'Before any edit, pull or push, with or without a supplied repository' \
+  '`<headRefName>` reaches a shell command only after it matches' \
+  'never taken from the request or launch text' \
+  'a failed or unreadable read or a rejected branch name means no pull and no push' \
+  'Without a supplied repository, push as this procedure otherwise says, after the same branch-name check'; do
+  assert_contains "${CODEX_FOLDED}" "${phrase}" "address-review/codex.md Push destination"
+done
+CODEX_FINITE="$(extract_section_raw "${CODEX_CONTENT}" "${FINITE_HEADING_CODEX}" | tr '\n' ' ' | tr -s ' ')"
+for phrase in '**Fork PR.**' 'before any edit' 'make no edit and no push' 'every key that needs a change is `blocked`' \
+  'the receipt is still posted'; do
+  assert_contains "${CODEX_FINITE}" "${phrase}" "address-review/codex.md finite fork PR"
+done
+
+# Claude carries the same rules, and no unchecked branch name reaches a command.
+assert_contains "${CODEX_FOLDED}" 'require the branch to match `^[A-Za-z0-9._/-]+$`' "address-review/codex.md branch-name pattern"
+assert_contains "${CODEX_FOLDED}" 'a name that starts with `-` is rejected like a pattern failure' "address-review/codex.md leading-dash branch name"
+assert_contains "${SKILL_FOLDED}" 'a name that starts with `-` is rejected like a pattern failure' "address-review/SKILL.md leading-dash branch name"
+for phrase in '**Push destination.**' 'before Step 2B and before any pull or edit that depends on the checkout' \
+  '`<headRefName>` reaches a shell command only after it matches `^[A-Za-z0-9._/-]+$`' \
+  '`git check-ref-format refs/heads/<headRefName>` exits 0' \
+  'With a supplied repository the only push is `git push origin HEAD:refs/heads/<headRefName>`' \
+  'only when `isCrossRepository` reads exactly `false`' \
+  '`true`, a missing value, a failed or unreadable read or a rejected branch name means no pull and no push' \
+  'Without a supplied repository, push as Step 6B shows, after the same branch-name check' \
+  'takes precedence over Step 2C, Step 6B and the finite receipt branch'; do
+  assert_contains "${SKILL_FOLDED}" "${phrase}" "address-review/SKILL.md Push destination"
+done
+STEP_1A="$(extract_section_raw "${SKILL_CONTENT}" "## Step 1A: Fetch PR Metadata")"
+assert_contains "${STEP_1A}" 'headRefName,isCrossRepository,' "address-review/SKILL.md Step 1A must read isCrossRepository"
+STEP_2C="$(extract_section_raw "${SKILL_CONTENT}" "## Step 2C: Ensure Branch is Up to Date" | tr '\n' ' ' | tr -s ' ')"
+assert_contains "${STEP_2C}" '**Push destination.** comes first' "address-review/SKILL.md Step 2C must restate the push destination rule"
+STEP_6B="$(extract_section_raw "${SKILL_CONTENT}" "## Step 6B: Push" | tr '\n' ' ' | tr -s ' ')"
+assert_contains "${STEP_6B}" 'The **Push destination.** rule (`## Context`) takes precedence here' "address-review/SKILL.md Step 6B must restate the push destination rule"
+assert_contains "${STEP_6B}" 'git push origin HEAD:refs/heads/<headRefName>' "address-review/SKILL.md Step 6B supplied-repository push"
+SKILL_FINITE="$(extract_section_raw "${SKILL_CONTENT}" "${FINITE_HEADING_SKILL}" | tr '\n' ' ' | tr -s ' ')"
+for phrase in '**Fork PR.**' 'before Step 2B' 'make no edit and no push' 'every key that needs a change is `blocked`' \
+  'the receipt is still posted'; do
+  assert_contains "${SKILL_FINITE}" "${phrase}" "address-review/SKILL.md finite fork PR"
+done
+assert_contains "$(grep -m1 '^allowed-tools:' "${SKILL_MD}")" 'Bash(git check-ref-format:*)' "address-review/SKILL.md must grant the branch-name check"
+
+# The summary is model-written text, so it reaches `git commit` as a file only.
+STEP_6A="$(extract_section_raw "${SKILL_CONTENT}" "## Step 6A: Commit")"
+assert_contains "${STEP_6A}" 'git commit -F ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md' "address-review/SKILL.md Step 6A must commit from a message file"
+if [[ "${STEP_6A}" == *'git commit -m'* ]]; then
+  fail "address-review/SKILL.md Step 6A must not put the summary on the command line"
+fi
+assert_contains "${CODEX_FOLDED}" 'commit with a message file (`git commit -F <file>`)' "address-review/codex.md must commit from a message file"
+
+# =====================================================================
 # (b') SKILL.md grant, Step 1C, and Codex ordering
 # =====================================================================
 
 SKILL_FRONTMATTER_ALLOWED="$(grep -m1 '^allowed-tools:' "${SKILL_MD}" 2>/dev/null || true)"
 assert_contains "${SKILL_FRONTMATTER_ALLOWED}" "${PIN_ATTENDED_GRANT}" "address-review/SKILL.md allowed-tools must grant exactly the printenv CENCI_ATTENDED read"
 assert_contains "${SKILL_CONTENT}" "printenv CENCI_ATTENDED" "address-review/SKILL.md must read CENCI_ATTENDED through printenv"
+assert_contains "${SKILL_FRONTMATTER_ALLOWED}" 'Bash(printenv CENCI_RUN_REPO)' "address-review/SKILL.md allowed-tools must grant exactly the printenv CENCI_RUN_REPO read"
 assert_contains "${SKILL_FRONTMATTER_ALLOWED}" "Bash(gh api repos/:*)" "address-review/SKILL.md allowed-tools must keep the gh api repos/ grant the author permission lookup runs under"
 
 STEP_1C="$(extract_section_raw "${SKILL_CONTENT}" "## Step 1C: Fetch Review Comments")"

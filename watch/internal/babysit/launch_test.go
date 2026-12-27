@@ -451,28 +451,23 @@ func TestCoreArmedSupervisorWithNoEndpointHoldsEveryWorkerLaunch(t *testing.T) {
 	}
 }
 
-// With an endpoint the three attention sites on Core start nothing, leave the
-// notice unsent and show the cap or branch-update reason.
-func TestCoreArmedAttentionSitesStartNothingAndShowTheirReason(t *testing.T) {
-	want := map[string]string{
-		"ci cap attention":           reasonCIRetryCap,
-		"merge repair cap attention": reasonMergeRepairRetryCap,
-		"branch update attention":    "input needed: branch update unsupported",
+// #2125: with an endpoint each attention site on Core opens one session for its
+// hold, marks the notice sent and shows the cap or branch-update reason.
+func TestCoreArmedAttentionSitesOpenOneSession(t *testing.T) {
+	want := map[string]struct{ reason, arg string }{
+		"ci cap attention":           {reasonCIRetryCap, "42 CI retry cap reached"},
+		"merge repair cap attention": {reasonMergeRepairRetryCap, "42 merge repair retry cap reached"},
+		"branch update attention":    {"input needed: branch update unsupported", "42 input needed: branch update unsupported (merge queue)"},
 	}
 	for _, tc := range coreSites() {
 		if tc.workflow != "babysit-attention" {
 			continue
 		}
 		t.Run(tc.name, func(t *testing.T) {
-			h := newCapHarness(t, 3)
+			h := newCoreSupervisor(t)
 			var calls [][]string
 			withCommands(t, tc.responses, &calls)
-			previousRun := runCenci
-			runCenci = func([]string, string, ...string) (string, string, error) {
-				t.Error("an attention site ran cenci run")
-				return "", "", errCenciNotStarted
-			}
-			t.Cleanup(func() { runCenci = previousRun })
+			runs := stubCoreRun(t, h, answerLaunched)
 			s := coreState()
 			tc.edit(&s)
 
@@ -480,12 +475,15 @@ func TestCoreArmedAttentionSitesStartNothingAndShowTheirReason(t *testing.T) {
 				t.Fatalf("tick: %v", err)
 			}
 
-			requireNoRun(t, calls)
-			if len(h.entries()) != 0 || !noticeUnsent(s) {
-				t.Errorf("entries %+v state %+v, want nothing sent", h.entries(), s)
+			requireNoRun(t, calls) // no tmux-path `cenci run`
+			if len(*runs) != 1 || (*runs)[0].args[1] != "babysit-attention" || (*runs)[0].args[2] != want[tc.name].arg {
+				t.Fatalf("cenci run = %+v, want one babysit-attention with %q", *runs, want[tc.name].arg)
 			}
-			if s.HoldReason != "" || s.Status != "needs-input" || !strings.HasPrefix(s.WaitReason, want[tc.name]) {
-				t.Errorf("hold %q status %q wait %q, want needs-input with %q", s.HoldReason, s.Status, s.WaitReason, want[tc.name])
+			if len(h.entries()) != 0 || noticeUnsent(s) {
+				t.Errorf("entries %+v state %+v, want the notice sent with no slot", h.entries(), s)
+			}
+			if s.HoldReason != "" || s.Status != "needs-input" || !strings.HasPrefix(s.WaitReason, want[tc.name].reason) {
+				t.Errorf("hold %q status %q wait %q, want needs-input with %q", s.HoldReason, s.Status, s.WaitReason, want[tc.name].reason)
 			}
 			if s.ClearCommand != "cenci babysit reset 42" {
 				t.Errorf("ClearCommand = %q, want the reset", s.ClearCommand)

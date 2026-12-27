@@ -93,10 +93,9 @@ func usableTmuxTarget(s *State) bool {
 // (#1682), and reports true when nothing is to be launched, spent or reserved
 // while the rest of the tick goes on. A usable tmux target holds nothing. Without
 // a recorded target, or a Core one with no endpoint, it records the hold. On Core
-// an attention notice is not started at all: it records no hold, so the cap or
-// branch-update reason shows and the notice stays unsent. A branch writer is held
-// while Core's readiness check refuses (#2046). HoldDetail carries only fixed,
-// path-free text, because it reaches sandboxes.
+// every worker, the attention session included, is held while Core's readiness
+// check refuses (#2046, #2125), and a held notice stays unsent. HoldDetail carries
+// only fixed, path-free text, because it reaches sandboxes.
 func holdWorkerLaunch(s *State, workflow string) bool {
 	if usableTmuxTarget(s) {
 		return false
@@ -108,10 +107,6 @@ func holdWorkerLaunch(s *State, workflow string) bool {
 	case s.LaunchEndpoint == "":
 		reason = noCoreEndpointReason(s.PR)
 	default:
-		if _, charged := chargedKind(workflow); !charged {
-			fmt.Printf("PR #%s: no %s worker is started on Herdr Core\n", s.PR, workflow)
-			return true
-		}
 		r, down := coreRefusal(s)
 		if !down {
 			return false

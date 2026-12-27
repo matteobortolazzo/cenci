@@ -138,8 +138,8 @@ func needsHumanNote(pr string, keys []string) string {
 // head move, untrusted keys, actor-held keys, branch update, CI cap, merge cap,
 // then the discussion keys a worker could not handle; when none applies the PR is
 // merged by hand. The merge cap also applies when this tick recorded it for a
-// notice not yet sent (#2046: a Core target sends none). A status that is not
-// needs-input leaves what its tick's own site recorded.
+// notice not yet sent (a launch target that holds it, a Core outage included). A
+// status that is not needs-input leaves what its tick's own site recorded.
 func recordNeedsInput(s *State) {
 	if s.Status != "needs-input" {
 		return

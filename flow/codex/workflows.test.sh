@@ -450,6 +450,83 @@ for phrase in 'three options printed, retry option offered' 'no `babysit stop` o
 done
 forbid_in "docs/codex-native-evidence.md attention rows" "$evidence_all" 'no retry option'
 
+# --- Supplied repository (#2125, P185): a worker never chooses the repository from `origin` once the launch gave one ---
+# repository_rule <file> -> the `**Repository.**` paragraph, newlines folded (pure)
+repository_rule(){ awk 'index($0, "**Repository.**") == 1 {on=1} on && /^$/ {exit} on {print}' "$1" | tr '\n' ' ' | tr -s ' '; }
+# gh_calls <text> -> every `gh` invocation that takes an argument, one per line (pure)
+gh_calls(){ grep -oE 'gh (pr (view|checks|checkout|comment|edit)|run view|issue view) <[^`]*' <<<"$1"; }
+
+for name in ci-repair/SKILL.md ci-repair/codex.md babysit-attention/SKILL.md babysit-attention/codex.md; do
+  file="${ROOT}/skills/${name}"
+  rule="$(repository_rule "$file")"
+  for phrase in 'run `printenv CENCI_RUN_REPO` as its own shell call' 'the repository the launch supplies' \
+    'a set, non-empty value that fails this check stops the run with no write' \
+    'pass `--repo <owner>/<repo>` on each one' 'never choose the repository from `origin`' \
+    '`origin` is read only to compare, ignoring letter case' \
+    'an `origin` that names another repository, cannot be read, or has any other shape stops the run before any write' \
+    'with a supplied value also run `git remote get-url --push --all origin` and parse every line it prints the same way' \
+    'any push URL that names another repository or has any other shape stops the run before any write too, as does a failed or empty read' \
+    'advise the user to update `origin`' 'a renamed repository'"'"'s old name stops this way too' \
+    'unset only when that call exits 1 and prints nothing, and empty only when it exits 0 and prints an empty line' \
+    'stops the run with no write and is never read as unset' \
+    'a URL containing `?`, `#`, `\`, whitespace or a control character' \
+    'in the https form only, first drop any userinfo from the host segment' \
+    'everything through its last `@`, never an `@` after that `/`' \
+    'then strip one trailing `/`; in every form then strip one trailing `.git`' \
+    'the host is exactly `github.com`, so a URL with a port stops' \
+    "this rule adds no check and no stop: the repository is resolved as this procedure's own 'Without a supplied repository' line says"; do
+    require_in "${name} Repository rule" "$rule" "$phrase"
+  done
+  all="$(normalize "$file")"
+  require_in "${name} Repository rule is present" "$all" '**Repository.**'
+  [[ -z "$(gh_calls "${all%%'**Repository.**'*}")" ]] || fail "${name}: a gh call precedes the Repository rule"
+  while IFS= read -r call; do
+    [[ -n "$call" ]] || continue
+    [[ "$call" == *'--repo <owner>/<repo>'* ]] || fail "${name}: gh call without the supplied repository: ${call}"
+  done < <(gh_calls "$all")
+  forbid_in "${name} (retired origin derivation)" "$all" 'Derive `owner/repo` from `git remote get-url origin`'
+done
+# The `--repo` sweep above must not pass vacuously on a procedure that names its gh calls.
+for name in ci-repair/SKILL.md ci-repair/codex.md babysit-attention/SKILL.md babysit-attention/codex.md; do
+  [[ -n "$(gh_calls "$(normalize "${ROOT}/skills/${name}")")" ]] || fail "${name}: no gh call found, so the --repo sweep proves nothing"
+done
+
+# Without a supplied repository each procedure resolves it as it did before the rule.
+# without_line <file> -> the `**Without a supplied repository.**` paragraph, newlines folded (pure)
+without_line(){ awk 'index($0, "**Without a supplied repository.**") == 1 {on=1} on && /^$/ {exit} on {print}' "$1" | tr '\n' ' ' | tr -s ' '; }
+for name in ci-repair/codex.md babysit-attention/codex.md; do
+  for phrase in 'from the URL `git remote get-url origin` prints' 'drop one trailing `.git`' \
+    '`https://github.com/<owner>/<repo>`' '`git@github.com:<owner>/<repo>`' '`ssh://git@github.com/<owner>/<repo>`' \
+    'to match `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`' 'stops with no write'; do
+    require_in "${name} Without a supplied repository" "$(without_line "${ROOT}/skills/${name}")" "$phrase"
+  done
+done
+for name in ci-repair/SKILL.md babysit-attention/SKILL.md; do
+  for phrase in 'Omit `--repo <owner>/<repo>` from every `gh` command below' 'write each `gh api` path as `repos/{owner}/{repo}/`'; do
+    require_in "${name} Without a supplied repository" "$(without_line "${ROOT}/skills/${name}")" "$phrase"
+  done
+done
+
+# With a supplied repository ci-repair pushes to one named ref, and never for a fork PR.
+for phrase in 'gh pr view <pr> --repo <owner>/<repo> --json headRefName,headRefOid,isCrossRepository,state' \
+  '`git check-ref-format refs/heads/<headRefName>`' 'only when `isCrossRepository` reads exactly `false`' \
+  '`true` (a fork PR), a missing value' 'stops the run with no write' \
+  'The only push is then `git -C <worktree> push origin HEAD:refs/heads/<headRefName>`' \
+  'Before any edit, pull or push, with or without a supplied repository' 'never taken from the launch text' \
+  'A failed or unreadable read or a rejected branch name stops the run with no write' \
+  'Without a supplied repository, push as this procedure otherwise says, after the same branch-name check' \
+  'a name that starts with `-` is rejected like a pattern failure'; do
+  require_in "ci-repair/SKILL.md Push destination" "$(normalize "${ROOT}/skills/ci-repair/SKILL.md")" "$phrase"
+done
+
+# One rule, repeated word for word in all seven procedures.
+canonical_rule="$(repository_rule "${ROOT}/skills/ci-repair/codex.md")"
+for name in ci-repair/SKILL.md babysit-attention/SKILL.md babysit-attention/codex.md merge-repair/SKILL.md \
+  address-review/SKILL.md address-review/codex.md; do
+  [[ -n "$canonical_rule" && "$(repository_rule "${ROOT}/skills/${name}")" == "$canonical_rule" ]] ||
+    fail "${name}: Repository rule differs from ci-repair/codex.md"
+done
+
 runtime="${ROOT}/skills/codex-runtime/SKILL.md"
 grep -q '.cenci/checkpoints' "$runtime" || fail "checkpoint contract"
 grep -qx '## Goal lifecycle' "$runtime" || fail "goal lifecycle contract"

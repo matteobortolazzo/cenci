@@ -214,7 +214,8 @@ follow-up may key the stop on the child's own exit or on `terminal_reason` inste
 Core the same early `result` shows `done` or `error` until a later `result` changes it.
 
 A conflict episode allows three repair launches before
-opening `babysit-attention` for input while continuing to poll for recovery. A known
+opening `babysit-attention` for input (once per head on tmux, once per episode on Herdr Core,
+see "Attention on Core" below) while continuing to poll for recovery. A known
 non-conflicting GitHub observation clears the episode; unknown mergeability
 preserves its retry budget.
 The older `conflictNotifiedHeadSha` state field remains readable, but an old
@@ -240,11 +241,12 @@ reset, so reset refuses it with the `cenci babysit <pr> --agent <agent>` re-arm 
 CI repair has its own budget, separate from the merge-repair budget; each is capped
 at `fixCap` (3) launches. When a tick reaches the CI cap (failing checks, no conflict hold, no live
 CI or merge worker, budget used up, whether or not the head ever changed) the supervisor records a lasting `ciRepairPaused` episode, sets the status to
-`needs-input` and opens one `babysit-attention` session for that episode, then marks it
-sent in `ciCapNotified`. The session is not reopened on later failing heads, on retried
+`needs-input` and opens one `babysit-attention` session for that episode, marked sent in
+`ciCapNotified`. The session is not reopened on later failing heads, on retried
 reads or across supervisor restarts. If the launch fails, the cap and the automerge reason
-`workflow launch failed` stay, the tick returns the error, `Run`'s retry backoff tries the
-notification again, and `ciCapNotified` is set only after a successful launch. The
+`workflow launch failed` stay, the tick returns the error and `Run`'s retry backoff tries the
+notification again. On tmux `ciCapNotified` is set only after a successful launch; on Herdr
+Core it is saved before the launch ("Attention on Core" below). The
 supervisor does not exit and keeps its PID. While CI repair is paused every tick still
 reads the PR and its checks, reconciles review feedback, runs merge repair on its own
 budget (conflict repair goes first) and detects MERGED or CLOSED. A notification still
@@ -546,8 +548,10 @@ update is made at that PR until `cenci babysit reset <pr>`.
   attempts exhausted`.
 
 Each hold sets status `needs-input`, appends its note to `automergeDetail` and opens one
-`babysit-attention` session (the `babysit-attention` notice), once per hold: `notified` is set
-only after a successful launch, and a failed launch is retried on the next tick. The note ends
+`babysit-attention` session (the `babysit-attention` notice), once per hold, marked in
+`notified`. A failed launch fails the tick and is retried on a later one. On tmux `notified` is
+set only after a successful launch; on Herdr Core it is saved before the launch ("Attention on
+Core" below). The note ends
 `; update the PR branch yourself, then cenci babysit reset <pr> re-arms the branch update`. The
 hold survives a restart (a re-armed supervisor starts as `needs-input`) and `cenci babysit stop`
 (which keeps the record, above). `cenci babysit reset <pr>` clears the record, so a PR that is still `BEHIND` is tried
@@ -1091,7 +1095,8 @@ empty one again.
 **Core launches (#2046).** A Core-armed supervisor starts `ci-repair`, `merge-repair` and
 `babysit-review` with `cenci run <workflow> … --backend herdr --repo <owner/name> --reservation
 <holder-id> --json --unattended`, `HC_SOCKET` set to the recorded endpoint, for at most 3 minutes,
-after its [ledger entry](#capacity-the-shared-worker-limit-1469) and launch mark are written:
+after its [ledger entry](#capacity-the-shared-worker-limit-1469) and launch mark are written
+(`merge-repair` runs Claude Opus here too, on a supervisor armed with Codex included):
 
 | `cenci run` result | Slot; attempt; next writer |
 |---|---|
@@ -1112,6 +1117,36 @@ only a supervisor launch of the same workflow is refused, while that run is a tr
 human `address-review` window has no entry either. Core dying between the readiness check and the
 launch counts as started and spends an attempt. A CI repair blocked by an entry records the log's words as its wait; a refused launch records `cenci run`'s recovery line as its wait detail.
 
+**Attention on Core (#2125).** The CI-cap, merge-cap and branch-update sites each open one
+`babysit-attention` session per hold episode: `cenci run babysit-attention "<pr> <reason>" …
+--backend herdr --repo <owner/name> --unattended`, with the recorded agent and directory,
+`HC_SOCKET` set to the recorded endpoint and the same 3 minute bound. It takes no ledger entry
+or capacity permit and has no run record or terminal name, so the exit status of `cenci run` is
+the only evidence. An episode ends when its hold is resolved (a fresh green read, or a conflict
+episode ending) or reset with `cenci babysit reset <pr>`; a branch-update hold ends only by
+reset. A new head during a merge-repair hold opens no second session.
+
+The marker (`ciCapNotified`, `conflictNotifiedHeadSha` or the branch update's `notified`) is
+saved before the launch, so a restart opens no second session; if it cannot be saved, nothing is
+launched and the tick returns the error. It is removed only when `cenci run` reports that the
+launch opened nothing:
+
+| `cenci run` result | Marker; tick |
+|---|---|
+| Exit 0 or 3, or killed or timed out | Kept, the notice counts as sent; the tick goes on |
+| Never started, or any other exit status | Removed; the tick fails and the backoff retries the notice |
+
+A removal is saved at once and the launch error is logged as a warning. If that save fails too,
+the tick returns both errors, and a supervisor restarted before a later save succeeds reads the
+notice as sent.
+
+Limits: a supervisor killed after saving the marker but before the launch never opens that
+session. The status still reads `needs-input`. And `cenci run` exits 1 when `herdr-core` ends with
+its own non-zero status, which it reads as a refusal; a Core server killed during the launch can
+look the same with the program still running
+([Herdr Core behavior](herdr-run-identity.md#herdr-core-behavior)), so the retry may then open a
+second session.
+
 **Core holds** are raised only when a worker is needed. They set `needs-input`, spend no attempt,
 add no ledger entry or wait, mark no notice sent and let the tick go on. A Core arm drops a leftover `launch target missing` hold.
 - *Outage:* the readiness check on the recorded endpoint (it never starts Core) refuses before
@@ -1123,8 +1158,8 @@ add no ledger entry or wait, mark no notice sent and let the tick go on. A Core 
   detail `<workflow> was not started`. Core evidence is not read and Core entries are kept, so a
   held repair entry reads as a live worker and raises no hold. A state with neither a backend nor
   a session holds with `no launch target recorded; run cenci babysit reset <pr> --backend herdr`.
-- *Attention:* no `babysit-attention` starts on Core yet (#2125). With an endpoint, the CI-cap,
-  merge-cap and branch-update sites keep their own reason and leave the notice unsent.
+- *Attention:* a notice not yet sent raises the same holds as a worker and stays unsent, so a
+  later tick opens it. A sent notice asks for no launch and does not check Core.
 
 **Why it can differ from the enrollment.** Dispatch launches a repo's runs on the session its
 `dispatch.repos[].session` names, on the dedicated `-L cenci` socket (`cenci up` starts both).

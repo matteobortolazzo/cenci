@@ -17,7 +17,8 @@ import (
 // Branch writers on Herdr Core (#2046). A Core-armed supervisor starts
 // ci-repair, merge-repair and babysit-review through `cenci run --reservation`
 // on the endpoint recorded at arm time, and reads no pane: a worker is live for
-// as long as its ledger entry is held, which the run evidence decides.
+// as long as its ledger entry is held, which the run evidence decides. The
+// attention session (#2125) goes to the same endpoint, untracked.
 
 // errCoreRunElsewhere is `cenci run` answering that another run holds the PR:
 // nothing was launched and no other writer may start on this tick.
@@ -32,7 +33,8 @@ func noteRunElsewhere(s *State, workflow, detail string) {
 	recordWait(s, reasonCoreRunElsewhere, detail, "")
 }
 
-// launchCore is launch() for a Core target. The ledger's launch mark is written
+// launchCore is launch() for a Core target. A nil permit is the attention session
+// (launchCoreAttention). For a branch writer the ledger's launch mark is written
 // before anything is spawned (without it nothing is run and the slot is given
 // back), then `cenci run` decides what the slot becomes:
 //
@@ -45,7 +47,7 @@ func noteRunElsewhere(s *State, workflow, detail string) {
 //     complete read with no row releases it and returns the failure.
 func launchCore(s *State, workflow, arg string, permit *capacity.Permit) error {
 	if permit == nil {
-		return fmt.Errorf("launch %s: no attention worker is started on Herdr Core", workflow)
+		return launchCoreAttention(s, workflow, arg)
 	}
 	args, err := coreRunArgs(s, workflow, arg, permit.HolderID)
 	if err == nil {
@@ -97,9 +99,40 @@ func launchCore(s *State, workflow, arg string, permit *capacity.Permit) error {
 	return fmt.Errorf("launch %s: cenci run started no worker: %s: %s", workflow, cause, note)
 }
 
+// launchCoreAttention starts the attention session of a hold (#2125). It takes no
+// ledger entry and no run record, so the exit status of `cenci run` is the only
+// evidence. Exit 0, exit 3 or no exit status (killed or timed out) means a
+// terminal opened or may have, and nil is returned. A `cenci run` that never
+// started, or ended with any other status, counts as having opened none. That
+// includes a non-zero herdr-core exit, which a Core server killed mid-launch can
+// also cause (docs/babysit.md, "Attention on Core").
+func launchCoreAttention(s *State, workflow, arg string) error {
+	args, err := coreRunArgs(s, workflow, arg, "")
+	if err != nil {
+		return err
+	}
+	_, stderr, runErr := runCenci(coreRunEnv(s.LaunchEndpoint), os.Args[0], args...)
+	if runErr == nil {
+		fmt.Printf("PR #%s: opened %s on Herdr Core\n", s.PR, workflow)
+		return nil
+	}
+	if errors.Is(runErr, errCenciNotStarted) {
+		return fmt.Errorf("launch %s: %w", workflow, runErr)
+	}
+	cause := sanitizeBounded(runErr.Error(), workerNoteMaxLen)
+	note := sanitizeBounded(strings.TrimSpace(stderr), workerNoteMaxLen)
+	var exit *exec.ExitError
+	if !endedWithExitStatus(runErr) || errors.As(runErr, &exit) && exit.ExitCode() == cenciRunExitWindowSpawned {
+		fmt.Printf("PR #%s: warning: %s: cenci run ended with %s; counting the session as opened: %s\n", s.PR, workflow, cause, note)
+		return nil
+	}
+	return fmt.Errorf("launch %s: cenci run opened no session: %s: %s", workflow, cause, note)
+}
+
 // coreRunArgs is the `cenci run` command line of a Core worker. The ledger entry
-// holder names gives the run its launch ID and terminal name. `--unattended`
-// stays last, as on tmux.
+// holder names gives a tracked run its launch ID and terminal name; an empty one
+// is an untracked launch, which takes neither --reservation nor --json (`cenci
+// run` refuses them there). `--unattended` stays last, as on tmux.
 func coreRunArgs(s *State, workflow, arg, holder string) ([]string, error) {
 	if s.LaunchEndpoint == "" {
 		return nil, fmt.Errorf("launch %s: no Herdr Core endpoint was recorded at arm time", workflow)
@@ -113,7 +146,11 @@ func coreRunArgs(s *State, workflow, arg, holder string) ([]string, error) {
 	if s.LaunchDir != "" {
 		args = append(args, "--dir", s.LaunchDir)
 	}
-	return append(args, "--repo", s.Repo, "--reservation", holder, "--json", "--unattended"), nil
+	args = append(args, "--repo", s.Repo)
+	if holder != "" {
+		args = append(args, "--reservation", holder, "--json")
+	}
+	return append(args, "--unattended"), nil
 }
 
 // coreRunEnv is the supervisor's environment with Core pinned to endpoint.

@@ -56,4 +56,45 @@ before 'push --force-with-lease=refs/heads/<head-branch>:<expected-head-sha>' "t
 need 'resumes at step 3; it is never evidence of a completed push.'
 need 'and retains the original lease. Only a `verified` record whose local head'
 need 'now equals the fetched/live head proves the prior push landed: fetch the'
+
+# Supplied repository (#2125): the launch's repository is used for every gh call, and
+# `origin` is only compared with it, to stop.
+RULE="$(awk 'index($0, "**Repository.**") == 1 {on=1} on && /^$/ {exit} on {print}' "$SKILL" | tr '\n' ' ' | tr -s ' ')"
+rule_need() {
+  [[ "$RULE" == *"$1"* ]] || { echo "missing in merge-repair SKILL.md Repository rule: [$1]" >&2; exit 1; }
+}
+rule_need 'run `printenv CENCI_RUN_REPO` as its own shell call'
+rule_need 'the repository the launch supplies'
+rule_need 'a set, non-empty value that fails this check stops the run with no write'
+rule_need 'pass `--repo <owner>/<repo>` on each one'
+rule_need 'never choose the repository from `origin`'
+rule_need '`origin` is read only to compare, ignoring letter case'
+rule_need 'an `origin` that names another repository, cannot be read, or has any other shape stops the run before any write'
+rule_need 'with a supplied value also run `git remote get-url --push --all origin` and parse every line it prints the same way'
+rule_need 'any push URL that names another repository or has any other shape stops the run before any write too, as does a failed or empty read'
+rule_need 'advise the user to update `origin`'
+rule_need "a renamed repository's old name stops this way too"
+rule_need 'unset only when that call exits 1 and prints nothing, and empty only when it exits 0 and prints an empty line'
+rule_need 'stops the run with no write and is never read as unset'
+rule_need 'a URL containing `?`, `#`, `\`, whitespace or a control character'
+rule_need 'in the https form only, first drop any userinfo from the host segment'
+# Both branch names are checked before either reaches a command.
+need 'Both branch names must match `^[A-Za-z0-9._/-]+$`'
+need 'A name that starts with `-` is rejected like a pattern failure.'
+need 'git check-ref-format refs/heads/<branch>'
+rule_need 'then strip one trailing `/`; in every form then strip one trailing `.git`'
+rule_need 'the host is exactly `github.com`, so a URL with a port stops'
+rule_need "this rule adds no check and no stop: the repository is resolved as this procedure's own 'Without a supplied repository' line says"
+# Without a supplied repository `gh` resolves it from the checkout, as before the rule.
+WITHOUT="$(awk 'index($0, "**Without a supplied repository.**") == 1 {on=1} on && /^$/ {exit} on {print}' "$SKILL" | tr '\n' ' ' | tr -s ' ')"
+for phrase in 'Omit `--repo <owner>/<repo>` from every `gh` command below' 'write each `gh api` path as `repos/{owner}/{repo}/`'; do
+  [[ "$WITHOUT" == *"$phrase"* ]] || { echo "missing in merge-repair SKILL.md Without a supplied repository: [$phrase]" >&2; exit 1; }
+done
+before '**Repository.**' 'gh pr view <pr>'
+before '**Repository.**' 'Find the PR branch'
+need 'gh pr view <pr> --repo <owner>/<repo> --json'
+if grep -qE 'gh pr view <pr> --json' "$SKILL"; then
+  echo 'merge-repair SKILL.md: gh pr view without the supplied repository' >&2
+  exit 1
+fi
 echo 'merge-repair workflow contracts passed'
