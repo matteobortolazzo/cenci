@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +15,10 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
 // testBinaryPath is this test binary, captured before any test swaps os.Args[0]
@@ -130,6 +133,13 @@ func TestMain(m *testing.M) {
 	}
 	capacityInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, tmux.ErrNoServer }
 	capacityLimitsFn = limitsOfConfig
+	// #2053: no test reaches a real run store, Herdr Core or daemon through the
+	// Core release and close seams; core_capacity_test.go installs its own.
+	coreRunsFn = func() coreRuns { return unreadCoreRuns{} }
+	coreSnapshotFn = func() (*watch.StateSnapshot, error) { return nil, errCoreNotRead }
+	coreInventoryFn = func([]capacity.Entry) (capacity.SocketInventory, error) {
+		return capacity.SocketInventory{}, errCoreNotRead
+	}
 	defaultFleetConfigPathFn = func() string { return filepath.Join(stateDir, "no-config.json") }
 	// #1630: the dry-run launch preview runs the real run.Run, over a run config
 	// that does not exist, so no dispatch test reads the developer's own run
@@ -143,6 +153,19 @@ func TestMain(m *testing.M) {
 	restoreCheckSettle()
 	_ = os.RemoveAll(stateDir)
 	os.Exit(code)
+}
+
+var errCoreNotRead = errors.New("the run store and Herdr Core are not read in tests")
+
+// unreadCoreRuns is the default run store: it proves nothing and stops nothing.
+type unreadCoreRuns struct{}
+
+func (unreadCoreRuns) Inspect(context.Context, string) (refinerun.Entry, error) {
+	return refinerun.Entry{}, errCoreNotRead
+}
+
+func (unreadCoreRuns) StopIdle(context.Context, string) (refinerun.StopResult, error) {
+	return refinerun.StopResult{}, errCoreNotRead
 }
 
 // limitsOfConfig is the test default for the limits seam: the file at cfg.Path

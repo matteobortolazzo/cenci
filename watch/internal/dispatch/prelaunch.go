@@ -206,13 +206,17 @@ func recheckBeforeLaunch(cfg Config, decisions []Decision, eligibility map[strin
 		if reason == "" {
 			continue
 		}
-		line := reason
-		if detail != "" {
-			line += ": " + truncateDetail(collapseLines(detail), maxProbeLogDetailBytes)
-		}
-		logf(out, "dispatch: #%d %s\n", d.Ticket.Number, line)
+		logPrelaunchSkip(out, d.Ticket.Number, reason, detail)
 		decisions[i] = Decision{Ticket: d.Ticket, Action: ActionSkip, Reason: reason}
 	}
+}
+
+// logPrelaunchSkip writes the one log line of a failed check.
+func logPrelaunchSkip(out io.Writer, number int, reason, detail string) {
+	if detail != "" {
+		reason += ": " + truncateDetail(collapseLines(detail), maxProbeLogDetailBytes)
+	}
+	logf(out, "dispatch: #%d %s\n", number, reason)
 }
 
 // prelaunchSkip runs the checks for one decision in their fixed order and returns

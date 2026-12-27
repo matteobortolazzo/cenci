@@ -460,6 +460,10 @@ type Inputs struct {
 	// candidate with no entry is held as "ticket trust probe unrecognized".
 	// Never consulted for ordinary Planned dispatch or a resume.
 	PlanningTrust map[string]PlanningTrustProbe
+
+	// WindowRepos scopes sibling serialization's window match, as
+	// ReconcileInputs.WindowRepos does. A dry run leaves it empty.
+	WindowRepos map[WindowRef]string
 }
 
 func configuredModes(cfg Config) localmode.Index {
@@ -1131,7 +1135,7 @@ func blockingSibling(t Ticket, plan *Plan, in Inputs, dispatchedChildByParent ma
 		if sp.Repo != t.Repo || sp.TicketID == t.Number || sp.ParentID != parent || !sp.IsChild {
 			continue
 		}
-		if st := ticketByNumber(in.Tickets, sp.Repo, sp.TicketID); st != nil && ticketActive(*st, in.Snapshot) {
+		if st := ticketByNumber(in.Tickets, sp.Repo, sp.TicketID); st != nil && ticketActive(*st, in.Snapshot, in.WindowRepos) {
 			consider(sp.TicketID)
 		}
 	}
@@ -1143,21 +1147,17 @@ func blockingSibling(t Ticket, plan *Plan, in Inputs, dispatchedChildByParent ma
 }
 
 // ticketActive reports whether a ticket is currently in flight: it carries the
-// Working label, has an open PR, or owns a running window in the snapshot (a
-// window named "<number>" or "<number>-...").
-func ticketActive(t Ticket, snap *watch.StateSnapshot) bool {
+// Working label, has an open PR, or owns a running window in the snapshot
+// (ticketWindow).
+func ticketActive(t Ticket, snap *watch.StateSnapshot, repos map[WindowRef]string) bool {
 	if hasLabel(t.Labels, "Working") || t.HasOpenPR {
 		return true
 	}
 	if snap == nil {
 		return false
 	}
-	prefix := strconv.Itoa(t.Number)
 	for _, w := range snap.Windows {
-		if w.Status != "running" {
-			continue
-		}
-		if w.WindowName == prefix || strings.HasPrefix(w.WindowName, prefix+"-") {
+		if w.Status == "running" && ticketWindow(t, w, repos) {
 			return true
 		}
 	}

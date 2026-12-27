@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -304,6 +306,94 @@ type reconcileDeps struct {
 	// same countAttempts call as Attempts. Threaded into ReconcileInputs.
 	OOMProbe   oomProbeResult
 	OOMRetries map[string]int
+
+	// WindowRepos and CoreHeld are threaded into the ReconcileInputs fields of
+	// the same names.
+	WindowRepos map[WindowRef]string
+	CoreHeld    map[string]bool
+}
+
+// resolveWindowRepos places the snapshot's tmux windows that are numbered like a
+// collected ticket: a window is another repository's only when the directory
+// recorded on it is exactly that repository's enrolled one. A subdirectory, a
+// worktree, a second checkout, a directory two repositories share and a socket
+// whose inventory cannot be read place nothing, so those windows count in every
+// repository. Each socket is read once, and none with fewer than two enrolled
+// directories.
+func resolveWindowRepos(repos []RepoConfig, tickets []Ticket, snap *watch.StateSnapshot, prefix string, out io.Writer) map[WindowRef]string {
+	byDir := map[string]string{} // "" marks a directory two repositories share
+	for _, rc := range repos {
+		if strings.TrimSpace(rc.Dir) == "" {
+			continue
+		}
+		dir, err := launchDir(rc.Dir)
+		if err != nil {
+			logf(out, "%s: resolving the directory of %s: %v; its windows count in every repository\n", prefix, rc.Repo, err)
+			continue
+		}
+		if other, seen := byDir[dir]; seen && !strings.EqualFold(other, rc.Repo) {
+			byDir[dir] = ""
+			continue
+		}
+		byDir[dir] = rc.Repo
+	}
+	if snap == nil || len(byDir) < 2 {
+		return nil
+	}
+
+	bySocket := map[string][]watch.WindowState{}
+	for _, w := range snap.Windows {
+		numbered := func(t Ticket) bool { return numberedWindow(t.Number, w.WindowName) }
+		if !w.IsOwnedRun() && w.PaneID != "" && slices.ContainsFunc(tickets, numbered) {
+			bySocket[w.Socket] = append(bySocket[w.Socket], w)
+		}
+	}
+	placed := map[WindowRef]string{}
+	for socket, rows := range bySocket {
+		listing, err := capacityInventoryFn(socket)
+		if errors.Is(err, tmux.ErrNoServer) {
+			continue
+		}
+		if err != nil {
+			logf(out, "%s: the tmux inventory of socket %q is unreadable (%v); its windows count in every repository\n", prefix, socket, err)
+			continue
+		}
+		for _, row := range rows {
+			// The name must match too: the pane id alone could name a pane of
+			// another tmux server than the daemon's.
+			i := slices.IndexFunc(listing.Windows, func(w tmux.CleanupWindow) bool {
+				return w.Name == row.WindowName && slices.ContainsFunc(w.Panes, func(p tmux.CleanupPane) bool { return p.ID == row.PaneID })
+			})
+			if i < 0 {
+				continue
+			}
+			if repo := byDir[listing.Windows[i].RepoDir]; repo != "" {
+				placed[WindowRef{Socket: socket, PaneID: row.PaneID}] = repo
+			}
+		}
+	}
+	return placed
+}
+
+// coreHeldTickets marks the tickets the ledger still holds a Herdr Core entry or
+// handoff mark for. An unreadable ledger marks none, and says so: recovery only
+// edits labels, and that ledger admits no launch.
+func coreHeldTickets(tickets []Ticket, out io.Writer) map[string]bool {
+	ledger := capacityLedgerFn()
+	snap, err := ledger.Peek()
+	if err != nil {
+		logf(out, "reconcile: %s; recovery does not wait for Herdr Core workers this pass\n", unreadableLedger(ledger, err))
+		return nil
+	}
+	held := map[string]bool{}
+	for _, t := range tickets {
+		same := func(repo string, number int) bool { return number == t.Number && strings.EqualFold(repo, t.Repo) }
+		if slices.ContainsFunc(snap.Entries, func(e capacity.Entry) bool { return e.Core() && same(e.Repo, e.Ticket) }) ||
+			slices.ContainsFunc(snap.Handoffs, func(h capacity.Handoff) bool { return same(h.Repo, h.Ticket) }) {
+			held[planKey(t.Repo, t.Number)] = true
+		}
+	}
+	return held
 }
 
 // RunReconcileOnce collects tickets, plans, the daemon snapshot, and durable
@@ -561,6 +651,8 @@ func runReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 		LaunchVerdicts:  launchVerdicts,
 		OOMProbe:        oomProbe,
 		OOMRetries:      oomRetries,
+		WindowRepos:     resolveWindowRepos(cfg.Repos, tickets, snap, "reconcile", out),
+		CoreHeld:        coreHeldTickets(tickets, out),
 	}, mut, dryRun, out, store)
 	// #883: firstNonNil would let a same-pass collectErr mask the corruption
 	// sentinel whenever collection also failed (a likely co-occurrence, e.g.
@@ -626,7 +718,16 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 		OOMLastSeen:     state.OOMLastSeen,
 		OOMBaselines:    state.OOMBaselines,
 		OOMRetries:      deps.OOMRetries,
+		WindowRepos:     deps.WindowRepos,
+		CoreHeld:        deps.CoreHeld,
 	})
+	if len(result.Unseen) > 0 {
+		keys := make([]string, 0, len(result.Unseen))
+		for _, t := range result.Unseen {
+			keys = append(keys, planKey(t.Repo, t.Number))
+		}
+		logf(out, "reconcile: recovery deferred for %s: no live window, but a Herdr Core worker may still be running (a capacity ledger entry or handoff mark, or incomplete owned runs, which one unreadable run record can cause)\n", strings.Join(keys, ", "))
+	}
 	if dryRun {
 		for _, rec := range result.Recoveries {
 			logf(out, "%s\n", formatRecovery(rec))
