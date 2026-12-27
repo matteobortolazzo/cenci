@@ -745,6 +745,60 @@ func TestBehindUpdate_AFailedAttentionLaunchIsRetriedUntilItSucceeds(t *testing.
 	}
 }
 
+// #2125: each way a branch update is held opens one Core attention session, with
+// the notice saved before the launch.
+func TestBehindUpdate_AHeldUpdateOpensOneCoreAttentionSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, note string
+		cross      bool
+		mutate     func(n int, head string) (string, string, error)
+		bases      []string
+	}{
+		{name: "found before the call", cross: true, bases: []string{"base-1", "base-1", "base-1"},
+			note: "input needed: branch update unsupported (cross-repository PR)"},
+		{name: "refused by the call", bases: []string{"base-1", "base-1", "base-1"},
+			note: "input needed: branch update unsupported (branch protection)",
+			mutate: func(int, string) (string, string, error) {
+				return `{"errors":[{"type":"FORBIDDEN","message":"protected"}]}`, "", errors.New("exit status 1")
+			}},
+		{name: "attempts used up", bases: []string{"base-1", "base-2", "base-3", "base-4"},
+			note: "input needed: branch update attempts exhausted",
+			mutate: func(int, string) (string, string, error) {
+				return "", "gh: HTTP 502", errors.New("exit status 1")
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var steps []ciCapStep
+			for _, base := range tc.bases {
+				var mods []func(*buSpec)
+				if tc.cross {
+					mods = append(mods, buCross())
+				}
+				steps = append(steps, ciCapTickOf(buView("head-1", base, mods...), ciCapGreen))
+			}
+			b := newBuEnv(t, append(steps, ciCapMerged())...)
+			b.mutate = tc.mutate
+			runs := b.onCore(func([]string, int) error {
+				saved, err := readStateStrict(b.path)
+				if err != nil || saved.BranchUpdate == nil || !saved.BranchUpdate.Notified {
+					t.Errorf("saved branchUpdate at the launch = %+v (%v), want the notice on disk", saved.BranchUpdate, err)
+				}
+				return nil
+			})
+			b.seed(onCoreState(State{Status: "running"}))
+
+			b.runLogged()
+
+			if len(*runs) != 1 || (*runs)[0][1] != "babysit-attention" || (*runs)[0][2] != "42 "+tc.note {
+				t.Errorf("cenci run = %q, want one babysit-attention carrying %q", *runs, "42 "+tc.note)
+			}
+			if s := b.after(len(tc.bases)); s.BranchUpdate == nil || !s.BranchUpdate.Notified || s.Status != "needs-input" {
+				t.Errorf("after the last tick: branchUpdate=%+v status=%q", s.BranchUpdate, s.Status)
+			}
+		})
+	}
+}
+
 // -- AC: failures are bounded: three attempts, then exhausted, reset re-arms ---
 
 func TestBehindUpdate_ThreeFailedAttemptsExhaustTheUpdateAndResetReArmsIt(t *testing.T) {

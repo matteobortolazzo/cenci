@@ -18,12 +18,40 @@ or the manual `<pr> <branch> <checks>` form. The supervisor puts the PR number f
 `<n>-ci-repair`; take the leading token as the PR number and ignore the prose after it for identity. Validate it
 against `^[1-9][0-9]*$`; an invalid number stops the run with no write.
 This run is one-shot: it never waits for input and ends with a reported outcome (success, a blocked or failed
-repair, or a permission denial) that returns control to the supervisor. Derive `owner/repo` from
-`git remote get-url origin`: strip one trailing `.git`, accept only the https form
-`https://github.com/<owner>/<repo>` or the ssh forms `git@github.com:<owner>/<repo>` and
-`ssh://git@github.com/<owner>/<repo>`, reduce it to `<owner>/<repo>` and validate that against
-`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`. A URL of any other shape stops the run with no write, as do a failed
-`git remote get-url` and a value that fails the regex. The branch name, head SHA and failing checks are never taken from the
+repair, or a permission denial) that returns control to the supervisor.
+
+**Repository.** Before any `gh` call or write, run `printenv CENCI_RUN_REPO` as its own shell call: it
+prints the repository the launch supplies. The variable is unset only when that call exits 1 and prints
+nothing, and empty only when it exits 0 and prints an empty line. Every other result without a value (a
+denial, exit 126 or 127, a timeout) stops the run with no write and is never read as unset. A value is valid
+only when it matches `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` and neither part is `.` or `..` or starts with `-`;
+a set, non-empty value that fails this check stops the run with no write. A valid value is `<owner>/<repo>`
+for every `gh` call: pass `--repo <owner>/<repo>` on each one (`gh api` names it in its
+`repos/<owner>/<repo>/` path instead), and never choose the repository from `origin`. With a supplied value,
+`origin` is read only to compare, ignoring letter case: an `origin` that names another repository, cannot be
+read, or has any other shape stops the run before any write, because `git push origin` follows the checkout.
+Read it with `git remote get-url origin`; a URL containing `?`, `#`, `\`, whitespace or a control character
+(the line break that ends it aside) stops the run before anything is dropped from it. Reduce any other URL to
+`<owner>/<repo>`: in the https form only, first drop any userinfo from the host segment
+(between `https://` and the next `/`, everything through its
+last `@`, never an `@` after that `/`) and then strip one trailing `/`; in every form then strip one trailing
+`.git`. The only accepted shapes are `https://github.com/<owner>/<repo>`, `git@github.com:<owner>/<repo>` and
+`ssh://git@github.com/<owner>/<repo>`: the host is exactly `github.com`, so a URL with a port stops. A push
+URL can differ from that one, so with a supplied value also run `git remote get-url --push --all origin` and
+parse every line it prints the same way: any push URL that names another repository or has any other shape
+stops the run before any write too, as does a failed or empty read. Report the stop and advise the user to
+update `origin` to the supplied repository; never change `origin` yourself and never print any of its URLs.
+A checkout that still uses a renamed repository's old name stops this way too. Without a supplied repository
+(unset or empty) this rule adds no check and no stop: the repository is resolved as this procedure's own
+'Without a supplied repository' line says.
+
+**Without a supplied repository.** Resolve `<owner>/<repo>` from the URL `git remote get-url origin` prints:
+drop one trailing `.git`, then accept only `https://github.com/<owner>/<repo>`,
+`git@github.com:<owner>/<repo>` or `ssh://git@github.com/<owner>/<repo>`, and require the resulting
+`<owner>/<repo>` to match `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`. The run stops with no write when the command
+fails, the URL has another shape or the value does not match. The `gh` commands below take that value.
+
+The branch name, head SHA and failing checks are never taken from the
 launch text: read them with
 `gh pr view <pr> --repo <owner>/<repo> --json headRefName,headRefOid,isCrossRepository,state` and
 `gh pr checks <pr> --repo <owner>/<repo> --json bucket,name,state`. A failed read stops the run with no write
@@ -109,8 +137,8 @@ For both new and existing worktrees, run **Verify the target checkout** from
 
 ## Repair
 
-1. Record `diagnosed` after reading the failing checks' logs (`gh run view <run-id> --log-failed` for the run each
-   failing check names).
+1. Record `diagnosed` after reading the failing checks' logs
+   (`gh run view <run-id> --repo <owner>/<repo> --log-failed` for the run each failing check names).
 2. Reproduce the cause locally by running the failing command in the worktree and record `reproduced`. A cause that
    does not reproduce is classified, never guessed at.
 3. Make the smallest test-backed fix: a failing test first, then the code. Workers may write files in the worktree.

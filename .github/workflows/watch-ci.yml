@@ -171,11 +171,13 @@ jobs:
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel|TestHerdrCoreObservations|TestHerdrCoreReopenOrdinaryRefine)$' -v -count=1
           # A mistyped -run pattern passes with nothing run, so also require the
-          # owned-run proof's PASS line (#1910). This step's default shell has no
-          # pipefail: set it, so `go test` still decides the exit status.
+          # PASS lines of the owned-run proof (#1910) and of the babysit slot
+          # proof (#2125). This step's default shell has no pipefail: set it, so
+          # `go test` still decides the exit status.
           set -o pipefail
-          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^(TestHerdrCoreWatchCLI|TestHerdrCoreOwnedRuns)$' -v -count=1 | tee "${core_dir}/root.log"
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^(TestHerdrCoreWatchCLI|TestHerdrCoreOwnedRuns|TestHerdrCoreBabysitSlots)$' -v -count=1 | tee "${core_dir}/root.log"
           grep -E '^--- PASS: TestHerdrCoreOwnedRuns ' "${core_dir}/root.log"
+          grep -E '^--- PASS: TestHerdrCoreBabysitSlots ' "${core_dir}/root.log"
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^TestHerdrCoreFleetCLI$' -v -count=1
       # #2098: pinned native clients on the Core above, against a scripted model.
       # This log is the source of the container rows in status-hook-evidence.md:

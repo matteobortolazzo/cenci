@@ -339,7 +339,7 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 			recordWait(s, mergeRepairUnknownHead, mergeRepairDetail(s), "")
 			break
 		}
-		outcome, err := repairConflict(s, pr, t.live)
+		outcome, err := repairConflict(s, pr, t.live, t.checkpoint)
 		if err != nil {
 			return 0, false, err
 		}
@@ -382,37 +382,34 @@ func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) 
 			}
 			break
 		}
-		workflow := "ci-repair"
-		if s.FixAttempts >= fixCap {
-			workflow = "babysit-attention"
-			// Recorded even when the notice below is held (#1682).
-			s.CIRepairPaused = true
-		}
-		if holdWorkerLaunch(s, workflow) {
-			break
-		}
 		if s.FixAttempts >= fixCap {
 			// #1456: the CI budget is used up. Open the one babysit-attention
-			// session for the paused episode recorded above, and fall
+			// session for the paused episode recorded here, and fall
 			// through -- the rest of the tick (merge repair, feedback, review,
 			// automerge, MERGED/CLOSED detection on later ticks) keeps running.
 			// Only CI repair is paused. The pause is cleared by a fresh green
 			// result below or a host reset, never by a poll, push or restart.
 			// #1457: reached only with no live writer, whether or not the head
 			// ever changed.
-			if !s.CICapNotified {
-				if err := launch(s, "babysit-attention", s.PR+" CI retry cap reached", nil); err != nil {
-					// One-decision-per-tick (Decision 7, #854): without this, a
-					// failed workflow dispatch on an enabled automerge tick
-					// returned tick's error with no automerge decision recorded
-					// at all, leaving a stale decision from the previous tick
-					// displayed. CICapNotified stays false, so Run's retry
-					// backoff retries the notification on a later tick.
-					recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
-					return 0, false, err
-				}
-				s.CICapNotified = true
+			// The pause is recorded even when the notice is held (#1682). A sent
+			// notice asks for no launch, so it is checked before the hold.
+			s.CIRepairPaused = true
+			if s.CICapNotified || holdWorkerLaunch(s, "babysit-attention") {
+				break
 			}
+			if err := openAttention(s, s.PR+" CI retry cap reached", t.checkpoint, func(sent bool) { s.CICapNotified = sent }); err != nil {
+				// One-decision-per-tick (Decision 7, #854): without this, a
+				// failed workflow dispatch on an enabled automerge tick
+				// returned tick's error with no automerge decision recorded
+				// at all, leaving a stale decision from the previous tick
+				// displayed. CICapNotified stays false, so Run's retry
+				// backoff retries the notification on a later tick.
+				recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
+				return 0, false, err
+			}
+			break
+		}
+		if holdWorkerLaunch(s, "ci-repair") {
 			break
 		}
 		outcome, err := dispatchCIRepair(s, pr, failing, w)
@@ -902,13 +899,14 @@ func handOffToAutomerge(t *tickRun) time.Duration {
 // writer per tick). A live CI or merge worker for this PR, ours or of unknown
 // ownership, means no launch: the episode is recorded (a manual worker keeps
 // ownership across a later UNKNOWN tick) and an ended worker is retried on the
-// first tick after it ends. Otherwise the cap branch opens attention once per
-// head, or merge-repair launches -- if Claude's merge-repair workflow is
-// available (#1738) and the admission ledger grants it a slot (#1469). Without
-// Claude it is repairHeld, checked before admission so no permit exists. A
-// refusal is repairWaiting: it is recorded as a capacity wait and leaves the
-// attempt count and the conflict episode untouched.
-func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (repairOutcome, error) {
+// first tick after it ends. Otherwise the cap branch opens attention (once per
+// head on tmux, once per hold episode on Core, #2125, where any recorded
+// ConflictNotifiedSHA counts), or merge-repair launches -- if Claude's
+// merge-repair workflow is available (#1738) and the admission ledger grants it a
+// slot (#1469). Without Claude it is repairHeld, checked before admission so no
+// permit exists. A refusal is repairWaiting: it is recorded as a capacity wait and
+// leaves the attempt count and the conflict episode untouched.
+func repairConflict(s *State, pr prView, live func() (workerLiveness, error), checkpoint func() error) (repairOutcome, error) {
 	// Probe even before our first recorded dispatch: a manually-started
 	// repair owns the same branch and must not receive a second writer.
 	w, err := live()
@@ -929,12 +927,18 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 		// notice that is held back still shows them.
 		recordWait(s, reasonMergeRepairRetryCap, mergeRepairDetail(s), resetCommand(s.PR))
 		s.Status = "needs-input"
-		if !holdWorkerLaunch(s, "babysit-attention") && s.ConflictNotifiedSHA != pr.HeadRefOID {
-			if err := launch(s, "babysit-attention", s.PR+" "+reasonMergeRepairRetryCap, nil); err != nil {
+		notified := s.ConflictNotifiedSHA == pr.HeadRefOID || coreArmed(s) && s.ConflictNotifiedSHA != ""
+		if !notified && !holdWorkerLaunch(s, "babysit-attention") {
+			mark := func(sent bool) {
+				s.ConflictNotifiedSHA = ""
+				if sent {
+					s.ConflictNotifiedSHA = pr.HeadRefOID
+				}
+			}
+			if err := openAttention(s, s.PR+" "+reasonMergeRepairRetryCap, checkpoint, mark); err != nil {
 				recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
 				return repairNone, err
 			}
-			s.ConflictNotifiedSHA = pr.HeadRefOID
 		}
 		return repairCapped, nil
 	case holdWorkerLaunch(s, "merge-repair"):
@@ -970,6 +974,40 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 		return repairLaunched, nil
 	}
 	return repairNone, nil
+}
+
+// openAttention launches the one babysit-attention session of a hold and records
+// the notice through mark. On Core (#2125) the marker is persisted through
+// checkpoint before the launch, so a restart opens no second session, and it is
+// removed, and persisted again, only when nothing was opened. On tmux it is set
+// after a success.
+func openAttention(s *State, arg string, checkpoint func() error, mark func(sent bool)) error {
+	markFirst := coreArmed(s)
+	if markFirst {
+		mark(true)
+		if checkpoint != nil {
+			if err := checkpoint(); err != nil {
+				mark(false)
+				err = fmt.Errorf("babysit-attention: the notice could not be persisted, so no session was started: %w", err)
+				fmt.Printf("PR #%s: warning: %v\n", s.PR, err)
+				return err
+			}
+		}
+	}
+	if err := launch(s, "babysit-attention", arg, nil); err != nil {
+		if markFirst {
+			mark(false)
+			fmt.Printf("PR #%s: warning: %v\n", s.PR, err)
+			if checkpoint != nil {
+				if cpErr := checkpoint(); cpErr != nil {
+					return fmt.Errorf("%w; the cleared notice marker could not be saved: %w", err, cpErr)
+				}
+			}
+		}
+		return err
+	}
+	mark(true)
+	return nil
 }
 
 // dispatchCIRepair starts one finite ci-repair worker for the failing checks

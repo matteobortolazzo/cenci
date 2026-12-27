@@ -19,6 +19,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
 const (
@@ -120,13 +123,16 @@ type ciCapEnv struct {
 	inventoryReads map[int]int
 	// agent is the supervisor's recorded agent (default claude).
 	agent string
+	// session is the armed tmux session; "" arms a supervisor whose saved state
+	// names Herdr Core on Core again.
+	session string
 }
 
 func newCICapEnv(t *testing.T, steps ...ciCapStep) *ciCapEnv {
 	t.Helper()
 	t.Setenv("CENCI_SANDBOX", "")
 	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "1")
-	e := &ciCapEnv{t: t, dir: t.TempDir(), steps: steps, commentReads: map[int]int{}, reviewReads: map[int]int{}, discussionReads: map[int]int{}, inventoryReads: map[int]int{}, agent: "claude"}
+	e := &ciCapEnv{t: t, dir: t.TempDir(), steps: steps, commentReads: map[int]int{}, reviewReads: map[int]int{}, discussionReads: map[int]int{}, inventoryReads: map[int]int{}, agent: "claude", session: "work"}
 	e.path = statePath(e.dir, "o/r", "42")
 
 	originalGh, originalCommand := execGh, command
@@ -261,7 +267,7 @@ func (e *ciCapEnv) seed(s State) {
 }
 
 func (e *ciCapEnv) opts(once bool) Options {
-	return Options{PR: "42", Agent: e.agent, StateDir: e.dir, Interval: time.Minute, Once: once, Session: "work", Dir: ownedRepoDir}
+	return Options{PR: "42", Agent: e.agent, StateDir: e.dir, Interval: time.Minute, Once: once, Session: e.session, Dir: ownedRepoDir}
 }
 
 func (e *ciCapEnv) run() error {
@@ -1041,6 +1047,207 @@ func TestCICap_Edge_NewFailureAfterAGreenResetStartsAFreshEpisode(t *testing.T) 
 	}
 	if n := e.launches("babysit-attention"); n != 2 {
 		t.Errorf("babysit-attention launches = %d, want 2 (one per episode)", n)
+	}
+}
+
+// -- #2125: the attention session on Herdr Core ------------------------------
+
+// onCore moves e to Herdr Core: the supervisor re-arms on the endpoint its saved
+// state names, over an empty ledger whose Core evidence has no run, and answer
+// stands in for each `cenci run`. It returns the argv of every one.
+func (e *ciCapEnv) onCore(answer func(args []string, n int) error) *[][]string {
+	e.t.Helper()
+	newCapHarness(e.t, 3)
+	e.t.Setenv("TMUX", "")
+	e.t.Setenv("TMUX_PANE", "")
+	e.session = ""
+	previousRun, previousInventory := runCenci, coreInventoryFn
+	e.t.Cleanup(func() { runCenci, coreInventoryFn = previousRun, previousInventory })
+	coreInventoryFn = func(string, []capacity.Entry) (capacity.SocketInventory, error) {
+		return capacity.SocketInventory{Complete: true, ReadAt: time.Now().Add(time.Hour)}, nil
+	}
+	var runs [][]string
+	runCenci = func(_ []string, _ string, args ...string) (string, string, error) {
+		runs = append(runs, slices.Clone(args))
+		if args[1] != "babysit-attention" {
+			return `{"state":"launched"}`, "", nil
+		}
+		return "t1\n", "", answer(args, len(runs))
+	}
+	return &runs
+}
+
+// onCoreState is mod over a supervisor armed on Core.
+func onCoreState(s State) State {
+	s.LaunchBackend, s.LaunchEndpoint, s.LaunchDir = refinerun.BackendHerdr, "/run/core.sock", ownedRepoDir
+	return s
+}
+
+func coreAttentions(runs [][]string) int {
+	n := 0
+	for _, r := range runs {
+		if r[1] == "babysit-attention" {
+			n++
+		}
+	}
+	return n
+}
+
+func exitZero([]string, int) error { return nil }
+
+// P83: one Core attention session per hold episode, across polls, heads and a
+// restart; the next episode after a green reset opens its own.
+func TestCICap_CoreOneAttentionPerHoldEpisode(t *testing.T) {
+	e := newCICapEnv(t,
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing), // tick 1: cap, attention #1
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing), // tick 2: the same head
+		ciCapTickOf(ciCapOpen("head-b"), ciCapFailing), // tick 3: a new head
+		// the supervisor is killed after tick 3's save and a new Run reloads
+		ciCapTickOf(ciCapOpen("head-c"), ciCapFailing), // tick 4
+		ciCapTickOf(ciCapOpen("head-d"), ciCapGreen),   // tick 5: the episode ends
+		ciCapTickOf(ciCapOpen("head-e"), ciCapFailing), // ticks 6-8: ci-repair
+		ciCapTickOf(ciCapOpen("head-f"), ciCapFailing),
+		ciCapTickOf(ciCapOpen("head-g"), ciCapFailing),
+		ciCapTickOf(ciCapOpen("head-h"), ciCapFailing), // tick 9: cap, attention #2
+		ciCapTickOf(ciCapOpen("head-i"), ciCapFailing), // tick 10
+		ciCapMerged(),
+	)
+	runs := e.onCore(exitZero)
+	e.seed(onCoreState(atCap()))
+
+	e.runKilledAtSleep(3)
+	if n := coreAttentions(*runs); n != 1 {
+		t.Fatalf("attention launches before the restart = %d, want 1", n)
+	}
+	if err := e.run(); err != nil {
+		t.Fatalf("restarted Run: %v", err)
+	}
+
+	requireRecovered(t, "after the green reset", e.after(5))
+	if s := e.after(9); !s.CIRepairPaused || !s.CICapNotified || s.FixAttempts != fixCap {
+		t.Errorf("after the second cap: paused=%v notified=%v attempts=%d, want true/true/%d", s.CIRepairPaused, s.CICapNotified, s.FixAttempts, fixCap)
+	}
+	if n := coreAttentions(*runs); n != 2 {
+		t.Errorf("attention launches = %d, want 2 (one per episode): %q", n, *runs)
+	}
+	if e.attempts != 0 {
+		t.Errorf("tmux probes = %d, want none on a Core target", e.attempts)
+	}
+}
+
+// The marker is saved before the launch, so a supervisor that dies before it
+// reads the launch result opens no second session.
+func TestCICap_CoreRestartAfterTheMarkerOpensNoSecondSession(t *testing.T) {
+	e := newCICapEnv(t,
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+		ciCapMerged(),
+	)
+	runs := e.onCore(func([]string, int) error {
+		saved, err := readStateStrict(e.path)
+		if err != nil || !saved.CICapNotified || !saved.CIRepairPaused {
+			t.Errorf("saved state at the launch: notified=%v paused=%v err=%v, want the marker on disk", saved.CICapNotified, saved.CIRepairPaused, err)
+		}
+		panic(ciCapKill{})
+	})
+	e.seed(onCoreState(atCap()))
+
+	e.runKilledAtSleep(99) // dies inside the launch
+	if err := e.run(); err != nil {
+		t.Fatalf("restarted Run: %v", err)
+	}
+
+	if n := coreAttentions(*runs); n != 1 {
+		t.Errorf("attention launches = %d, want 1", n)
+	}
+	if s := e.after(2); !s.CICapNotified || s.Status != "needs-input" {
+		t.Errorf("after the restart: notified=%v status=%q, want true/needs-input", s.CICapNotified, s.Status)
+	}
+}
+
+// A launch that provably opened nothing is retried on a later tick; one that may
+// have opened a session is not.
+func TestCICap_CoreOnlyAProvenNonLaunchIsRetried(t *testing.T) {
+	refused, spawned := shellErr("exit 1"), shellErr("exit 3")
+	for _, tc := range []struct {
+		name  string
+		first error
+		runs  int
+	}{
+		{"refused", refused, 2},
+		{"never started", errCenciNotStarted, 2},
+		{"exit 3", spawned, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCICapEnv(t,
+				ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+				ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+				ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+				ciCapMerged(),
+			)
+			runs := e.onCore(func(_ []string, n int) error {
+				if n == 1 {
+					return tc.first
+				}
+				return nil
+			})
+			e.seed(onCoreState(atCap()))
+
+			if err := e.run(); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			if n := coreAttentions(*runs); n != tc.runs {
+				t.Errorf("attention launches = %d, want %d", n, tc.runs)
+			}
+			first := e.after(1)
+			if retried := tc.runs == 2; first.CICapNotified == retried || (first.Status == "retrying") != retried {
+				t.Errorf("after tick 1: notified=%v status=%q, want retried %v", first.CICapNotified, first.Status, retried)
+			}
+			if s := e.after(3); !s.CICapNotified || s.Status != "needs-input" {
+				t.Errorf("after tick 3: notified=%v status=%q, want true/needs-input", s.CICapNotified, s.Status)
+			}
+		})
+	}
+}
+
+// A marker that cannot be persisted launches nothing and is not kept.
+func TestCICap_CoreUnpersistedMarkerStartsNothing(t *testing.T) {
+	runs := stubCoreRun(t, newCoreSupervisor(t), answerLaunched)
+	var calls [][]string
+	withCommands(t, failingResponses(), &calls)
+	s := coreState()
+	s.FixAttempts = fixCap
+	full := errors.New("disk full")
+
+	_, _, err := tickWith(&s, func() error { return full })
+
+	if !errors.Is(err, full) || len(*runs) != 0 || s.CICapNotified {
+		t.Errorf("tick err %v, runs %d, notified %v; want the checkpoint error, no run and no marker", err, len(*runs), s.CICapNotified)
+	}
+}
+
+// A cleared marker that cannot be persisted is reported beside the launch error.
+func TestCICap_CoreUnsavedMarkerRemovalReportsBothErrors(t *testing.T) {
+	runs := stubCoreRun(t, newCoreSupervisor(t), func(*coreHost, coreRun) (string, string, error) {
+		return "", "", errCenciNotStarted
+	})
+	var calls [][]string
+	withCommands(t, failingResponses(), &calls)
+	s := coreState()
+	s.FixAttempts = fixCap
+	full := errors.New("disk full")
+	saves := 0
+
+	_, _, err := tickWith(&s, func() error {
+		if saves++; saves > 1 {
+			return full
+		}
+		return nil
+	})
+
+	if !errors.Is(err, errCenciNotStarted) || !errors.Is(err, full) || len(*runs) != 1 || s.CICapNotified {
+		t.Errorf("tick err %v, runs %d, notified %v; want the launch and checkpoint errors, one run and no marker", err, len(*runs), s.CICapNotified)
 	}
 }
 

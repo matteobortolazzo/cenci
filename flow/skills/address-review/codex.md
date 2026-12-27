@@ -8,6 +8,50 @@ bounded second opinion to `domain-specialist` using the cited sources, feedback,
 and any failed attempts. Validate its evidence; preserve actionability filtering,
 approved scope, existing stop rules, and the prohibition on extra review cycles.
 
+**Repository.** Before any `gh` call or write, run `printenv CENCI_RUN_REPO` as its own shell call: it
+prints the repository the launch supplies. The variable is unset only when that call exits 1 and prints
+nothing, and empty only when it exits 0 and prints an empty line. Every other result without a value (a
+denial, exit 126 or 127, a timeout) stops the run with no write and is never read as unset. A value is valid
+only when it matches `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` and neither part is `.` or `..` or starts with `-`;
+a set, non-empty value that fails this check stops the run with no write. A valid value is `<owner>/<repo>`
+for every `gh` call: pass `--repo <owner>/<repo>` on each one (`gh api` names it in its
+`repos/<owner>/<repo>/` path instead), and never choose the repository from `origin`. With a supplied value,
+`origin` is read only to compare, ignoring letter case: an `origin` that names another repository, cannot be
+read, or has any other shape stops the run before any write, because `git push origin` follows the checkout.
+Read it with `git remote get-url origin`; a URL containing `?`, `#`, `\`, whitespace or a control character
+(the line break that ends it aside) stops the run before anything is dropped from it. Reduce any other URL to
+`<owner>/<repo>`: in the https form only, first drop any userinfo from the host segment
+(between `https://` and the next `/`, everything through its
+last `@`, never an `@` after that `/`) and then strip one trailing `/`; in every form then strip one trailing
+`.git`. The only accepted shapes are `https://github.com/<owner>/<repo>`, `git@github.com:<owner>/<repo>` and
+`ssh://git@github.com/<owner>/<repo>`: the host is exactly `github.com`, so a URL with a port stops. A push
+URL can differ from that one, so with a supplied value also run `git remote get-url --push --all origin` and
+parse every line it prints the same way: any push URL that names another repository or has any other shape
+stops the run before any write too, as does a failed or empty read. Report the stop and advise the user to
+update `origin` to the supplied repository; never change `origin` yourself and never print any of its URLs.
+A checkout that still uses a renamed repository's old name stops this way too. Without a supplied repository
+(unset or empty) this rule adds no check and no stop: the repository is resolved as this procedure's own
+'Without a supplied repository' line says.
+
+**Without a supplied repository.** Omit `--repo <owner>/<repo>` from every `gh` command below, so `gh`
+resolves the repository on its own (a set `GH_REPO`, else the checkout), and write each `gh api` path as
+`repos/{owner}/{repo}/`.
+
+**Push destination.** Before any edit, pull or push, with or without a supplied repository, run
+`gh pr view <pr> --repo <owner>/<repo> --json headRefName,isCrossRepository`. `<headRefName>` is the value
+that read returns, never taken from the request or launch text; require the branch to match
+`^[A-Za-z0-9._/-]+$` (a name that starts with `-` is rejected like a pattern failure), and only then check
+it with `git check-ref-format refs/heads/<headRefName>`, run as its own shell call. `<headRefName>` reaches
+a shell command only after it matches, and any other command only after that check exits 0; a failed or
+unreadable read or a rejected branch name means no pull and no push, and no command that carries a rejected
+name is run or shown. With a supplied repository the only push is
+`git -C <worktree> push origin HEAD:refs/heads/<headRefName>`, and you push only when `isCrossRepository`
+reads exactly `false`. `true`, a missing value, a failed or unreadable read or a rejected branch name means
+no push. Without a supplied repository, push as this procedure otherwise says, after the same branch-name
+check. When this rule withholds the push, say why, and no reply or report says the change was pushed.
+
+Skip the **Repository.** rule in local notes mode, which makes no `gh` call and no push.
+
 Read `project-core`, `codex-runtime`, and `pr-comment-filter`. Fetch review threads and evaluate
 actionability against `pr-comment-filter`'s Include/Exclude lists — in scope: unresolved threads
 and resolved threads with new activity since resolution; excluded: bot comments, cenci's own
@@ -19,9 +63,11 @@ In `apply`, after `verify`, first run the
 guard canary preflight, `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`, as `codex-runtime`
 describes, and on any refusal stop with nothing changed, reporting the helper's text and any
 `LEFTOVER:` path. Only after `CANARY_STATUS=active`,
-apply approved fixes and test. Follow `shell-rules` → **Commit messages** and run
+apply approved fixes, test, commit, push without force, reply, and re-request review. In both this path
+and the finite branch below, commit with a message file (`git commit -F <file>`).
+Follow `shell-rules` → **Commit messages** and run
 `git -C "<worktree-path>" commit -F "<message-file>"` for changed files.
-Push without force, reply, and re-request review. Every
+Never put summary text on the command line. Every
 reply — inline thread reply or general PR comment — opens with the blockquoted cenci
 attribution banner and carries no `<!-- cenci-<kind> -->` marker, matching the Claude Code
 procedure's "Posting Replies" template. Never resolve disputed feedback silently.
@@ -38,11 +84,19 @@ procedure's "Posting Replies" template. Never resolve disputed feedback silently
 
 **Arguments.** The nonce must match `^[0-9a-f]{32}$`; each token must match `^discussion:[0-9]+=[0-9a-f]{64}(:untrusted)?$` (a decimal `<id>`, a 64-hex `<sha256>` and an optional `:untrusted` suffix), and no duplicate `<id>`. If any of this fails, post nothing, report the argument error and stop.
 
+**Repository stop.** A stop under the **Repository.** rule takes precedence over the outcome mapping below: post nothing, not even a receipt with `failed` keys, because a receipt is a write. The supervisor then holds on the missing receipt.
+
+**Fork PR.** With a supplied repository, take the **Push destination.** read before any edit. Unless
+`isCrossRepository` reads exactly `false` and the branch name passes its check, make no edit and no push:
+every key that needs a change is `blocked`, inline and review items get no fix, and the receipt is still posted.
+A rejected branch name does the same without a supplied repository, and this takes precedence over the outcome
+mapping below.
+
 **No questions.** The branch asks nothing: there is no approval gate (Phase 3F's equivalent is not run), and every point where the interactive path would stop for a human maps to a receipt outcome. A closed or merged PR, a pull or rebase conflict, tests still failing after 3 attempts, a push failure, or a listed comment that no longer exists makes the affected keys `failed` (push nothing when tests fail or the pull conflicts). Push back, clarification, out-of-scope items and architecture or product choices make the affected keys `blocked`; no followup ticket is ever created.
 
 **Work set and outcomes.** Fetch review threads, reviews and PR conversation comments (`issues/<number>/comments`). The `discussion:` work set is exactly the listed ids, matched by comment id; an unlisted discussion comment is never handled and never appears in the receipt. Inline and review feedback is selected by the `pr-comment-filter` lists as usual and is not listed in the receipt. Apply **Author trust.** before evaluating: `:untrusted` discussion keys and inline or review items from an author without write permission leave the set of work to act on. Evaluate, fix, test, commit and push without force, and post inline thread replies as in the procedure above; post no general PR comment (the receipt is the only conversation comment) and no re-review loop. Outcome per listed key: `addressed` (fixed, tests pass and pushed, or the head already satisfies it; never for an `:untrusted` key), `no-action` (no change requested), `blocked` (needs a human decision, or an `:untrusted` key whose comment asks for a change), `failed` (the attempt could not complete).
 
-**Receipt.** After the push (or immediately when nothing is pushed), read the PR head with `gh pr view <pr> --json headRefOid --jq .headRefOid`, write the receipt to a run-scoped file under `${TMPDIR:-/tmp}/cenci/`, and post it with `gh pr comment <pr> --body-file <file>`. The body is exactly this template:
+**Receipt.** After the push (or immediately when nothing is pushed), read the PR head with `gh pr view <pr> --repo <owner>/<repo> --json headRefOid --jq .headRefOid`, write the receipt to a run-scoped file under `${TMPDIR:-/tmp}/cenci/`, and post it with `gh pr comment <pr> --repo <owner>/<repo> --body-file <file>`. The body is exactly this template:
 
 ```markdown
 > 🤖 **cenci** — review receipt posted by `/cenci:address-review` (babysit-review).
