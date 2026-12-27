@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -827,6 +828,101 @@ func TestHerdrCoreOnlyServerStop(t *testing.T) {
 	c.requireRun(res, first, "unknown")
 	if c.record() != record {
 		t.Error("the run record changed after the server stop")
+	}
+}
+
+// serverAt is the pid of this rig's pinned Core server listening on socket: the
+// socket's peer. It fails the test rather than return anything else, because the
+// caller SIGKILLs the result. The launched program's parent also runs the pinned
+// Core, but it is the terminal's holder (`hold`), not the server (`serve`).
+func (c *isolatedCore) serverAt(socket string) int {
+	c.t.Helper()
+	pid := peerPid(c.t, socket)
+	c.requireRigCore(pid)
+	return pid
+}
+
+// requireRigCore fails the test unless pid runs the pinned Core with the rig's
+// HOME. A test checks it before it SIGKILLs a Core process.
+func (c *isolatedCore) requireRigCore(pid int) {
+	c.t.Helper()
+	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	exe, exeErr := os.Stat(filepath.Join(proc, "exe"))
+	pinned, pinnedErr := os.Stat(os.Getenv("CENCI_TEST_HERDR_CORE"))
+	env, envErr := os.ReadFile(filepath.Join(proc, "environ"))
+	if err := errors.Join(exeErr, pinnedErr, envErr); err != nil || !os.SameFile(exe, pinned) ||
+		!slices.Contains(strings.Split(string(env), "\x00"), "HOME="+c.dir) {
+		c.t.Fatalf("process %d is not this rig's pinned Core (err %v)", pid, err)
+	}
+}
+
+// #2140: a SIGKILLed Core server leaves its terminals' programs running, under
+// their holder processes. So a non-zero herdr-core exit never proves that nothing
+// runs, and dispatch keeps the slot.
+func TestHerdrCoreOnlyServerKilledLeavesTheProgramRunning(t *testing.T) {
+	c := newCoreOnly(t)
+	first, term, gone := c.launch()
+	var rec struct{ Socket, CoreInstance string }
+	if err := json.Unmarshal([]byte(c.record()), &rec); err != nil || !strings.HasPrefix(rec.Socket, c.dir+"/") {
+		t.Fatalf("record socket = %q (err %v), want the disposable Core's", rec.Socket, err)
+	}
+	// The recorded Core instance is the holder. It and its program may outlive
+	// every server, so the test ends them itself.
+	parent, _, _ := strings.Cut(rec.CoreInstance, ":")
+	holder, err := strconv.Atoi(parent)
+	if err != nil || holder <= 1 {
+		t.Fatalf("record coreInstance = %q (err %v), want the parent of the launched process", rec.CoreInstance, err)
+	}
+	holderStart, alive := capacity.ProbeProcess(holder)
+	if !alive {
+		t.Fatalf("the holder %d is not alive", holder)
+	}
+	c.requireRigCore(holder)
+	t.Cleanup(func() {
+		if !gone() {
+			_ = syscall.Kill(term.Pid, syscall.SIGKILL)
+		}
+		if !capacity.ProcessGone(capacity.ProbeProcess, holder, holderStart) {
+			_ = syscall.Kill(holder, syscall.SIGKILL)
+		}
+	})
+	server := c.serverAt(rec.Socket)
+	if server == holder {
+		t.Fatalf("the server and the terminal's holder are both process %d", server)
+	}
+
+	if err := syscall.Kill(server, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing calls herdr-core before the verdict, because `get` restarts Core.
+	c.waitFor("the killed server to refuse a dial", func() bool {
+		conn, err := net.DialTimeout("unix", rec.Socket, time.Second)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return errors.Is(err, syscall.ECONNREFUSED)
+	})
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if gone() {
+			t.Fatalf("the launched process %d ended after its Core server was killed", term.Pid)
+		}
+	}
+	t.Logf("server %d killed; program %d (holder %d) still running 30s later", server, term.Pid, holder)
+
+	// The get starts a new server, which takes the holder's terminal back.
+	get := c.run("get", first.Terminal.Address, "--json")
+	t.Logf("after the kill: get = exit %d, stdout %q, stderr %q", get.code, get.stdout, get.stderr)
+	var after coreTerminal
+	c.waitFor("the new server to list the same live program", func() bool {
+		var ok bool
+		after, ok = c.terminal(first.Terminal.Address)
+		return ok && after.State == "live" && after.Pid == term.Pid
+	})
+	res := c.call()
+	t.Logf("after the kill: a repeat cenci run = state %s, verdict %s, address %s", res.State, res.Verdict, res.Terminal.Address)
+	c.requireRun(res, first, "active")
+	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 || gone() {
+		t.Errorf("live terminals named %s = %d, program gone %v; want the one surviving run", rcHerdrRefineTerminal, n, gone())
 	}
 }
 

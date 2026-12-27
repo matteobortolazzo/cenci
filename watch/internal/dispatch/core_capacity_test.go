@@ -77,6 +77,9 @@ type coreRig struct {
 
 	fresh    *watch.StateSnapshot // what the close step reads
 	freshErr error
+
+	process func(pid int) (string, bool) // the store's launcher probe; nil: every launcher is dead
+	skew    time.Duration                // how far the store's clock runs ahead
 }
 
 func newCoreRig(t *testing.T) *coreRig {
@@ -105,7 +108,13 @@ func newCoreRig(t *testing.T) *coreRig {
 		return r.processGone
 	}
 	r.store = refinerun.New(r.runs, refinerun.Options{Seams: refinerun.Seams{
-		Process:  func(int) (string, bool) { return "1000", false },
+		Process: func(pid int) (string, bool) {
+			if r.process != nil {
+				return r.process(pid)
+			}
+			return "1000", false
+		},
+		Now:      func() time.Time { return time.Now().Add(r.skew) },
 		Herdr:    func(context.Context, string) herdr.Result { return r.byName },
 		Terminal: func(_ context.Context, a string) (herdr.Terminal, herdr.Result) { return terminalAt(a) },
 		TerminalAt: func(_ context.Context, _, a string) (herdr.Terminal, herdr.Result) {

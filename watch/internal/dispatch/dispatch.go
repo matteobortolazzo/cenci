@@ -678,6 +678,28 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	sessionErr := sessionSkipSentinels(decisions)
 
 	var firstErr error
+	var coreUnknownLaunch bool
+	// claimWorking claims an ordinary launch after its spawn, so no later pass
+	// can re-pick the ticket during the spawn→self-label window. A resume
+	// claimed Working before its spawn.
+	claimWorking := func(d Decision) {
+		if d.Resume {
+			return
+		}
+		if err := mut.EditLabels(d.Ticket.Repo, d.Ticket.Number, []string{labelWorking}, nil); err != nil {
+			logf(out, "dispatch: #%d claim label failed: %v\n", d.Ticket.Number, err)
+			firstErr = firstNonNil(firstErr, err)
+		}
+	}
+	// rollbackResume gives a resume claim back, so a later pass can resume it.
+	rollbackResume := func(d Decision) {
+		if rerr := mut.EditLabels(d.Ticket.Repo, d.Ticket.Number, []string{labelInputNeeded}, []string{labelWorking}); rerr != nil {
+			logf(out, "dispatch: #%d resume rollback failed: %v\n", d.Ticket.Number, rerr)
+			firstErr = firstNonNil(firstErr, rerr)
+		} else {
+			logf(out, "dispatch: #%d resume spawn failed, rolled back to Input Needed\n", d.Ticket.Number)
+		}
+	}
 	for i := range decisions {
 		d := decisions[i]
 		// A planning-pickup dispatch (#828) carries Plan == nil by design (no
@@ -736,6 +758,23 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			}
 		}
 
+		// The Herdr Core path (#2140, coretarget.go) settles its own permit. An
+		// unknown launch keeps a resume's Working claim and claims nothing else.
+		if coreDispatch {
+			switch adm.launchCore(spawnOpts(d), d, permits[i], ctrl) {
+			case coreStarted:
+				decisions[i].Spawned = true
+				claimWorking(d)
+			case coreReturned:
+				if d.Resume {
+					rollbackResume(d)
+				}
+			default:
+				coreUnknownLaunch = true
+			}
+			continue
+		}
+
 		// The controller runFn gets records whether a tmux window creation was
 		// attempted (#1469): that is how the reservation tells a launch that
 		// definitely failed before any window existed (released) from one that may
@@ -779,25 +818,19 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			if d.Resume {
 				if errors.Is(err, run.ErrWindowSpawned) {
 					logf(out, "dispatch: #%d window created, retaining Working; reconciler will recover if the session is dead\n", d.Ticket.Number)
-				} else if rerr := mut.EditLabels(d.Ticket.Repo, d.Ticket.Number, []string{labelInputNeeded}, []string{labelWorking}); rerr != nil {
-					logf(out, "dispatch: #%d resume rollback failed: %v\n", d.Ticket.Number, rerr)
-					firstErr = firstNonNil(firstErr, rerr)
 				} else {
-					logf(out, "dispatch: #%d resume spawn failed, rolled back to Input Needed\n", d.Ticket.Number)
+					rollbackResume(d)
 				}
 			}
 			continue
 		}
 		decisions[i].Spawned = true
-		// The resume path already claimed Working above, before the spawn;
-		// the ordinary path claims it here, synchronously after, so no later
-		// pass can re-pick the ticket during the spawn→self-label window.
-		if !d.Resume {
-			if err := mut.EditLabels(d.Ticket.Repo, d.Ticket.Number, []string{labelWorking}, nil); err != nil {
-				logf(out, "dispatch: #%d claim label failed: %v\n", d.Ticket.Number, err)
-				firstErr = firstNonNil(firstErr, err)
-			}
-		}
+		claimWorking(d)
+	}
+	// Any other error of the pass stays the one returned, so it keeps its own
+	// loop-fatality.
+	if coreUnknownLaunch && firstErr == nil {
+		firstErr = errCoreLaunchUnknown
 	}
 	// #927: the session sentinel(s) must remain discoverable via errors.Is
 	// (ErrSessionUnconfigured/ErrSessionMissing/ErrSessionProbeFailed) even
@@ -883,10 +916,12 @@ func RunLoop(configPath string, ctrl run.Controller, mut TicketMutator, interval
 }
 
 // isLoopContinuable reports whether err leaves RunLoop running: a per-repo
-// session sentinel (#927, #1464), a skipped config reload (#1385) or a failed
-// launch mark (#2052).
+// session sentinel (#927, #1464), a skipped config reload (#1385), a failed
+// launch mark (#2052) or an unknown Herdr Core launch (#2140), whose slot is held
+// only while the launching process lives.
 func isLoopContinuable(err error) bool {
-	return isSessionSentinel(err) || errors.Is(err, errConfigReload) || errors.Is(err, errLaunchMark)
+	return isSessionSentinel(err) || errors.Is(err, errConfigReload) || errors.Is(err, errLaunchMark) ||
+		errors.Is(err, errCoreLaunchUnknown)
 }
 
 // dispatchTick is RunLoop's per-tick body: reload Config from configPath,

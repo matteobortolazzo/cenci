@@ -88,6 +88,11 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	runFn = func(run.Opts, run.Controller) error { return errRunNotStubbed }
+	// #2140: the Core launch seam fails the same way; coretarget_test.go installs
+	// the real launcher over its own fakes.
+	coreRunFn = func(run.Opts, run.Controller) (run.RemoteResult, error) {
+		return run.RemoteResult{}, errRunNotStubbed
+	}
 
 	restoreCheckSettle := babysit.SetCheckSettleForTest(1, 0)
 	containerSessionProbeFn = func() (int, error) { return 0, nil }
@@ -163,6 +168,7 @@ func TestMain(m *testing.M) {
 	// #2053: no test reaches a real run store, Herdr Core or daemon through the
 	// Core release and close seams; core_capacity_test.go installs its own.
 	coreRunsFn = func() coreRuns { return unreadCoreRuns{} }
+	coreStoreFn = func() run.RunStore { return refinerun.New(filepath.Join(stateDir, "refine-runs"), refinerun.Options{}) }
 	coreSnapshotFn = func() (*watch.StateSnapshot, error) { return nil, errCoreNotRead }
 	coreInventoryFn = func([]capacity.Entry) (capacity.SocketInventory, error) {
 		return capacity.SocketInventory{}, errCoreNotRead
