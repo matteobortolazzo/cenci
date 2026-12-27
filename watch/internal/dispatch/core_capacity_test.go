@@ -65,6 +65,11 @@ type coreRig struct {
 	report           string // Core's status of the terminal
 	kills            []string
 
+	// endpoint is the Core the next admitted entries name; empty names none. A
+	// name probe pinned to it answers named, and one pinned elsewhere byName.
+	endpoint string
+	named    herdr.Result
+
 	pidOffsets map[string]int  // terminal pid, as an offset from pid, by address
 	stopped    map[string]bool // addresses a kill ended
 
@@ -114,8 +119,14 @@ func newCoreRig(t *testing.T) *coreRig {
 			}
 			return "1000", false
 		},
-		Now:      func() time.Time { return time.Now().Add(r.skew) },
-		Herdr:    func(context.Context, string) herdr.Result { return r.byName },
+		Now:   func() time.Time { return time.Now().Add(r.skew) },
+		Herdr: func(context.Context, string) herdr.Result { return r.byName },
+		HerdrAt: func(_ context.Context, socket, _ string) herdr.Result {
+			if r.endpoint != "" && socket == r.endpoint {
+				return r.named
+			}
+			return r.byName
+		},
 		Terminal: func(_ context.Context, a string) (herdr.Terminal, herdr.Result) { return terminalAt(a) },
 		TerminalAt: func(_ context.Context, _, a string) (herdr.Terminal, herdr.Result) {
 			time.Sleep(r.slowStopCheck)
@@ -217,7 +228,7 @@ func (r *coreRig) workerFor(repo string, ticket int, kind capacity.Kind, address
 	name := implementKeyOf(repo, ticket).TerminalName()
 	d, err := r.ledger.Admit(capacity.Request{
 		Kind: kind, Repo: repo, Ticket: ticket, Socket: capacity.CoreSocket, Window: name, Dir: "/repo", LaunchID: launchID,
-		Limits: capacity.Limits{Machine: 99},
+		CoreEndpoint: r.endpoint, Limits: capacity.Limits{Machine: 99},
 	})
 	if err != nil || !d.Admitted {
 		r.t.Fatalf("Admit: %+v, %v", d, err)
@@ -963,17 +974,62 @@ func TestCoreClose_AFinishedBabysitWorkerIsNeverHandedOffOrStopped(t *testing.T)
 
 // -- mark drop ----------------------------------------------------------------
 
-func TestCoreReconcile_AMarkIsDroppedOnlyForAGoneRun(t *testing.T) {
-	removeRecords := func(t *testing.T, r *coreRig) {
-		t.Helper()
-		files, err := filepath.Glob(filepath.Join(r.runs, "*.json"))
-		if err != nil || len(files) != 1 {
-			t.Fatalf("records = %v, %v; want one", files, err)
-		}
-		if err := os.Remove(files[0]); err != nil {
-			t.Fatal(err)
-		}
+// removeRecords drops the one run record, so its mark has none.
+func removeRecords(t *testing.T, r *coreRig) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(r.runs, "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("records = %v, %v; want one", files, err)
 	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #2130: a mark with no run record is judged by the Core it names, not by the
+// reader's own, and no log line holds that endpoint. The recovery line of a kept
+// mark says which Core to ask only when the mark names one.
+func TestCoreReconcile_AMarkWithNoRecordIsJudgedByTheCoreItNames(t *testing.T) {
+	const onLaunchCore = "against the Core the run was launched on (set HC_SOCKET to it first; the path is the coreEndpoint field in ledger.json)"
+	r := newCoreRig(t)
+	r.endpoint = "/run/herdr-test/core-a.sock"
+	r.marked(coreRepo, coreAddress, coreLaunch)
+	removeRecords(t, r)
+	reconcile := func(named, own herdr.Result) string {
+		r.named, r.byName = named, own
+		var buf bytes.Buffer
+		reconcileCapacity(&buf)
+		if strings.Contains(buf.String(), r.endpoint) {
+			t.Errorf("log holds the endpoint:\n%s", buf.String())
+		}
+		return buf.String()
+	}
+
+	log := reconcile(herdr.Present, herdr.Absent)
+	if got := r.snapshot().Handoffs; len(got) != 1 || !strings.Contains(log, "keeps its mark") {
+		t.Fatalf("marks = %+v, want the mark kept while its Core has the terminal\n%s", got, log)
+	}
+	if !strings.Contains(log, onLaunchCore) {
+		t.Errorf("log = %q, want the recovery line to say %q", log, onLaunchCore)
+	}
+
+	log = reconcile(herdr.Absent, herdr.Present)
+	if got := r.snapshot().Handoffs; len(got) != 0 || !strings.Contains(log, "dropped the handoff mark") {
+		t.Errorf("marks = %+v, want the mark dropped once its Core says absent\n%s", got, log)
+	}
+
+	r = newCoreRig(t)
+	r.marked(coreRepo, coreAddress, coreLaunch)
+	removeRecords(t, r)
+	r.byName = herdr.Present
+	var buf bytes.Buffer
+	reconcileCapacity(&buf)
+	if log := buf.String(); !strings.Contains(log, "herdr-core rm <address>") || strings.Contains(log, "HC_SOCKET") {
+		t.Errorf("log = %q, want the recovery line with no Core named", log)
+	}
+}
+
+func TestCoreReconcile_AMarkIsDroppedOnlyForAGoneRun(t *testing.T) {
 	cases := []struct {
 		name    string
 		setup   func(t *testing.T, r *coreRig)

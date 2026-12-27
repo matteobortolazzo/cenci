@@ -167,6 +167,10 @@ func TestCoreLaunch_EveryBranchWriterCarriesOneLaunchIdentity(t *testing.T) {
 			if !e.LaunchMarked || e.UnitDay != "" {
 				t.Errorf("entry = %+v, want it launch-marked with no quota unit", e)
 			}
+			// #2130: the entry names the recorded endpoint, not this process's Core.
+			if e.CoreEndpoint != coreSocketPath {
+				t.Errorf("entry coreEndpoint = %q, want the recorded %q", e.CoreEndpoint, coreSocketPath)
+			}
 			agent := "codex"
 			if tc.workflow == "merge-repair" {
 				agent = "claude"
@@ -200,6 +204,25 @@ func TestCoreLaunch_EveryBranchWriterCarriesOneLaunchIdentity(t *testing.T) {
 				t.Errorf("HC_SOCKET entries = %q, want only the recorded endpoint", sockets)
 			}
 		})
+	}
+}
+
+// #2130: the ledger takes only a clean path, so a recorded endpoint that is
+// absolute but not clean is stored cleaned.
+func TestCoreLaunch_AnUncleanRecordedEndpointIsStoredClean(t *testing.T) {
+	h := newCoreSupervisor(t)
+	h.state.LaunchEndpoint = "/run/x/..//core.sock"
+	runs := stubCoreRun(t, h, answerLaunched)
+
+	if _, out, err := coreTick(t, &h.state, failingResponses()); err != nil {
+		t.Fatalf("tick: %v\n%s", err, out)
+	}
+
+	if len(*runs) != 1 {
+		t.Fatalf("cenci run calls = %d, want 1", len(*runs))
+	}
+	if got := (*runs)[0].entry.CoreEndpoint; got != coreSocketPath {
+		t.Errorf("entry coreEndpoint = %q, want %q", got, coreSocketPath)
 	}
 }
 

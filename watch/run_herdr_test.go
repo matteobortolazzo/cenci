@@ -1177,7 +1177,7 @@ func coreEntry(holder string, kind capacity.Kind, pr int) capacity.Entry {
 // seedCapacity stores entries as the capacity ledger and returns a reader of it.
 func (w *refineWorld) seedCapacity(entries ...capacity.Entry) (read func() string) {
 	w.t.Helper()
-	data, err := json.Marshal(map[string]any{"schema": 3, "entries": append([]capacity.Entry{}, entries...), "waits": []capacity.Wait{},
+	data, err := json.Marshal(map[string]any{"schema": 4, "entries": append([]capacity.Entry{}, entries...), "waits": []capacity.Wait{},
 		"quota": capacity.LedgerQuota{}, "handoffs": []capacity.Handoff{}})
 	if err != nil {
 		w.t.Fatal(err)

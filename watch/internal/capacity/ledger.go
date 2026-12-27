@@ -49,7 +49,9 @@ import (
 //
 // A worker on Herdr Core has no tmux window: its entry names CoreSocket, carries
 // the launch ID of its run and is judged by the same rules against run evidence
-// the caller reads, matched by that launch ID. It is never adopted.
+// the caller reads, matched by that launch ID. It is never adopted. It also names
+// the endpoint of the Core its terminal is on, so that evidence is read from that
+// Core whichever one the reader uses, and its handoff mark keeps that endpoint.
 //
 // The ledger does no subprocess or socket I/O: the tmux inventory, the daemon
 // sessions and the orphan count arrive in the Observation the caller read
@@ -83,9 +85,10 @@ const (
 const (
 	ledgerFile = "ledger.json"
 	// ledgerSchema is the schema every write stores. Schemas 1 (a wait record with
-	// no owner) and 2 (no quota, handoffs, unit day, launch mark or run handle)
-	// are still read; any other value is an unknown schema.
-	ledgerSchema   = 3
+	// no owner), 2 (no quota, handoffs, unit day, launch mark or run handle) and 3
+	// (no Core endpoint) are still read; any other value is an unknown schema.
+	ledgerSchema   = 4
+	ledgerSchemaV3 = 3
 	ledgerSchemaV2 = 2
 	ledgerSchemaV1 = 1
 	// maxLedgerBytes is the ledger's own read limit (the store's default stays
@@ -125,6 +128,17 @@ var (
 func ValidHolderID(id string) bool { return holderPattern.MatchString(id) }
 
 const badCoreLaunchReason = "a Herdr Core worker needs a 32-hex launch ID"
+
+// badCoreEndpointReason never holds the endpoint: it is host state.
+const badCoreEndpointReason = "a Core endpoint is a clean absolute path, and only a Herdr Core worker has one"
+
+// validCoreEndpoint reports whether endpoint may be stored for a worker that is on
+// Herdr Core or not (core). Empty names no Core. The writers clean the path, so
+// one that is not clean is refused here rather than repaired.
+func validCoreEndpoint(endpoint string, core bool) bool {
+	return endpoint == "" || (core && cleanField(endpoint, maxFieldBytes) &&
+		filepath.IsAbs(endpoint) && filepath.Clean(endpoint) == endpoint)
+}
 
 // WaitIntervals is how many poll intervals a wait record survives without a
 // refresh. `cenci babysit status` applies the same rule to its persisted state.
@@ -212,6 +226,9 @@ type Entry struct {
 	LaunchMarked bool `json:"launchMarked"`
 	// RunHandle identifies a confirmed Core worker's run.
 	RunHandle string `json:"runHandle"`
+	// CoreEndpoint is the socket path of the Core a Core worker's terminal is on,
+	// set at admission; empty when it is not known. It is never printed or logged.
+	CoreEndpoint string `json:"coreEndpoint"`
 }
 
 // LedgerQuota is the daily quota the ledger holds: whether daily-quota.json was
@@ -249,6 +266,8 @@ type Handoff struct {
 	Kind        Kind      `json:"kind"`
 	RunHandle   string    `json:"runHandle"`
 	HandedOffAt time.Time `json:"handedOffAt"`
+	// CoreEndpoint is the released entry's.
+	CoreEndpoint string `json:"coreEndpoint"`
 }
 
 // invalid names the first check the handoff fails, or "" when it is valid.
@@ -264,6 +283,8 @@ func (h Handoff) invalid() string {
 		return "run handle invalid"
 	case h.HandedOffAt.IsZero():
 		return "handedOffAt unset"
+	case !validCoreEndpoint(h.CoreEndpoint, true):
+		return "core endpoint invalid"
 	}
 	return ""
 }
@@ -296,7 +317,7 @@ type Wait struct {
 }
 
 // ledgerState is the persisted file:
-// {"schema":3,"entries":[...],"waits":[...],"quota":{...},"handoffs":[...]}.
+// {"schema":4,"entries":[...],"waits":[...],"quota":{...},"handoffs":[...]}.
 type ledgerState struct {
 	Schema   int         `json:"schema"`
 	Entries  []Entry     `json:"entries"`
@@ -306,15 +327,20 @@ type ledgerState struct {
 }
 
 var (
-	// entryKeysV2 are the entry keys of schemas 1 and 2; schema 3 adds three.
+	// entryKeysV2 are the entry keys of schemas 1 and 2; schema 3 adds three and
+	// schema 4 the Core endpoint.
 	entryKeysV2 = []string{"holderId", "kind", "repo", "ticket", "branch", "launcherPid", "launcherStart", "socket", "window", "dir", "launchId", "state", "createdAt", "updatedAt"}
-	entryKeys   = append(slices.Clone(entryKeysV2), "unitDay", "launchMarked", "runHandle")
+	entryKeysV3 = append(slices.Clone(entryKeysV2), "unitDay", "launchMarked", "runHandle")
+	entryKeys   = append(slices.Clone(entryKeysV3), "coreEndpoint")
 	// waitKeysV1 are the seven keys of a schema 1 wait; waitKeysV2 adds the owner,
-	// and schema 3 keeps it.
-	waitKeysV1  = []string{"repo", "ticket", "kind", "reason", "since", "refreshedAt", "expiresAt"}
-	waitKeysV2  = append(slices.Clone(waitKeysV1), "ownerPid", "ownerStart")
-	quotaKeys   = []string{"imported", "day", "used"}
-	handoffKeys = []string{"repo", "ticket", "kind", "runHandle", "handedOffAt"}
+	// and later schemas keep it.
+	waitKeysV1 = []string{"repo", "ticket", "kind", "reason", "since", "refreshedAt", "expiresAt"}
+	waitKeysV2 = append(slices.Clone(waitKeysV1), "ownerPid", "ownerStart")
+	quotaKeys  = []string{"imported", "day", "used"}
+	// handoffKeysV3 are the handoff keys of schema 3; schema 4 adds the Core
+	// endpoint.
+	handoffKeysV3 = []string{"repo", "ticket", "kind", "runHandle", "handedOffAt"}
+	handoffKeys   = append(slices.Clone(handoffKeysV3), "coreEndpoint")
 )
 
 // Snapshot is a read of the ledger.
@@ -374,6 +400,9 @@ type Request struct {
 	// Reserved entries are released by looking for this window.
 	Socket, Window, Dir string
 	LaunchID            string
+	// CoreEndpoint is the Core a Core worker is launched on, as a clean absolute
+	// path; empty when it is not known, and always for a tmux worker.
+	CoreEndpoint string
 	// Launcher is the launching process; 0 means the calling process.
 	Launcher int
 	// Adopt lets a babysit supervisor take over its own entry for the same repo,
@@ -405,6 +434,8 @@ func (r Request) validate() error {
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badCoreLaunchReason)
 	case r.Socket == CoreSocket && r.Window != coreWindow(r):
 		return fmt.Errorf("%w: a Core worker needs its repository-scoped window", ErrInvalidRequest)
+	case !validCoreEndpoint(r.CoreEndpoint, r.Socket == CoreSocket):
+		return fmt.Errorf("%w: %s", ErrInvalidRequest, badCoreEndpointReason)
 	}
 	return nil
 }
@@ -573,10 +604,11 @@ func corrupt(kind string, index int, check string) error {
 	return fmt.Errorf("%w: %s %d: %s", ErrCorrupt, kind, index+1, check)
 }
 
-// decodeLedger decodes strictly. A schema other than 1, 2 or 3 is reported before
+// decodeLedger decodes strictly. A schema other than 1 to 4 is reported before
 // the other keys are looked at, since a newer schema may have different ones.
 // Schemas 1 and 2 have no quota and no handoffs, and their entries lack the
-// three schema 3 keys; schema 1 waits also carry no owner.
+// three schema 3 keys; schema 1 waits also carry no owner. Schema 3 entries and
+// handoffs lack the Core endpoint.
 func decodeLedger(data []byte) (ledgerState, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	var top map[string]json.RawMessage
@@ -594,9 +626,11 @@ func decodeLedger(data []byte) (ledgerState, error) {
 	if err := json.Unmarshal(rawSchema, &schema); err != nil {
 		return ledgerState{}, ErrCorrupt
 	}
-	entryFields, waitKeys, topKeys := entryKeys, waitKeysV2, 5
+	entryFields, handoffFields, waitKeys, topKeys := entryKeys, handoffKeys, waitKeysV2, 5
 	switch schema {
 	case ledgerSchema:
+	case ledgerSchemaV3:
+		entryFields, handoffFields = entryKeysV3, handoffKeysV3
 	case ledgerSchemaV2:
 		entryFields, topKeys = entryKeysV2, 3
 	case ledgerSchemaV1:
@@ -609,7 +643,7 @@ func decodeLedger(data []byte) (ledgerState, error) {
 	}
 	var rawEntries, rawWaits, rawHandoffs []json.RawMessage
 	lists := map[string]*[]json.RawMessage{"entries": &rawEntries, "waits": &rawWaits}
-	if schema == ledgerSchema {
+	if schema >= ledgerSchemaV3 {
 		lists["handoffs"] = &rawHandoffs
 	}
 	for key, dst := range lists {
@@ -622,14 +656,14 @@ func decodeLedger(data []byte) (ledgerState, error) {
 		return ledgerState{}, ErrTooLarge
 	}
 	st := ledgerState{Schema: ledgerSchema, Entries: make([]Entry, 0, len(rawEntries)), Waits: make([]Wait, 0, len(rawWaits)), Handoffs: make([]Handoff, 0, len(rawHandoffs))}
-	if schema == ledgerSchema {
+	if schema >= ledgerSchemaV3 {
 		if check := decodeRecord(top["quota"], quotaKeys, &st.Quota); check != "" {
 			return ledgerState{}, fmt.Errorf("%w: quota: %s", ErrCorrupt, check)
 		}
 	}
 	for i, raw := range rawHandoffs {
 		var h Handoff
-		if check := decodeRecord(raw, handoffKeys, &h); check != "" {
+		if check := decodeRecord(raw, handoffFields, &h); check != "" {
 			return ledgerState{}, corrupt("handoff", i, check)
 		}
 		st.Handoffs = append(st.Handoffs, h)
@@ -717,6 +751,9 @@ func (e Entry) invalid() string {
 	}
 	if e.RunHandle != "" && (!e.Core() || e.State != StateConfirmed || !runHandlePattern.MatchString(e.RunHandle)) {
 		return "run handle invalid"
+	}
+	if !validCoreEndpoint(e.CoreEndpoint, e.Core()) {
+		return "core endpoint invalid"
 	}
 	switch e.State {
 	case StateReserved:
@@ -1207,7 +1244,7 @@ func (l *Ledger) evaluate(st *ledgerState, req Request, launcher int, start stri
 		HolderID: holder, Kind: req.Kind, Repo: req.Repo, Ticket: req.Ticket, Branch: req.Branch,
 		LauncherPID: launcher, LauncherStart: start,
 		Socket: req.Socket, Window: req.Window, LaunchID: req.LaunchID,
-		State: StateReserved, CreatedAt: now, UpdatedAt: now, UnitDay: unitDay,
+		State: StateReserved, CreatedAt: now, UpdatedAt: now, UnitDay: unitDay, CoreEndpoint: req.CoreEndpoint,
 	}
 	if req.Dir != "" {
 		e.Dir = filepath.Clean(req.Dir)
@@ -1359,7 +1396,7 @@ func (l *Ledger) HandOff(holderID string, before time.Time) (bool, error) {
 		if len(st.Handoffs) >= maxHandoffs {
 			return false, ErrTooLarge
 		}
-		st.Handoffs = append(st.Handoffs, Handoff{Repo: e.Repo, Ticket: e.Ticket, Kind: e.Kind, RunHandle: e.RunHandle, HandedOffAt: now})
+		st.Handoffs = append(st.Handoffs, Handoff{Repo: e.Repo, Ticket: e.Ticket, Kind: e.Kind, RunHandle: e.RunHandle, HandedOffAt: now, CoreEndpoint: e.CoreEndpoint})
 		st.Entries = slices.Delete(st.Entries, i, i+1)
 		moved = true
 		return true, nil

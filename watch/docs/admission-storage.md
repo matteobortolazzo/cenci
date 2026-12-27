@@ -2,7 +2,8 @@
 
 Where dispatch keeps its admission state: the worker slots and the daily launch quota
 (#2050, part of #1677). No production behavior changed with this decision. #2051
-implements it in the ledger (schema 3), and since #2052 dispatch reserves its unit there and
+implements it in the ledger (as schema 3; the current schema is 4, which adds a Core worker's
+`coreEndpoint`, #2130), and since #2052 dispatch reserves its unit there and
 writes [the launch mark](#the-launch-mark). This document's description of the `current`
 candidate, including the pending-launch functions, records the behavior before #2052.
 
