@@ -37,13 +37,18 @@ A checkout that still uses a renamed repository's old name stops this way too. W
 resolves the repository on its own (a set `GH_REPO`, else the checkout), and write each `gh api` path as
 `repos/{owner}/{repo}/`.
 
-**Push destination.** With a supplied repository the only push is
-`git -C <worktree> push origin HEAD:refs/heads/<headRefName>`. Before any edit, run
-`gh pr view <pr> --repo <owner>/<repo> --json headRefName,isCrossRepository`, require the branch to match
-`^[A-Za-z0-9._/-]+$` (a name that starts with `-` is rejected like a pattern failure) and check it with
-`git check-ref-format refs/heads/<headRefName>`; push only when `isCrossRepository` reads exactly `false`.
-`true`, a missing value, a failed or unreadable read or a rejected branch name means no push. Without a
-supplied repository, push as this procedure otherwise says.
+**Push destination.** Before any edit, pull or push, with or without a supplied repository, run
+`gh pr view <pr> --repo <owner>/<repo> --json headRefName,isCrossRepository`. `<headRefName>` is the value
+that read returns, never taken from the request or launch text; require the branch to match
+`^[A-Za-z0-9._/-]+$` (a name that starts with `-` is rejected like a pattern failure), and only then check
+it with `git check-ref-format refs/heads/<headRefName>`, run as its own shell call. `<headRefName>` reaches
+a shell command only after it matches, and any other command only after that check exits 0; a failed or
+unreadable read or a rejected branch name means no pull and no push, and no command that carries a rejected
+name is run or shown. With a supplied repository the only push is
+`git -C <worktree> push origin HEAD:refs/heads/<headRefName>`, and you push only when `isCrossRepository`
+reads exactly `false`. `true`, a missing value, a failed or unreadable read or a rejected branch name means
+no push. Without a supplied repository, push as this procedure otherwise says, after the same branch-name
+check. When this rule withholds the push, say why, and no reply or report says the change was pushed.
 
 Skip the **Repository.** rule in local notes mode, which makes no `gh` call and no push.
 
@@ -58,7 +63,9 @@ In `apply`, after `verify`, first run the
 guard canary preflight, `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`, as `codex-runtime`
 describes, and on any refusal stop with nothing changed, reporting the helper's text and any
 `LEFTOVER:` path. Only after `CANARY_STATUS=active`,
-apply approved fixes, test, commit, push without force, reply, and re-request review. Every
+apply approved fixes, test, commit, push without force, reply, and re-request review. In both this path
+and the finite branch below, commit with a message file (`git commit -F <file>`) written under
+`${TMPDIR:-/tmp}/cenci/`, never with summary text on the command line. Every
 reply — inline thread reply or general PR comment — opens with the blockquoted cenci
 attribution banner and carries no `<!-- cenci-<kind> -->` marker, matching the Claude Code
 procedure's "Posting Replies" template. Never resolve disputed feedback silently.
@@ -80,6 +87,8 @@ procedure's "Posting Replies" template. Never resolve disputed feedback silently
 **Fork PR.** With a supplied repository, take the **Push destination.** read before any edit. Unless
 `isCrossRepository` reads exactly `false` and the branch name passes its check, make no edit and no push:
 every key that needs a change is `blocked`, inline and review items get no fix, and the receipt is still posted.
+A rejected branch name does the same without a supplied repository, and this takes precedence over the outcome
+mapping below.
 
 **No questions.** The branch asks nothing: there is no approval gate (Phase 3F's equivalent is not run), and every point where the interactive path would stop for a human maps to a receipt outcome. A closed or merged PR, a pull or rebase conflict, tests still failing after 3 attempts, a push failure, or a listed comment that no longer exists makes the affected keys `failed` (push nothing when tests fail or the pull conflicts). Push back, clarification, out-of-scope items and architecture or product choices make the affected keys `blocked`; no followup ticket is ever created.
 

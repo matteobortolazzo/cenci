@@ -519,11 +519,11 @@ Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
 fi
 
 # =====================================================================
-# skills/ci-repair/SKILL.md and skills/merge-repair/SKILL.md (#2125): the one
+# skills/ci-repair, merge-repair and babysit-attention SKILL.md (#2125): the one
 # read their repository rule needs, exact (no `:*`).
 # =====================================================================
 
-for repair_skill in ci-repair merge-repair; do
+for repair_skill in ci-repair merge-repair babysit-attention; do
   check_bash_grant_set "${FLOW_DIR}/skills/${repair_skill}/SKILL.md" 'Bash(printenv CENCI_RUN_REPO)' "skills/${repair_skill}/SKILL.md"
 done
 

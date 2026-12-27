@@ -4,6 +4,7 @@ description: Resolve a paused PR supervisor decision with explicit human input.
 argument-hint: <pr-number> <reason>
 user-invocable: true
 disable-model-invocation: true
+allowed-tools: Bash(printenv CENCI_RUN_REPO)
 ---
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `babysit-attention/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.

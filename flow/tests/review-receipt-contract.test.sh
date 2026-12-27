@@ -354,7 +354,11 @@ for phrase in 'With a supplied repository the only push is `git -C <worktree> pu
   'gh pr view <pr> --repo <owner>/<repo> --json headRefName,isCrossRepository' \
   '`git check-ref-format refs/heads/<headRefName>`' 'push only when `isCrossRepository` reads exactly `false`' \
   '`true`, a missing value, a failed or unreadable read or a rejected branch name means no push' \
-  'Without a supplied repository, push as'; do
+  'Before any edit, pull or push, with or without a supplied repository' \
+  '`<headRefName>` reaches a shell command only after it matches' \
+  'never taken from the request or launch text' \
+  'a failed or unreadable read or a rejected branch name means no pull and no push' \
+  'Without a supplied repository, push as this procedure otherwise says, after the same branch-name check'; do
   assert_contains "${CODEX_FOLDED}" "${phrase}" "address-review/codex.md Push destination"
 done
 CODEX_FINITE="$(extract_section_raw "${CODEX_CONTENT}" "${FINITE_HEADING_CODEX}" | tr '\n' ' ' | tr -s ' ')"
@@ -390,6 +394,14 @@ for phrase in '**Fork PR.**' 'before Step 2B' 'make no edit and no push' 'every 
   assert_contains "${SKILL_FINITE}" "${phrase}" "address-review/SKILL.md finite fork PR"
 done
 assert_contains "$(grep -m1 '^allowed-tools:' "${SKILL_MD}")" 'Bash(git check-ref-format:*)' "address-review/SKILL.md must grant the branch-name check"
+
+# The summary is model-written text, so it reaches `git commit` as a file only.
+STEP_6A="$(extract_section_raw "${SKILL_CONTENT}" "## Step 6A: Commit")"
+assert_contains "${STEP_6A}" 'git commit -F ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md' "address-review/SKILL.md Step 6A must commit from a message file"
+if [[ "${STEP_6A}" == *'git commit -m'* ]]; then
+  fail "address-review/SKILL.md Step 6A must not put the summary on the command line"
+fi
+assert_contains "${CODEX_FOLDED}" 'commit with a message file (`git commit -F <file>`)' "address-review/codex.md must commit from a message file"
 
 # =====================================================================
 # (b') SKILL.md grant, Step 1C, and Codex ordering

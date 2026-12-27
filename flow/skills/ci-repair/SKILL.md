@@ -51,14 +51,17 @@ A checkout that still uses a renamed repository's old name stops this way too. W
 resolves the repository on its own (a set `GH_REPO`, else the checkout), and write each `gh api` path as
 `repos/{owner}/{repo}/`.
 
-**Push destination.** With a supplied repository, read the PR with
-`gh pr view <pr> --repo <owner>/<repo> --json headRefName,headRefOid,isCrossRepository,state` before any
-edit, require the branch to match `^[A-Za-z0-9._/-]+$` (a name that starts with `-` is rejected like a pattern failure) and check it with
-`git check-ref-format refs/heads/<headRefName>`. Continue only when
+**Push destination.** Before any edit, pull or push, with or without a supplied repository, read the PR with
+`gh pr view <pr> --repo <owner>/<repo> --json headRefName,headRefOid,isCrossRepository,state`.
+`<headRefName>` is the value that read returns, never taken from the launch text; require the branch to
+match `^[A-Za-z0-9._/-]+$` (a name that starts with `-` is rejected like a pattern failure), and only then
+check it with `git check-ref-format refs/heads/<headRefName>`, run as its own Bash call. A failed or
+unreadable read or a rejected branch name stops the run with no write, and no command that carries a
+rejected name is run or shown. With a supplied repository, continue only when
 `isCrossRepository` reads exactly `false` and `state` reads `OPEN`: `true` (a fork PR), a missing value, a
 failed or unreadable read or a rejected branch name stops the run with no write. The only push is then
 `git -C <worktree> push origin HEAD:refs/heads/<headRefName>`. Without a supplied repository, push as this
-procedure otherwise says.
+procedure otherwise says, after the same branch-name check.
 
 Read `project-core`, `testing`, `shell-rules`, and `subagent-safety`. Diagnose the named
 failing jobs, work only in the PR branch worktree, reproduce the root cause locally, make

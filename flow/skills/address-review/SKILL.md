@@ -559,15 +559,24 @@ Commit changes, push to the PR branch, and re-request review.
 
 ## Step 6A: Commit
 
+If no files were changed (all comments were pushed back, clarified, or acknowledged), skip the commit and push steps.
+
+The summary is model-written text shaped by reviewer text, so it goes in a message file, never on the command
+line. Remove any stale file as its own Bash call:
+```bash
+rm -f ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md
+```
+Then use the `Write` tool to create `${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md`:
+```text
+fix(review): address PR feedback
+
+- <summary of changes made>
+```
 Stage and commit all changes:
 ```bash
 git add -A
-git commit -m "fix(review): address PR feedback
-
-- <summary of changes made>"
+git commit -F ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md
 ```
-
-If no files were changed (all comments were pushed back, clarified, or acknowledged), skip the commit and push steps.
 
 ## Step 6B: Push
 

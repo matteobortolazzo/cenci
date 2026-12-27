@@ -512,7 +512,10 @@ for phrase in 'gh pr view <pr> --repo <owner>/<repo> --json headRefName,headRefO
   '`git check-ref-format refs/heads/<headRefName>`' 'only when `isCrossRepository` reads exactly `false`' \
   '`true` (a fork PR), a missing value' 'stops the run with no write' \
   'The only push is then `git -C <worktree> push origin HEAD:refs/heads/<headRefName>`' \
-  'Without a supplied repository, push as' 'a name that starts with `-` is rejected like a pattern failure'; do
+  'Before any edit, pull or push, with or without a supplied repository' 'never taken from the launch text' \
+  'A failed or unreadable read or a rejected branch name stops the run with no write' \
+  'Without a supplied repository, push as this procedure otherwise says, after the same branch-name check' \
+  'a name that starts with `-` is rejected like a pattern failure'; do
   require_in "ci-repair/SKILL.md Push destination" "$(normalize "${ROOT}/skills/ci-repair/SKILL.md")" "$phrase"
 done
 
