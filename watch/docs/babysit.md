@@ -142,17 +142,38 @@ SIGKILL, then exits itself. A stream that ends without a `result` is stopped the
 and prints `[cenci] run ended without a result (<status>)`. The exit code is 0 for a
 successful `result` and 1 for an error result, a missing result or a start failure; 2 is a
 usage error. Babysit never reads it. With `--sandbox` (set only for the sandbox argv) the
-stop first calls `sandbox.KillLaunch` for the launch recorded in the pane's own
-`@cenci-launch-id`, `@cenci-container` and `@cenci-runtime` options, then signals the host
-`docker exec` client; tags that are missing or invalid print `[cenci] in-container agent
-not stopped: <reason>` and the host child is still stopped. Without `--sandbox` the
-formatter never reads pane options. Because the formatter exits, the tmux window closes:
+stop first calls `sandbox.KillLaunch` for this worker's launch, then signals the host
+`docker exec` client. Inside tmux (`$TMUX` or `$TMUX_PANE` set) the launch is the one
+recorded in the pane's own `@cenci-launch-id`, `@cenci-container` and `@cenci-runtime`
+options; on Herdr Core it comes from the run record (below). A launch that cannot be
+identified prints `[cenci] in-container agent not stopped: <reason>` and the host child is
+still stopped. Without `--sandbox` the formatter reads neither pane options nor the run
+record. Because the formatter exits, the tmux window closes:
 `cenci run` sets no `remain-on-exit`, and the liveness rule above (`pane_dead`, or no
 window) is unchanged. When its stdin is a terminal the formatter also runs `stty -echo`
 for its lifetime and restores the saved state on exit, so keys typed into the window do
 not echo. The sandbox attach for such a launch is `docker exec -i` for Claude and `docker
 exec` with neither `-i` nor `-t` for Codex, never `-it`; see `watch/README.md` for the
 rule.
+
+**Cancelling a print worker on Herdr Core (#2105).** A Core terminal has no tmux pane
+tags. When a sandboxed print worker is interrupted, or runs past its `result`, with
+neither `$TMUX` nor `$TMUX_PANE` set:
+
+- The launch ID is `CENCI_RUN_LAUNCH_ID`, which the Herdr launch exported into the
+  terminal. The formatter looks it up with `LookupLaunch` in the host's private run
+  record store, and asks the Core at `$HC_TERMINAL_SOCKET` about the recorded terminal
+  (the default Core when that is unset; the record's identity check still applies).
+  The ID only selects the record; the verified record names the runtime and container
+  (see [the identity contract](herdr-run-identity.md)).
+- Only a verified run is stopped: `sandbox.KillLaunch` signals the processes carrying that
+  launch ID, a late child included, and leaves every other process in the container alone.
+- A missing, malformed or unverified ID stops no sandbox process and prints one `[cenci]
+  in-container agent not stopped: <reason>` line. A run not yet confirmed counts as
+  unverified. The lookup and the kill share one time bound, and neither blocks the exit.
+- A terminal that is already gone no longer verifies, and the formatter may be killed
+  before it handles the signal. The [launch watchdog](../README.md#refine-and-implement-from-herdr-mobile) stops the agent then.
+- Babysit's own workers still run in tmux, and use their pane tags, until #2046.
 
 **Status reports to Herdr Core (#2100).** When its stdout is a terminal and it runs in a
 Core terminal (`herdr.InTerminal()`), the formatter also writes Core's OSC 7501 report

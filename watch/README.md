@@ -1802,11 +1802,21 @@ Flags are read only before the first `--`; everything after it is the agent's ar
 `--agent` names the client whose stream the command prints and defaults to `claude`; an
 empty or other value is a usage error. The agent runs as a child with stdin on `/dev/null`, stdout piped through the formatter and
 stderr passed straight to the pane. `--sandbox` (added only to the sandbox argv) also
-stops the in-container agent: it calls `sandbox.KillLaunch` with the `@cenci-launch-id`,
-`@cenci-container` and `@cenci-runtime` options of the formatter's own `$TMUX_PANE`,
-before signaling the host `docker exec` client. A missing or invalid tag prints
-`[cenci] in-container agent not stopped: <reason>` and the host child is still stopped.
-Without `--sandbox` no pane option is read.
+stops the in-container agent, with `sandbox.KillLaunch`, before signaling the host
+`docker exec` client. Where the launch comes from depends on the terminal:
+
+- With `$TMUX` or `$TMUX_PANE` set, from the `@cenci-launch-id`, `@cenci-container` and
+  `@cenci-runtime` options of the formatter's own `$TMUX_PANE`.
+- With neither set (a Herdr Core terminal), from the run record of
+  `CENCI_RUN_LAUNCH_ID`. Only a verified Herdr Core run is stopped, verified on the Core
+  at `$HC_TERMINAL_SOCKET`. With that variable unset, the default Core is asked; the
+  record's identity check still applies.
+
+A missing or invalid tag, a missing or malformed launch ID, or a run that cannot be
+verified prints `[cenci] in-container agent not stopped: <reason>` and the host child is
+still stopped. A source that fails never falls back to the other. When the Herdr terminal
+is already gone the run no longer verifies, and the launch watchdog stops the agent
+instead. Without `--sandbox` no pane option or run record is read.
 
 Each stream line is printed as text with control characters, ESC and DEL removed:
 
@@ -1818,7 +1828,7 @@ Each stream line is printed as text with control characters, ESC and DEL removed
 | `[tool error] <first line>` | a `tool_result` with `is_error: true`, cut to 200 runes; other tool results print nothing |
 | `[result] <subtype>` | the `result` event, with `(error)`, turns, duration and cost when present; an error result adds an `[error] <first line>` line |
 | `[raw] <line>` | a line that is not a recognized event (plain text from `cenci open`, malformed JSON), capped at 2,000 bytes; a line over 8 MiB is cut there and printed once as `[raw] … [truncated]` |
-| `[cenci] <note>` | the formatter's own notes: `run ended without a result (<status>)`, `could not start <argv0>: <error>`, `in-container agent not stopped: <reason>`, `stream read failed: <err>` |
+| `[cenci] <note>` | the formatter's own notes: `run ended without a result (<status>)`, `could not start <argv0>: <error>`, `in-container agent not stopped: <reason>`, `in-container agent stop failed: <err>`, `stream read failed: <err>` |
 
 With `--agent codex` the lines come from the `codex exec --json` events. The `[raw]` and
 `[cenci]` rows above apply unchanged.

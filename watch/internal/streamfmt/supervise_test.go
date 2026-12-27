@@ -64,7 +64,8 @@ type harness struct {
 }
 
 // newHarness runs `/bin/sh -c script sh args...` as the agent. Every seam that
-// must not fire in the test (pane listing, in-container kill, stty) fails it.
+// must not fire in the test (pane listing, run record lookup, in-container kill,
+// stty) fails it.
 func newHarness(t *testing.T, script string, args ...string) *harness {
 	t.Helper()
 	h := &harness{t: t, dir: t.TempDir(), out: &syncBuf{}, errb: &syncBuf{}}
@@ -79,6 +80,10 @@ func newHarness(t *testing.T, script string, args ...string) *harness {
 		ListPanes: func(string, string) ([]tmux.PaneProc, error) {
 			t.Errorf("ListPanes called, want no pane read")
 			return nil, errors.New("unexpected call")
+		},
+		LookupLaunch: func(context.Context, string) (string, string, error) {
+			t.Errorf("LookupLaunch called, want no run record lookup")
+			return "", "", errors.New("unexpected call")
 		},
 		KillLaunch: func(context.Context, string, string, string, time.Duration, io.Writer, io.Writer) error {
 			t.Errorf("KillLaunch called, want no in-container kill")
@@ -606,6 +611,7 @@ type killCall struct {
 	rt, container, id string
 	grace             time.Duration
 	deadline          time.Duration
+	deadlineAt        time.Time
 }
 
 type killRecorder struct {
@@ -620,7 +626,7 @@ func (k *killRecorder) fn(ctx context.Context, rt, container, id string, grace t
 	k.mu.Lock()
 	c := killCall{rt: rt, container: container, id: id, grace: grace}
 	if d, ok := ctx.Deadline(); ok {
-		c.deadline = time.Until(d)
+		c.deadline, c.deadlineAt = time.Until(d), d
 	}
 	k.calls = append(k.calls, c)
 	hook, err := k.onCall, k.err
@@ -840,7 +846,7 @@ func TestRunSandboxSignalBeforeResultKillsTheLaunchToo(t *testing.T) {
 }
 
 func TestRunWithoutSandboxNeverReadsPanesOrKillsALaunch(t *testing.T) {
-	h := newHarness(t, lingerAfter(resultOK)) // the harness's ListPanes/KillLaunch fail the test if called
+	h := newHarness(t, lingerAfter(resultOK)) // the harness's sandbox seams fail the test if called
 	pidFile := h.path("pid")
 	h.opts.Argv = append(h.opts.Argv, pidFile)
 	h.opts.ResultGrace = 100 * time.Millisecond
@@ -850,6 +856,303 @@ func TestRunWithoutSandboxNeverReadsPanesOrKillsALaunch(t *testing.T) {
 
 	assertExit(t, code, 0)
 	assertProcessGone(t, readPID(t, pidFile))
+}
+
+// ---- sandbox stop on Herdr Core (#2105) ------------------------------------
+
+// The run record's values differ from the pane tags above, so a kill shows which
+// source named it.
+const (
+	testCoreLaunchID  = "fedcba9876543210fedcba9876543210"
+	testCoreContainer = "claude-cenci-corerun"
+	testCoreRuntime   = "podman"
+
+	notStoppedNote = "[cenci] in-container agent not stopped: "
+	stopFailedNote = "[cenci] in-container agent stop failed: "
+)
+
+// envWithLaunchID is env plus the launch ID the launcher exported.
+func envWithLaunchID(launchID string, env func(string) string) func(string) string {
+	return func(key string) string {
+		if key == sandbox.RunLaunchIDEnvName {
+			return launchID
+		}
+		return env(key)
+	}
+}
+
+// coreEnv is a Core terminal's environment: no tmux variable.
+func coreEnv(launchID string) func(string) string {
+	return envWithLaunchID(launchID, func(string) string { return "" })
+}
+
+type lookupCall struct {
+	id         string
+	ctxErr     error
+	deadline   time.Duration
+	deadlineAt time.Time
+}
+
+// lookupRecorder answers with rt, container and err together, so a caller that
+// uses the values beside an error is caught.
+type lookupRecorder struct {
+	mu            sync.Mutex
+	calls         []lookupCall
+	onCall        func()
+	rt, container string
+	err           error
+}
+
+func (l *lookupRecorder) fn(ctx context.Context, launchID string) (string, string, error) {
+	l.mu.Lock()
+	c := lookupCall{id: launchID, ctxErr: ctx.Err()}
+	if d, ok := ctx.Deadline(); ok {
+		c.deadline, c.deadlineAt = time.Until(d), d
+	}
+	l.calls = append(l.calls, c)
+	hook := l.onCall
+	l.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return l.rt, l.container, l.err
+}
+
+func (l *lookupRecorder) snapshot() []lookupCall {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]lookupCall(nil), l.calls...)
+}
+
+// coreHarness is a sandboxed worker outside tmux with a verified run record. Its
+// ListPanes still fails the test.
+func coreHarness(t *testing.T, script string, args ...string) (*harness, *killRecorder, *lookupRecorder) {
+	t.Helper()
+	h := newHarness(t, script, args...)
+	kill := &killRecorder{}
+	lookup := &lookupRecorder{rt: testCoreRuntime, container: testCoreContainer}
+	h.opts.Sandbox = true
+	h.opts.Getenv = coreEnv(testCoreLaunchID)
+	h.opts.LookupLaunch = lookup.fn
+	h.opts.KillLaunch = kill.fn
+	return h, kill, lookup
+}
+
+func TestRunSandboxOnCoreKillsTheVerifiedRunsLaunchBeforeSignalingTheClient(t *testing.T) {
+	cases := []struct {
+		name string
+		// result is printed by the child; without one only trigger ends the run.
+		result string
+		// trigger runs once the child's TERM trap is installed.
+		trigger func(sigs chan<- os.Signal, cancel context.CancelFunc)
+		code    int
+	}{
+		{name: "past its result", result: resultOK, code: 0},
+		{name: "signal before the result", code: 1,
+			trigger: func(sigs chan<- os.Signal, _ context.CancelFunc) { sigs <- syscall.SIGINT }},
+		{name: "cancelled context", code: 1,
+			trigger: func(_ chan<- os.Signal, cancel context.CancelFunc) { cancel() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := `trap 'touch "$1"; exit 0' TERM
+sleep 30 >/dev/null 2>&1 &
+echo $! > "$2"
+`
+			if tc.result != "" {
+				script += `printf '%s\n' '` + tc.result + `'
+`
+			}
+			script += `wait`
+			h, kill, lookup := coreHarness(t, script, "", "")
+			marker, grandchild := h.path("termed"), h.path("grandchild")
+			h.opts.Argv[len(h.opts.Argv)-2], h.opts.Argv[len(h.opts.Argv)-1] = marker, grandchild
+			killOnCleanup(t, grandchild)
+			notYetSignaled := func(seam string) func() {
+				return func() {
+					if fileExists(marker) {
+						t.Errorf("the client was sent SIGTERM before %s ran", seam)
+					}
+				}
+			}
+			lookup.onCall, kill.onCall = notYetSignaled("LookupLaunch"), notYetSignaled("KillLaunch")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.trigger != nil {
+				h.opts.ResultGrace = time.Minute
+				sigs := make(chan os.Signal, 1)
+				h.opts.Signals = sigs
+				go func() {
+					waitFor(t, "child to start", func() bool { return fileExists(grandchild) })
+					tc.trigger(sigs, cancel)
+				}()
+			}
+
+			code, _ := h.runCtx(ctx)
+
+			assertExit(t, code, tc.code)
+			looked, killed := lookup.snapshot(), kill.snapshot()
+			if len(looked) != 1 || looked[0].id != testCoreLaunchID {
+				t.Fatalf("LookupLaunch calls = %+v, want one for the environment's launch ID\noutput:\n%s", looked, h.out.String())
+			}
+			if len(killed) != 1 {
+				t.Fatalf("KillLaunch calls = %d, want 1\noutput:\n%s", len(killed), h.out.String())
+			}
+			c := killed[0]
+			if c.rt != testCoreRuntime || c.container != testCoreContainer || c.id != testCoreLaunchID || c.grace != testKillGrace {
+				t.Fatalf("KillLaunch got (%q, %q, %q, %s), want the record's runtime and container, the environment's ID and KillGrace",
+					c.rt, c.container, c.id, c.grace)
+			}
+			if bound := testKillGrace + sandbox.CloseKillMargin; looked[0].ctxErr != nil || looked[0].deadline <= 0 || looked[0].deadline > bound {
+				t.Fatalf("LookupLaunch context: err %v, deadline in %s; want a live context bounded by %s", looked[0].ctxErr, looked[0].deadline, bound)
+			}
+			if !c.deadlineAt.Equal(looked[0].deadlineAt) {
+				t.Fatalf("KillLaunch deadline %s differs from the lookup's %s, want one shared bound", c.deadlineAt, looked[0].deadlineAt)
+			}
+			if !fileExists(marker) {
+				t.Fatal("the host client was never sent SIGTERM after KillLaunch")
+			}
+			got := h.out.String()
+			if strings.Contains(got, "[cenci] in-container agent") || strings.Contains(got, testCoreLaunchID) {
+				t.Fatalf("output = %q, want no stop note and no launch ID", got)
+			}
+		})
+	}
+}
+
+func TestRunSandboxOnCoreWithoutAVerifiedLaunchNotesItOnceAndKillsNothing(t *testing.T) {
+	const unverified = "the run's Herdr terminal cannot be read"
+	cases := []struct {
+		name    string
+		mutate  func(h *harness, l *lookupRecorder)
+		lookups int
+		// wantNote must be in the output, wantAbsent must not.
+		wantNote, wantAbsent string
+	}{
+		{name: "missing launch ID", mutate: func(h *harness, _ *lookupRecorder) { h.opts.Getenv = coreEnv("") }},
+		{name: "malformed launch ID", wantAbsent: "not-a-launch-id",
+			mutate: func(h *harness, _ *lookupRecorder) { h.opts.Getenv = coreEnv("not-a-launch-id") }},
+		{name: "unverified launch ID", lookups: 1, wantNote: unverified,
+			mutate: func(_ *harness, l *lookupRecorder) { l.err = errors.New(unverified) }},
+		{name: "invalid container returned", lookups: 1,
+			mutate: func(_ *harness, l *lookupRecorder) { l.container = "my-own-container" }},
+		{name: "invalid runtime returned", lookups: 1,
+			mutate: func(_ *harness, l *lookupRecorder) { l.rt = "rm" }},
+		{name: "no lookup wired", mutate: func(h *harness, _ *lookupRecorder) { h.opts.LookupLaunch = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, kill, lookup := coreHarness(t, lingerAfter(resultOK))
+			pidFile := h.path("pid")
+			h.opts.Argv = append(h.opts.Argv, pidFile)
+			h.opts.ResultGrace = 100 * time.Millisecond
+			tc.mutate(h, lookup)
+
+			code, _ := h.run()
+
+			assertExit(t, code, 0)
+			got := h.out.String()
+			if n := strings.Count(got, notStoppedNote); n != 1 || strings.Contains(got, stopFailedNote) {
+				t.Fatalf("output has %d %q lines, want exactly one and no stop failure:\n%s", n, notStoppedNote, got)
+			}
+			assertContains(t, got, tc.wantNote)
+			if strings.Contains(got, testCoreLaunchID) || (tc.wantAbsent != "" && strings.Contains(got, tc.wantAbsent)) {
+				t.Fatalf("output renders the launch ID:\n%s", got)
+			}
+			if looked := lookup.snapshot(); len(looked) != tc.lookups {
+				t.Fatalf("LookupLaunch calls = %+v, want %d", looked, tc.lookups)
+			}
+			if calls := kill.snapshot(); len(calls) != 0 {
+				t.Fatalf("KillLaunch called with %+v without a verified launch", calls)
+			}
+			assertProcessGone(t, readPID(t, pidFile))
+		})
+	}
+}
+
+func TestRunSandboxOnCoreKillFailureIsOneLineWithoutTheLaunchID(t *testing.T) {
+	h, kill, _ := coreHarness(t, lingerAfter(resultOK))
+	pidFile := h.path("pid")
+	h.opts.Argv = append(h.opts.Argv, pidFile)
+	h.opts.ResultGrace = 100 * time.Millisecond
+	kill.err = errors.New("process(es) 7 of launch " + testCoreLaunchID + " survived SIGKILL\nre-listing launch " + testCoreLaunchID + ": runtime exec failed")
+
+	code, _ := h.run()
+
+	assertExit(t, code, 0)
+	got := h.out.String()
+	if n := strings.Count(got, stopFailedNote); n != 1 || strings.Contains(got, notStoppedNote) {
+		t.Fatalf("output has %d %q lines, want exactly one:\n%s", n, stopFailedNote, got)
+	}
+	assertContains(t, got, "survived SIGKILL; re-listing launch ")
+	assertContains(t, got, "runtime exec failed\n")
+	if strings.Contains(got, testCoreLaunchID) {
+		t.Fatalf("output renders the launch ID:\n%s", got)
+	}
+	assertProcessGone(t, readPID(t, pidFile))
+}
+
+// A worker inside tmux keeps using its pane tags, whatever launch ID it was
+// given: the harness's LookupLaunch fails the test if called.
+func TestRunSandboxInsideTmuxUsesThePaneTagsNotTheRunRecord(t *testing.T) {
+	h, kill, _ := sandboxHarness(t, lingerAfter(resultOK))
+	pidFile := h.path("pid")
+	h.opts.Argv = append(h.opts.Argv, pidFile)
+	h.opts.ResultGrace = 100 * time.Millisecond
+	h.opts.Getenv = envWithLaunchID(testCoreLaunchID, tmuxEnv)
+
+	code, _ := h.run()
+
+	assertExit(t, code, 0)
+	calls := kill.snapshot()
+	if len(calls) != 1 || calls[0].rt != "docker" || calls[0].container != testContainer || calls[0].id != testLaunchID {
+		t.Fatalf("KillLaunch calls = %+v, want one call from the pane's tags", calls)
+	}
+	assertProcessGone(t, readPID(t, pidFile))
+}
+
+// Either tmux variable selects the pane tags, and a failed tag read never falls
+// back to the run record.
+func TestRunSandboxWithATmuxVariableNeverFallsBackToTheRunRecord(t *testing.T) {
+	only := func(name string) func(h *harness) {
+		return func(h *harness) {
+			h.opts.Getenv = func(k string) string {
+				if k == name {
+					return tmuxEnv(k)
+				}
+				return ""
+			}
+		}
+	}
+	cases := map[string]func(h *harness){
+		"only TMUX":      only("TMUX"),
+		"only TMUX_PANE": only("TMUX_PANE"),
+		"listing failed": func(h *harness) {
+			h.opts.ListPanes = func(string, string) ([]tmux.PaneProc, error) { return nil, errors.New("no server running") }
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, kill, _ := sandboxHarness(t, lingerAfter(resultOK))
+			pidFile := h.path("pid")
+			h.opts.Argv = append(h.opts.Argv, pidFile)
+			h.opts.ResultGrace = 100 * time.Millisecond
+			mutate(h)
+			h.opts.Getenv = envWithLaunchID(testCoreLaunchID, h.opts.Getenv)
+
+			code, _ := h.run()
+
+			assertExit(t, code, 0)
+			if n := strings.Count(h.out.String(), notStoppedNote); n != 1 {
+				t.Fatalf("output has %d %q lines, want one:\n%s", n, notStoppedNote, h.out.String())
+			}
+			if calls := kill.snapshot(); len(calls) != 0 {
+				t.Fatalf("KillLaunch called with %+v", calls)
+			}
+			assertProcessGone(t, readPID(t, pidFile))
+		})
+	}
 }
 
 func TestRunWithEmptyArgvExitsTwo(t *testing.T) {

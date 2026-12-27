@@ -129,7 +129,7 @@ func matchHerdr(snap *watch.StateSnapshot) Display {
 		a, paired := pairs[i]
 		if !paired {
 			d.Windows = append(d.Windows, w)
-			countStatus(&d.summary, w.Status)
+			countStatus(&d.summary, countedStatus(w))
 			continue
 		}
 		d.Hooks[a.Terminal] = w
@@ -357,7 +357,7 @@ func (d Display) appendHerdr(out *output, cfg Config) {
 			rows = append(rows, d.Line(m, a))
 			degraded = degraded || a.Stale
 			if w, ok := d.pairedRun(m, a); ok {
-				countStatus(&d.summary, w.Status)
+				countStatus(&d.summary, countedStatus(w))
 			} else if !a.Helper || a.Status == "blocked" || a.Status == "failed" {
 				countStatus(&d.summary, widgetStatus(a))
 			}
@@ -386,6 +386,16 @@ func (d Display) appendHerdr(out *output, cfg Config) {
 	out.Text = strings.TrimSpace(localText + "  " + text)
 	out.Tooltip = strings.Trim(localTooltip+"\n"+escapePango(strings.Join(rows, "\n")), "\n")
 	out.Class = highestClass(d.summary)
+}
+
+// countedStatus is the status a row is counted under. An interrupted owned run
+// that may still be at its prompt reads unknown in its row, and still counts as
+// stopped, as in the daemon's summary.
+func countedStatus(w watch.WindowState) string {
+	if w.IsOwnedRun() && w.OwnedStatus == "interrupted" {
+		return "stopped"
+	}
+	return w.Status
 }
 
 // Only the display copy feeds the widget's color and local counts.

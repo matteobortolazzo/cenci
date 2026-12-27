@@ -1738,7 +1738,9 @@ behavior, pinned by `reconcile_test.go`, `decide_test.go`, `capacity_test.go`,
   answering it, `cenci close <ticket>` and raising `dispatch.needInputThreshold`.
 - **A waiting owned Herdr run pauses pickups too (#1907).** It counts toward
   `StatusSummary.NeedInput` when its program or a helper reports `blocked`, or its linked,
-  current hook session needs input, and it takes no worker slot. A stale Core view removes
+  current hook session needs input, and it takes no worker slot. A hook wait can be
+  [false and last until the run exits](herdr-observation.md#order-of-hook-and-core-evidence)
+  (#2099). A stale Core view removes
   the row, so the pause lifts while Core is unreachable; only `herdr.stale` signals that.
   Its worktree is kept as `in use (implement run on #42; see cenci runs ls)` until a proven
   exit, which releases it even while the daemon still lists the finished terminal's row. See
