@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/closecmd"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc/windowproctest"
@@ -984,4 +988,550 @@ type socketLogKiller struct{ log *[]string }
 func (k *socketLogKiller) KillWindow(socket, target string) error {
 	*k.log = append(*k.log, fmt.Sprintf("kill-window socket=%q target=%s", socket, target))
 	return nil
+}
+
+// -- Herdr runs (#1744) --------------------------------------------------------
+
+const (
+	herdrRepo   = "acme/widgets"
+	herdrName   = "42-refine"
+	herdrHandle = "0123456789abcdef"
+)
+
+// fakeRunStore records what CloseRuns asked of the run store.
+type fakeRunStore struct {
+	set     refinerun.CloseSet
+	planErr error
+	queries []refinerun.CloseQuery
+	closed  []string
+	// bounded says every Close got a context with a deadline.
+	bounded bool
+}
+
+func (f *fakeRunStore) ClosePlan(_ context.Context, q refinerun.CloseQuery) (refinerun.CloseSet, error) {
+	f.queries = append(f.queries, q)
+	return f.set, f.planErr
+}
+
+// Close asks the guard as the store does, so closed records only runs that are
+// stopped.
+func (f *fakeRunStore) Close(ctx context.Context, handle string, guard refinerun.Guard) refinerun.CloseResult {
+	if guard != nil {
+		if held := guard(); held != nil {
+			return *held
+		}
+	}
+	f.closed = append(f.closed, handle)
+	_, f.bounded = ctx.Deadline()
+	return refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "stopped", Ended: true, Listed: true}
+}
+
+func plannedRun(name, address, handle string, res refinerun.CloseResult) refinerun.CloseRun {
+	return refinerun.CloseRun{Handle: handle, Repo: herdrRepo, Number: 42, Workflow: "refine", Subject: refinerun.SubjectIssue,
+		Name: name, Address: address, CloseResult: res}
+}
+
+func verifiedRun() refinerun.CloseRun {
+	return plannedRun(herdrName, "t1a", herdrHandle, refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "verified"})
+}
+
+func storeWith(runs ...refinerun.CloseRun) *fakeRunStore {
+	return &fakeRunStore{set: refinerun.CloseSet{Runs: runs}}
+}
+
+func ownedRow(name, address, status string) watch.WindowState {
+	return watch.WindowState{WindowName: name, HerdrTerminal: address, Owned: watch.OwnedHerdr, OwnedStatus: status, RepoKey: herdr.RepoKey(herdrRepo)}
+}
+
+func runOpts(store *fakeRunStore, rows ...watch.WindowState) closecmd.RunOpts {
+	return closecmd.RunOpts{
+		Target:       "42",
+		Repo:         herdrRepo,
+		ReadSnapshot: fakeReadSnapshot(&watch.StateSnapshot{Windows: rows}, nil),
+		Store:        store,
+	}
+}
+
+func closeRuns(t *testing.T, opts closecmd.RunOpts) []closecmd.RunDecision {
+	t.Helper()
+	got, err := closecmd.CloseRuns(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("CloseRuns: %v", err)
+	}
+	return got
+}
+
+func requireOne(t *testing.T, got []closecmd.RunDecision, outcome refinerun.CloseOutcome, forceable bool) closecmd.RunDecision {
+	t.Helper()
+	if len(got) != 1 || got[0].Outcome != outcome || got[0].Forceable != forceable || got[0].Reason == "" {
+		t.Fatalf("decisions = %+v, want one %s with a reason, forceable %v", got, outcome, forceable)
+	}
+	return got[0]
+}
+
+// Every owned status is kept or closed without --force, and every one is closed
+// with it (P140).
+func TestCloseRuns_OwnedStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+		noRow  bool
+		closed bool
+	}{
+		{name: "turn complete is closed", status: "turn complete", closed: true},
+		{name: "workflow complete is closed", status: "workflow complete", closed: true},
+		{name: "interrupted is closed", status: "interrupted", closed: true},
+		{name: "failed is closed", status: "failed", closed: true},
+		{name: "working, background tasks included, is kept", status: "working"},
+		{name: "waiting for input is kept", status: "waiting for input"},
+		{name: "escalated is kept", status: "escalated"},
+		{name: "unknown is kept", status: "unknown"},
+		{name: "an empty status is kept", status: ""},
+		{name: "an unrecognized status is kept", status: "resting"},
+		{name: "a run with no published row is kept", noRow: true},
+	} {
+		for _, force := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, force=%v", tc.name, force), func(t *testing.T) {
+				store := storeWith(verifiedRun())
+				var rows []watch.WindowState
+				if !tc.noRow {
+					rows = append(rows, ownedRow(herdrName, "t1a", tc.status))
+				}
+				opts := runOpts(store, rows...)
+				opts.Force = force
+
+				got := closeRuns(t, opts)
+
+				if tc.closed || force {
+					requireOne(t, got, refinerun.CloseClosed, false)
+					if !slices.Equal(store.closed, []string{herdrHandle}) {
+						t.Errorf("Close calls = %v, want the run's handle", store.closed)
+					}
+					return
+				}
+				requireOne(t, got, refinerun.CloseRetained, true)
+				if len(store.closed) != 0 {
+					t.Errorf("Close calls = %v, want none", store.closed)
+				}
+			})
+		}
+	}
+}
+
+// A row for another terminal says nothing about the run.
+func TestCloseRuns_RowOfAnotherTerminalIsNoRow(t *testing.T) {
+	for _, row := range []watch.WindowState{
+		ownedRow(herdrName, "t2b", "turn complete"),
+		ownedRow("42-implement", "t1a", "turn complete"),
+		{WindowName: herdrName, HerdrTerminal: "t1a", Owned: "other", OwnedStatus: "turn complete"},
+	} {
+		store := storeWith(verifiedRun())
+		got := closeRuns(t, runOpts(store, row))
+		if len(store.closed) != 0 || len(got) == 0 || got[0].Outcome != refinerun.CloseRetained {
+			t.Errorf("row %+v: decisions = %+v, Close calls = %v, want the run retained", row, got, store.closed)
+		}
+	}
+}
+
+func TestCloseRuns_SnapshotFailureStopsNothing(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		store := storeWith(verifiedRun())
+		opts := runOpts(store)
+		opts.Force = force
+		opts.ReadSnapshot = fakeReadSnapshot(nil, errors.New("dial failed"))
+
+		got, err := closecmd.CloseRuns(context.Background(), opts)
+
+		if !errors.Is(err, closecmd.ErrNoSnapshot) || len(got) != 0 || len(store.closed) != 0 {
+			t.Errorf("force=%v: decisions = %+v, err = %v, Close calls = %v, want ErrNoSnapshot and nothing", force, got, err, store.closed)
+		}
+	}
+}
+
+// reads returns one snapshot per call, then fails.
+func reads(snaps ...*watch.StateSnapshot) func(string) (*watch.StateSnapshot, error) {
+	return func(string) (*watch.StateSnapshot, error) {
+		if len(snaps) == 0 {
+			return nil, errors.New("dial failed")
+		}
+		s := snaps[0]
+		snaps = snaps[1:]
+		return s, nil
+	}
+}
+
+// The status is read again before each stop, and once more by the store's
+// pre-kill guard, after its slow probes.
+func TestCloseRuns_RunThatTurnsBusyBetweenTwoSnapshotsIsKept(t *testing.T) {
+	second := plannedRun("42-implement", "t2b", "fedcba9876543210", verifiedRun().CloseResult)
+	store := storeWith(verifiedRun(), second)
+	snap := func(status string) *watch.StateSnapshot {
+		return &watch.StateSnapshot{Windows: []watch.WindowState{ownedRow(herdrName, "t1a", "turn complete"), ownedRow("42-implement", "t2b", status)}}
+	}
+	opts := runOpts(store)
+	opts.ReadSnapshot = reads(snap("turn complete"), snap("turn complete"), snap("turn complete"), snap("working"))
+
+	got := closeRuns(t, opts)
+
+	if len(got) != 2 || got[0].Outcome != refinerun.CloseClosed || got[1].Outcome != refinerun.CloseRetained {
+		t.Errorf("decisions = %+v, want closed then retained", got)
+	}
+	if !slices.Equal(store.closed, []string{herdrHandle}) {
+		t.Errorf("Close calls = %v, want only the first run", store.closed)
+	}
+}
+
+func TestCloseRuns_GuardDuringTheStoresProbesKeepsTheRun(t *testing.T) {
+	snap := func(status string) *watch.StateSnapshot {
+		return &watch.StateSnapshot{Windows: []watch.WindowState{ownedRow(herdrName, "t1a", status)}}
+	}
+	for _, tc := range []struct {
+		name      string
+		last      []*watch.StateSnapshot
+		supervise bool
+		outcome   refinerun.CloseOutcome
+		forceable bool
+	}{
+		{"the run turns busy", []*watch.StateSnapshot{snap("working")}, false, refinerun.CloseRetained, true},
+		{"a supervisor arms", []*watch.StateSnapshot{snap("turn complete")}, true, refinerun.CloseRetained, true},
+		{"the daemon cannot be read", nil, false, refinerun.CloseUnverified, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeWith(verifiedRun())
+			opts := runOpts(store)
+			opts.ReadSnapshot = reads(append([]*watch.StateSnapshot{snap("turn complete"), snap("turn complete")}, tc.last...)...)
+			calls := 0
+			opts.Babysit = func(refinerun.CloseRun) (bool, string, error) {
+				calls++
+				return tc.supervise && calls > 1, "babysit supervising PR #790, CI not green", nil
+			}
+
+			got, _ := closecmd.CloseRuns(context.Background(), opts)
+
+			requireOne(t, got, tc.outcome, tc.forceable)
+			if len(store.closed) != 0 {
+				t.Errorf("stopped = %v, want none", store.closed)
+			}
+		})
+	}
+}
+
+func TestCloseRuns_SnapshotFailureRightBeforeAStopKeepsTheRun(t *testing.T) {
+	store := storeWith(verifiedRun())
+	opts := runOpts(store)
+	opts.Force = true
+	opts.ReadSnapshot = reads(&watch.StateSnapshot{})
+
+	got, err := closecmd.CloseRuns(context.Background(), opts)
+
+	requireOne(t, got, refinerun.CloseUnverified, false)
+	if err == nil || !strings.Contains(err.Error(), "dial failed") || strings.Contains(got[0].Reason, "dial failed") {
+		t.Errorf("err = %v, reason = %q, want the cause in the error alone", err, got[0].Reason)
+	}
+	if len(store.closed) != 0 {
+		t.Errorf("Close calls = %v, want none", store.closed)
+	}
+}
+
+func TestCloseRuns_BabysitGuard(t *testing.T) {
+	const reason = "babysit supervising PR #790, CI not green"
+	for _, tc := range []struct {
+		name    string
+		blocked bool
+		err     error
+		outcome refinerun.CloseOutcome
+	}{
+		{"a supervisor keeps the run", true, nil, refinerun.CloseRetained},
+		{"an unreadable state is unverified", false, errors.New("reading /home/x/state: denied"), refinerun.CloseUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, force := range []bool{false, true} {
+				store := storeWith(verifiedRun())
+				opts := runOpts(store, ownedRow(herdrName, "t1a", "turn complete"))
+				opts.Force = force
+				opts.Babysit = func(refinerun.CloseRun) (bool, string, error) {
+					if tc.blocked {
+						return true, reason, tc.err
+					}
+					return false, "", tc.err
+				}
+
+				got := closeRuns(t, opts)
+
+				if force {
+					requireOne(t, got, refinerun.CloseClosed, false)
+					continue
+				}
+				d := requireOne(t, got, tc.outcome, true)
+				if strings.Contains(d.Reason, "/") {
+					t.Errorf("reason %q carries a path", d.Reason)
+				}
+				if tc.err != nil && !strings.Contains(d.Reason, "cenci babysit list") {
+					t.Errorf("reason %q does not name the command that shows the state", d.Reason)
+				}
+				if len(store.closed) != 0 {
+					t.Errorf("Close calls = %v, want none", store.closed)
+				}
+			}
+		})
+	}
+}
+
+// babysitState writes one supervisor state file into a fresh state directory.
+func babysitState(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "abc123-42.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// armed is a supervisor that is live without a process: arming, just written.
+func armed(repo, pr string) string {
+	return fmt.Sprintf(`{"schemaVersion":2,"pr":%q,"repo":%q,"status":"arming","pid":0,"updatedAt":%q}`, pr, repo, time.Now().UTC().Format(time.RFC3339Nano))
+}
+
+func TestBabysitHold(t *testing.T) {
+	prRun := verifiedRun()
+	prRun.Workflow, prRun.Subject = "ci-repair", refinerun.SubjectPR
+	for _, tc := range []struct {
+		name    string
+		run     refinerun.CloseRun
+		state   string
+		blocked bool
+		wantErr bool
+	}{
+		{name: "a pull request run under its own supervisor", run: prRun, state: armed("Acme/Widgets", "42"), blocked: true},
+		{name: "a supervisor of another repository", run: prRun, state: armed("acme/gadgets", "42")},
+		{name: "a supervisor of another pull request", run: prRun, state: armed(herdrRepo, "43")},
+		{name: "a stopped supervisor", run: prRun, state: `{"pr":"42","repo":"acme/widgets","status":"stopped"}`},
+		{name: "an unreadable state", run: prRun, state: `{`, wantErr: true},
+		{name: "an issue run a supervised pull request closes", run: verifiedRun(), blocked: true,
+			state: `{"schemaVersion":1,"pr":"790","repo":"o/r","closingIssues":[42],"ciStatus":"pending","status":"needs-input"}`},
+		{name: "an issue run no pull request closes", run: verifiedRun(), state: armed(herdrRepo, "42")},
+		{name: "an issue run with an unreadable state", run: verifiedRun(), state: `{`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocked, reason, err := closecmd.BabysitHold(babysitState(t, tc.state))(tc.run)
+			if blocked != tc.blocked || (err != nil) != tc.wantErr || (blocked && reason == "") {
+				t.Errorf("= %v, %q, %v; want blocked %v, error %v", blocked, reason, err, tc.blocked, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Outside a repository nothing is stopped, not even with --force, and the handle
+// is kept for the report.
+func TestCloseRuns_OutsideARepositoryStopsNothing(t *testing.T) {
+	gone := plannedRun("42-implement", "t2b", "fedcba9876543210", refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "ended", Ended: true})
+	unverified := plannedRun("42-ci-repair", "t3c", "1111111111111111", refinerun.CloseResult{Outcome: refinerun.CloseUnverified, Reason: "unreachable"})
+	store := storeWith(verifiedRun(), gone, unverified)
+	opts := runOpts(store, ownedRow("42-babysit-review", "t9", "turn complete"))
+	opts.Repo, opts.Force = "", true
+
+	got := closeRuns(t, opts)
+
+	if len(got) != 3 || len(store.closed) != 0 {
+		t.Fatalf("decisions = %+v, Close calls = %v, want two runs, one unrecorded row and no stop", got, store.closed)
+	}
+	if d := got[2]; d.Outcome != refinerun.CloseUnverified || d.Name != "42-babysit-review" || d.Address != "t9" || d.Handle != "" {
+		t.Errorf("unrecorded row = %+v, want it unverified with no handle", d)
+	}
+	for _, d := range got[:2] {
+		if d.Outcome != refinerun.CloseRetained || d.Forceable || d.Handle == "" {
+			t.Errorf("decision = %+v, want retained with its handle and no --force", d)
+		}
+	}
+	if want := []refinerun.CloseQuery{{Number: 42}}; !slices.Equal(store.queries, want) {
+		t.Errorf("queries = %+v, want %+v", store.queries, want)
+	}
+}
+
+// Outside a repository no key can be named, so an unreadable record may be the
+// run asked for: it is reported as unverified, beside any run that does match.
+// Every decision says the store is unreadable, because no handle can be stopped.
+func TestCloseRuns_OutsideARepositoryReportsAnUnreadableStore(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		target  string
+		runs    []refinerun.CloseRun
+		unknown int
+	}{
+		{"no run matches", "42", nil, 1},
+		{"a run matches", "42", []refinerun.CloseRun{verifiedRun()}, 1},
+		{"a terminal name", herdrName, nil, 1},
+		{"a target no run name can be", "add-dark-mode", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeWith(tc.runs...)
+			store.set.Unreadable = true
+			opts := runOpts(store)
+			opts.Repo, opts.Force, opts.Target = "", true, tc.target
+
+			got := closeRuns(t, opts)
+
+			if len(got) != len(tc.runs)+tc.unknown || len(store.closed) != 0 {
+				t.Fatalf("decisions = %+v, Close calls = %v, want every run and the unreadable record, and no stop", got, store.closed)
+			}
+			for _, d := range got {
+				if !d.StoreUnreadable {
+					t.Errorf("decision = %+v, want the store marked unreadable", d)
+				}
+			}
+			if tc.unknown == 0 {
+				return
+			}
+			d := got[len(got)-1]
+			if d.Outcome != refinerun.CloseUnverified || d.Forceable || d.Name != "" || d.Handle != "" || d.Reason == "" || strings.Contains(d.Reason, "/") {
+				t.Errorf("decision = %+v, want an unverified one with no identity and a path-free reason", d)
+			}
+		})
+	}
+}
+
+func TestCloseRuns_EndedRuns(t *testing.T) {
+	listed := plannedRun(herdrName, "t1a", herdrHandle, refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "had ended", Ended: true, Listed: true})
+	gone := plannedRun("42-implement", "t2b", "fedcba9876543210", refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "had ended", Ended: true})
+	for _, repo := range []string{herdrRepo, ""} {
+		legacy := plannedRun("42-ci-repair", "t3c", "", refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "had ended", Ended: true, MayBeListed: true})
+		store := storeWith(listed, gone, legacy)
+		opts := runOpts(store)
+		opts.Repo = repo
+
+		got := closeRuns(t, opts)
+
+		if len(got) != 2 || got[0].CloseRun != listed || got[1].CloseRun != legacy || len(store.closed) != 0 {
+			t.Errorf("repo %q: decisions = %+v, Close calls = %v, want the listed and may-be-listed runs and no stop", repo, got, store.closed)
+		}
+	}
+}
+
+// The store's own refusals are not something --force overrides.
+func TestCloseRuns_ForceNeverStopsAnUnverifiedOrRetainedRun(t *testing.T) {
+	shell := plannedRun(herdrName, "t1a", herdrHandle, refinerun.CloseResult{Outcome: refinerun.CloseRetained, Reason: "kept shell", KeptShell: true})
+	unverified := plannedRun("42-implement", "t2b", "fedcba9876543210", refinerun.CloseResult{Outcome: refinerun.CloseUnverified, Reason: "unreachable"})
+	store := storeWith(shell, unverified)
+	opts := runOpts(store)
+	opts.Force = true
+
+	got := closeRuns(t, opts)
+
+	want := []closecmd.RunDecision{{CloseRun: shell}, {CloseRun: unverified}}
+	if !slices.Equal(got, want) || len(store.closed) != 0 {
+		t.Errorf("decisions = %+v, Close calls = %v, want the plan as it is", got, store.closed)
+	}
+}
+
+func TestCloseRuns_DryRunAppliesTheGuardsAndStopsNothing(t *testing.T) {
+	busy := plannedRun("42-implement", "t2b", "fedcba9876543210", verifiedRun().CloseResult)
+	store := storeWith(verifiedRun(), busy)
+	opts := runOpts(store, ownedRow(herdrName, "t1a", "turn complete"), ownedRow("42-implement", "t2b", "working"))
+	opts.DryRun = true
+
+	got := closeRuns(t, opts)
+
+	if len(got) != 2 || got[0].Outcome != refinerun.CloseClosed || got[1].Outcome != refinerun.CloseRetained || len(store.closed) != 0 {
+		t.Errorf("decisions = %+v, Close calls = %v, want closed and retained and no stop", got, store.closed)
+	}
+}
+
+func TestCloseRuns_EachStopIsBounded(t *testing.T) {
+	store := storeWith(verifiedRun())
+	opts := runOpts(store, ownedRow(herdrName, "t1a", "turn complete"))
+	opts.Timeout = time.Minute
+
+	closeRuns(t, opts)
+
+	if !store.bounded {
+		t.Error("Close got a context with no deadline")
+	}
+}
+
+// A published owned run of this repository with no record is reported. Only a row
+// an unreadable record of the target may hold is left to that record's line.
+func TestCloseRuns_PublishedRowWithNoRecord(t *testing.T) {
+	row := ownedRow(herdrName, "t9", "turn complete")
+	otherRepo := ownedRow("42-implement", "t3", "turn complete")
+	otherRepo.RepoKey = herdr.RepoKey("acme/gadgets")
+	rows := []watch.WindowState{row, otherRepo, ownedRow("420-refine", "t4", "turn complete"),
+		{WindowName: "42-refine", PaneID: "%1", Status: "done"}}
+
+	t.Run("reported as unverified with no handle", func(t *testing.T) {
+		store := storeWith()
+		opts := runOpts(store, rows...)
+		opts.Force = true
+		d := requireOne(t, closeRuns(t, opts), refinerun.CloseUnverified, false)
+		if d.Name != herdrName || d.Address != "t9" || d.Handle != "" || len(store.closed) != 0 {
+			t.Errorf("decision = %+v, Close calls = %v", d, store.closed)
+		}
+	})
+	t.Run("matched by exact name", func(t *testing.T) {
+		opts := runOpts(storeWith(), rows...)
+		opts.Target = herdrName
+		requireOne(t, closeRuns(t, opts), refinerun.CloseUnverified, false)
+		if want := []refinerun.CloseQuery{{Repo: herdrRepo, Name: herdrName}}; !slices.Equal(opts.Store.(*fakeRunStore).queries, want) {
+			t.Errorf("queries = %+v, want %+v", opts.Store.(*fakeRunStore).queries, want)
+		}
+	})
+	t.Run("reported beside an unreadable record of another key", func(t *testing.T) {
+		store := storeWith()
+		store.set.Unreadable = true
+		requireOne(t, closeRuns(t, runOpts(store, rows...)), refinerun.CloseUnverified, false)
+	})
+	t.Run("left to the unreadable record that may hold it", func(t *testing.T) {
+		unread := plannedRun(herdrName, "", "", refinerun.CloseResult{Outcome: refinerun.CloseUnverified, Reason: "corrupt"})
+		store := storeWith(unread)
+		store.set.Unreadable = true
+		covered := []watch.WindowState{row, ownedRow(herdrName+"-1a2b3c4d", "t8", "turn complete"), ownedRow("42-implement", "t2b", "turn complete")}
+
+		got := closeRuns(t, runOpts(store, covered...))
+
+		if len(got) != 2 || got[0].CloseRun != unread || got[1].Name != "42-implement" {
+			t.Errorf("decisions = %+v, want the unreadable record and the other key's row", got)
+		}
+	})
+}
+
+func TestCloseRuns_NoTargetAsksNothing(t *testing.T) {
+	store := storeWith(verifiedRun())
+	opts := runOpts(store)
+	opts.Target = ""
+	if got := closeRuns(t, opts); len(got) != 0 || len(store.queries) != 0 {
+		t.Errorf("decisions = %+v, queries = %+v, want none", got, store.queries)
+	}
+}
+
+func TestCloseRuns_StoreErrorIsReturned(t *testing.T) {
+	store := storeWith()
+	store.planErr = refinerun.ErrUntrustedStore
+	if _, err := closecmd.CloseRuns(context.Background(), runOpts(store)); !errors.Is(err, refinerun.ErrUntrustedStore) {
+		t.Errorf("err = %v, want the store's typed error", err)
+	}
+}
+
+// A published owned run has no pane: it is CloseRuns' to report, not a window.
+// Only the exact owned value is left out, so any other row without a pane still
+// gets the diagnostic.
+func TestRun_LeavesOnlyOwnedHerdrRowsToCloseRuns(t *testing.T) {
+	for _, tc := range []struct {
+		owned   string
+		wantErr bool
+	}{{watch.OwnedHerdr, false}, {"other", true}, {"", true}} {
+		snap := &watch.StateSnapshot{Windows: []watch.WindowState{{WindowName: herdrName, Owned: tc.owned, HerdrTerminal: "t1a"}}}
+		killer := &fakeKiller{}
+
+		got, err := closecmd.Run(closecmd.Opts{Target: "42", Force: true, ReadSnapshot: fakeReadSnapshot(snap, nil), Killer: killer})
+
+		if (err != nil) != tc.wantErr || len(got) != 0 || len(killer.killed) != 0 {
+			t.Errorf("owned %q: decisions = %+v, err = %v, killed = %v", tc.owned, got, err, killer.killed)
+		}
+	}
+}
+
+func TestRun_SnapshotFailureIsErrNoSnapshot(t *testing.T) {
+	_, err := closecmd.Run(closecmd.Opts{Target: "42", ReadSnapshot: fakeReadSnapshot(nil, errors.New("dial failed")), Killer: &fakeKiller{}})
+	if !errors.Is(err, closecmd.ErrNoSnapshot) {
+		t.Errorf("err = %v, want ErrNoSnapshot", err)
+	}
 }

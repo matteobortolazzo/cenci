@@ -61,6 +61,8 @@ const (
 	reasonStopRunChanged       = "the run's Herdr terminal or its process no longer matches what was verified, so nothing was stopped"
 	reasonStopStale            = "the last check of the run took too long, so nothing was stopped; try again"
 	ReasonStopNotIdle          = "the run's Herdr terminal does not report done or idle, so nothing was stopped"
+	ReasonStopBusy             = "the run's Herdr terminal reports working or waiting for input, so nothing was stopped"
+	reasonStopHeld             = "the caller's last check held the run, so nothing was stopped"
 )
 
 // maxObservationAge caps how old Stop's final Core observation may be when the
@@ -120,16 +122,37 @@ const maxObservationAge = 500 * time.Millisecond
 // cleaned up is nothing to signal and counts as stopped. Errors from the seams are
 // never shown: every reason is fixed.
 func (s *Store) Stop(ctx context.Context, handle string) (StopResult, error) {
-	return s.stop(ctx, handle, false)
+	return s.stop(ctx, handle, nil, nil)
 }
 
 // StopIdle is Stop for an unattended caller: the final Core observation must
 // also report the terminal done or idle, so a resumed program is not killed.
 func (s *Store) StopIdle(ctx context.Context, handle string) (StopResult, error) {
-	return s.stop(ctx, handle, true)
+	return s.stop(ctx, handle, refuseNotIdle, nil)
 }
 
-func (s *Store) stop(ctx context.Context, handle string, idleOnly bool) (StopResult, error) {
+// refuseNotIdle is StopIdle's check of the final Core observation.
+func refuseNotIdle(term herdr.Terminal) string {
+	if !term.Idle() {
+		return ReasonStopNotIdle
+	}
+	return ""
+}
+
+// refuseBusy is Close's check of the final Core observation. It is weaker than
+// refuseNotIdle, because a finished run can report an error or nothing at all.
+func refuseBusy(term herdr.Terminal) string {
+	if term.Busy() {
+		return ReasonStopBusy
+	}
+	return ""
+}
+
+// stop is Stop with two optional checks, each skipped when nil. refuse judges the
+// final Core observation of the verified terminal; a reason it returns stops
+// nothing. allow is asked after the classifier's slow probes and before that
+// observation, so maxObservationAge still holds; false stops nothing.
+func (s *Store) stop(ctx context.Context, handle string, refuse func(herdr.Terminal) string, allow func() bool) (StopResult, error) {
 	nr, err := s.resolveHandle(handle)
 	if err != nil {
 		outcome := OutcomeUnknown
@@ -168,12 +191,16 @@ func (s *Store) stop(ctx context.Context, handle string, idleOnly bool) (StopRes
 		return refused(reason), nil
 	}
 
+	if allow != nil && !allow() {
+		return refused(reasonStopHeld), nil
+	}
+
 	// The classifier reads Core first and the launch processes last (a container
 	// probe that can take long), so its Core answer may be stale by now: read the
 	// terminal and its process again on the same endpoint, with the lock released.
 	// The clock is read first, so a slow read counts toward the observation's age.
 	observed := s.seams.Now()
-	if reason := s.stillVerified(ctx, socket, rec, idleOnly); reason != "" {
+	if reason := s.stillVerified(ctx, socket, rec, refuse); reason != "" {
 		return StopResult{Outcome: OutcomeUnknown, Reason: reason}, nil
 	}
 
@@ -213,9 +240,9 @@ func (s *Store) stop(ctx context.Context, handle string, idleOnly bool) (StopRes
 // identity (herdr.Match, with the Core instance the host process reads now), and
 // the recorded terminal process is not gone and has its recorded start. It
 // returns "" when all hold, reasonTerminalUnreadable when Core could not be read
-// and reasonStopRunChanged for everything else. With idleOnly, a verified
-// terminal that is not Idle returns ReasonStopNotIdle.
-func (s *Store) stillVerified(ctx context.Context, socket string, rec Record, idleOnly bool) string {
+// and reasonStopRunChanged for everything else. A verified terminal is then
+// judged by refuse, when not nil, whose reason is returned as it is.
+func (s *Store) stillVerified(ctx context.Context, socket string, rec Record, refuse func(herdr.Terminal) string) string {
 	term, res := s.seams.TerminalAt(ctx, socket, rec.Address)
 	switch res {
 	case herdr.Present:
@@ -230,8 +257,8 @@ func (s *Store) stillVerified(ctx context.Context, socket string, rec Record, id
 	if herdr.Match(ident, term, host.Instance) != herdr.VerifyVerified || host.Gone || host.Start != ev.start {
 		return reasonStopRunChanged
 	}
-	if idleOnly && !term.Idle() {
-		return ReasonStopNotIdle
+	if refuse != nil {
+		return refuse(term)
 	}
 	return ""
 }

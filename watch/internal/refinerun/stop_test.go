@@ -360,11 +360,11 @@ func TestStop_RefusesARunWhoseEvidenceNoLongerMatches(t *testing.T) {
 	}{
 		{"terminal replaced: another name", modified(healthyWorld(), func(w *world) { w.term.Name = "7-refine" }), OutcomeUnknown, ""},
 		{"terminal replaced: another created_ms", modified(healthyWorld(), func(w *world) { w.term.CreatedMs++ }), OutcomeUnknown, ""},
-		{"changed terminal pid", modified(healthyWorld(), func(w *world) { w.term.Pid++ }), OutcomeUnknown, reasonUnverified},
+		{"changed terminal pid", modified(healthyWorld(), func(w *world) { w.term.Pid++ }), OutcomeUnknown, reasonOtherProcess},
 		{"changed process start time", modified(healthyWorld(), func(w *world) { w.host.Start = "9001@" + testBootID }), OutcomeUnknown, reasonProcessChanged},
 		{"another Core instance", modified(healthyWorld(), func(w *world) { w.host.Instance = otherInstance }), OutcomeUnknown, reasonUnverified},
 		{"finished terminal, exit not proven", modified(healthyWorld(), func(w *world) { w.term.State = "finished" }), OutcomeUnknown, "the run's Herdr terminal finished but its exit cannot be proven"},
-		{"exited: terminal finished, no process left", modified(healthyWorld(), func(w *world) { w.term.State, w.envGone, w.procs = "finished", true, 0 }), OutcomeRefused, ""},
+		{"exited: terminal finished, no process left", finishedWorld(), OutcomeRefused, ""},
 		{"Core unreachable", modified(healthyWorld(), func(w *world) { w.core = herdr.Unreachable }), OutcomeUnknown, reasonTerminalUnreadable},
 		{"no process carries the launch ID", modified(healthyWorld(), func(w *world) { w.procs = 0 }), OutcomeUnknown, ""},
 		{"launch processes unreadable", modified(healthyWorld(), func(w *world) { w.procs = 0; w.procsErr = errUnreadable; w.running = []string{testContainer} }), OutcomeUnknown, ""},

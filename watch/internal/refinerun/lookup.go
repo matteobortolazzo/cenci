@@ -301,11 +301,30 @@ const (
 	// reasonKeptShell is a kept shell or a sandboxed run that is still starting;
 	// the probes cannot tell them apart.
 	reasonKeptShell = "the run's Herdr terminal matches but no process carries its launch ID"
+	// reasonOtherProcess is a live terminal at the run's address under another
+	// pid than the recorded one: a kept shell.
+	reasonOtherProcess = "the run's Herdr terminal is live with another process than the recorded one"
 	// reasonFinishedUnproven and reasonFinishedProcs are the two Unknowns about
 	// the run's own finished terminal (Result.FinishedUnproven).
 	reasonFinishedUnproven = "the run's Herdr terminal finished but its exit cannot be proven"
 	reasonFinishedProcs    = "the terminal finished but launch processes may remain"
+	// reasonFinishedExited is the Exited of the run's own finished terminal
+	// (Result.EndedListed).
+	reasonFinishedExited = "the terminal program finished and all launch processes are gone"
 )
+
+// KeptShell reports an Unknown about a live terminal at the run's own address
+// that is not running the run: another process, or the recorded one with no
+// process carrying the launch ID (a sandboxed run still starting reads the same).
+func (r Result) KeptShell() bool {
+	return r.State == Unknown && (r.Reason == reasonKeptShell || r.Reason == reasonOtherProcess)
+}
+
+// EndedListed reports a proven exit whose terminal Core still lists as
+// finished, so a caller can name the command that removes it.
+func (r Result) EndedListed() bool {
+	return r.State == Exited && r.Reason == reasonFinishedExited
+}
 
 // FinishedUnproven reports an Unknown about the run's own terminal, which Core
 // still lists as finished, so a caller can name the command that removes it.
@@ -372,11 +391,13 @@ func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string
 			return Unknown, reasonFinishedUnproven
 		}
 		if s.launchProcs(ctx, rec) == no {
-			return Exited, "the terminal program finished and all launch processes are gone"
+			return Exited, reasonFinishedExited
 		}
 		return Unknown, reasonFinishedProcs
 	case res == herdr.Present && ev.empty():
 		return Unknown, reasonNoEvidence
+	case res == herdr.Present && term.State == "live" && term.Address == rec.Address && term.Pid > 0 && term.Pid != ev.pid:
+		return Unknown, reasonOtherProcess
 	case seen != herdr.VerifyVerified:
 		return Unknown, reasonUnverified
 	case host.Gone || host.Start != ev.start:

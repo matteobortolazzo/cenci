@@ -201,7 +201,8 @@ resyncs, although it cannot be verified again.
 `Bind` reports `restarted`. The daemon marks the run `keptShell`, publishes no row
 and hides the dead hook session, even after that shell ends or the record is
 replaced, while the tab is there. It means finished work, never permission to
-reclaim: a process of the launch may survive in its container. #1744 owns closing it.
+reclaim: a process of the launch may survive in its container. Nothing closes it:
+`cenci close` reports it as `retained` and names its address.
 
 **Display** (#1908, `internal/frontend/status`). Each owned run is shown once:
 
@@ -247,7 +248,7 @@ exited ([After a proven exit](#degraded-cases-and-recovery)).
 | Stale view | `herdr.stale` is true and owned rows are gone. `owned_incomplete` does not report it | the run stops counting | kept | automatic: Watch resubscribes and verifies again |
 | Lost Core connection or Core restart | the same as a stale view while it lasts; with Core unreachable, `cenci runs ls` says `unknown` | the run stops counting | kept | automatic once Core answers; retries back off from one to 30 seconds |
 | `reverify` (a new epoch: reconnect, five minute resync, changed peer set) | a published row stays unchanged until the new check is applied; a run with no row gets none before then | a held waiting row keeps counting | kept | automatic; if the whole check fails, the row is removed and the check retried |
-| `restarted` (Core reopened the tab with another process) | no row; the run's hook session is hidden too | not counted | kept while Core lists the terminal | remove the terminal from Core with no process of the launch left (#1744 owns closing it) |
+| `restarted` (Core reopened the tab with another process) | no row; the run's hook session is hidden too | not counted | kept while Core lists the terminal | remove the terminal from Core by hand, with no process of the launch left (`cenci close` only reports it) |
 | `replaced` (the address names another terminal) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
 | `removed` (no terminal at the address) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
 | Missed event (a sequence gap) | the old status until the gap shows; then the view goes stale and rows are gone until the new subscription is verified | the lost change is not counted, and other waiting runs stop counting, until then | kept | automatic: a later event or Core's heartbeat (about 15 seconds on a quiet stream) exposes the gap |

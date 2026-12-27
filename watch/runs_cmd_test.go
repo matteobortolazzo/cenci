@@ -228,7 +228,12 @@ func (f *runsFixture) command(env []string, args ...string) *exec.Cmd {
 // cenci runs the built binary under the fixture's environment; env entries win.
 func (f *runsFixture) cenci(env []string, args ...string) cliResult {
 	f.t.Helper()
-	cmd := f.command(env, args...)
+	return f.result(f.command(env, args...))
+}
+
+// result runs cmd and returns its output and exit code.
+func (f *runsFixture) result(cmd *exec.Cmd) cliResult {
+	f.t.Helper()
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()

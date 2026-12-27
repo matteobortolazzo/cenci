@@ -164,7 +164,7 @@ Commands:
                                      print the repo's sizing.generatedPaths as committed at the remote-confirmed default-branch tip (status ok|absent|malformed|unconfirmed|unreadable; only ok carries globs)
   planning eligibility <id> --authorization KIND --plan-file .plans/NAME --json
                                      print the read-only eligibility verdict for one saved plan or resume candidate (decision, reasons, summary); writes nothing
-  close                              close a finished/idle agent window
+  close                              close a finished/idle agent window or Herdr run
   pipeline                           drive the implement pipeline's stage state machine (prepare|plan|await-input|execute|review|finalize) plus mechanics verbs (label|worktree|worktree-cleanup|artifact|plan-check|followup)
   sandbox                            manage the sandbox container (build|build-base|prune|update-agent|update-plugins|reseed-creds|reap-orphans|ls|stop)
   worktrees ls                       list this repo's .worktrees/* worktrees with verdict, reason and size, changing nothing

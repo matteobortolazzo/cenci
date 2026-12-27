@@ -393,6 +393,19 @@ pending-close, and the daemon closes it itself the moment it observes that sessi
 end — no second `cenci close` invocation (from lazyboards or anything else) is
 required.
 
+The same hook covers the ticket's Herdr runs, found in the launch records of the
+repository `cenci close` runs in. It stops a verified run that is `turn
+complete`, `workflow complete`, `interrupted` or `failed` and under no babysit
+supervisor, and prints `closed` once the exit is proven. Every other matching run
+is printed as `retained` or `unverified` with what to do about it, and the hook
+then exits `1`. Unlike a busy tmux window, a busy Herdr run is not retried yet.
+When git cannot read the checkout's GitHub `origin`, no Herdr run is stopped;
+matching runs are listed, and only one left open makes the hook exit `1`.
+`--force` overrides the status and babysit guards, never an identity check;
+`--dry-run` previews and exits `0`. cenci never removes a terminal from Herdr's
+list: the output names `herdr-core rm <address>` for one still listed. See
+[Herdr runs](../watch/README.md#herdr-runs).
+
 The `cleanup` hook only fires while a lazyboards instance is running. The daemon's
 window-cleanup pass is the backstop for when none is: every `-window-cleanup-interval`
 (default `2m`, `0` disables it) it closes the windows of tickets whose issue is closed or
@@ -465,8 +478,8 @@ by itself once CI passes or the supervisor stops. Caveats:
   arming child's own `gh pr view` fails, and the full contract are in
   [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
 
-When no window matches at all, `cenci close` produces no output and exits
-`0` — safe on cards that never had an agent, and quiet enough that lazyboards never
+When no window or Herdr run matches at all, `cenci close` produces no output and
+exits `0` — safe on cards that never had an agent, and quiet enough that lazyboards never
 surfaces a legitimate no-op as a spurious warning. A raw
 `tmux kill-window -t ={window}` still works but resolves bare names only within
 lazyboards' own tmux session; the

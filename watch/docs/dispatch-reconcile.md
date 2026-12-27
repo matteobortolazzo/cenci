@@ -1382,8 +1382,10 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
     name. This runs in **Reconcile housekeeping** above and before a launch, and logs
     `<prefix>: capacity: dropped the handoff mark of "<owner/repo>#<n>"; its run is gone`. Every
     other answer keeps the mark.
-  - A run with no entry and no mark (a person's `cenci run`, a babysit worker) is never closed.
-    Every other terminal close and all orphan cleanup belong to #1744.
+  - Dispatch never closes a run with no entry and no mark (a person's `cenci run`, a babysit
+    worker). `cenci close` stops finished runs on request
+    ([rules](herdr-run-identity.md)); it writes no ledger entry or mark, so a mark whose run
+    it stopped is dropped as above.
 - **Skip reasons added.** `worker already reserved`, `repo concurrency cap reached`,
   `branch writer active`, `capacity reserved for repairs` (#1714),
   `capacity ledger unreadable: <path>: <reason>`,
