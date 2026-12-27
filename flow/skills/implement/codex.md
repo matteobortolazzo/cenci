@@ -103,6 +103,9 @@ detached lane. Ignore Phase 1's Step D: `stopQuestions` is always `ticket` here,
 An exit-0 result with no usable `decision` makes the **Binding result**'s one `held` call before it stops.
 A binding `decision: held` stops the session: never call `--approve` or enter Phase 2, and
 the plan waits for `cenci dispatch approve <id>` or an attended launch.
+After a hold, the session never edits, re-plans or re-kinds the plan to obtain a
+different verdict: a held plan is released only by the owner, with
+`cenci dispatch approve <id>` or an attended launch of the plan file.
 A held pre-evaluation whose binding call returns the requested kind is followed by
 `held --hold-reason inconclusive` and takes the **Held outcome**. A `held` call
 that succeeds (exit 0, empty `errors[]`) returns no `decision` and takes the

@@ -1629,6 +1629,9 @@ if [[ -n "${PHASE1_CONTENT:-}" ]] \
     'is `<kind>` or `held`' 'is anything but `held`' \
     'Anything else records `held` with the hold reason `inconclusive`' 'Anything else records an autonomous kind'
   expect_rule "${VERDICT_1762}" "phase-1-plan.md ### Eligibility Verdict binding result" "${VERDICT_ROUTE}" "${ROUTE_FLIPS[@]}"
+  expect_rule "${VERDICT_1762}" "phase-1-plan.md ### Eligibility Verdict no second verdict" \
+    'After a hold, the session never edits, re-plans or re-kinds the plan to obtain a different verdict: a held plan is released only by the owner, with `cenci dispatch approve <id>` or an attended launch of the plan file.' \
+    'never edits, re-plans or re-kinds' 'may edit, re-plan or re-kind' 'released only by the owner' 'released by any session'
   pin_all "${VERDICT_1762}" "phase-1-plan.md ### Eligibility Verdict" \
     "${PREVIEW_CMD}" \
     'an exit 1 or 2, undecodable output, an unknown `decision`, a timeout, a killed or denied call or a missing binary.' \

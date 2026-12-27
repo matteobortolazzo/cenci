@@ -808,6 +808,8 @@ expect_rule 'A held pre-evaluation whose binding call returns the requested kind
 expect_rule 'An exit-0 result with no usable `decision` makes the **Binding result**'"'"'s one `held` call before it stops.' \
   'makes the' 'skips the'
 assert_lacks "${PLAN_ONLY}" 'deterministic approval backstops' "codex.md plan-only must drop the in-model backstops (#1762)"
+expect_rule 'After a hold, the session never edits, re-plans or re-kinds the plan to obtain a different verdict: a held plan is released only by the owner, with `cenci dispatch approve <id>` or an attended launch of the plan file.' \
+  'never edits, re-plans or re-kinds' 'may edit, re-plan or re-kind' 'released only by the owner' 'released by any session'
 
 echo "implement-codex-resume-contract.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]
