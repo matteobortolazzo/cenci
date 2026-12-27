@@ -7984,6 +7984,40 @@ func TestLiveSupervisors_CountsPerLowerCasedRepoAndAnswersLiveByKey(t *testing.T
 	}
 }
 
+// #2111: liveness is matched on the lower-cased repo while a state file is named
+// by the exact spelling, so the daemon must be able to tell a (repo, PR) that is
+// live only under another spelling from one live under its own.
+func TestLiveSupervisors_ReportsAKeyLiveOnlyUnderAnotherSpelling(t *testing.T) {
+	stubLivePID(t)
+	dir := t.TempDir()
+	live := func(repo, pr string) State { return State{Repo: repo, PR: pr, PID: liveTestPID, Status: "running"} }
+	writeLiveState(t, dir, live("Acme/Widgets", "1"))
+	writeLiveState(t, dir, live("Acme/Widgets", "2"))
+	writeLiveState(t, dir, live("acme/widgets", "2"))
+
+	got, err := LiveSupervisors(dir)
+	if err != nil {
+		t.Fatalf("LiveSupervisors: %v", err)
+	}
+	for _, tc := range []struct {
+		repo, pr string
+		want     bool
+	}{
+		{"Acme/Widgets", "1", false}, // its own spelling
+		{"acme/widgets", "1", true},
+		{"ACME/WIDGETS", "1", true},
+		{"Acme/Widgets", "2", false}, // live under both, each its own
+		{"acme/widgets", "2", false},
+		{"ACME/WIDGETS", "2", true},
+		{"acme/widgets", "99", false}, // not live at all
+		{"other/repo", "1", false},
+	} {
+		if g := got.LiveOnlyUnderAnotherSpelling(tc.repo, tc.pr); g != tc.want {
+			t.Errorf("LiveOnlyUnderAnotherSpelling(%q, %q) = %v, want %v", tc.repo, tc.pr, g, tc.want)
+		}
+	}
+}
+
 // A file the strict read rejects cannot be attributed to a repo or PR, but it
 // may be a live supervisor, so it counts toward the host total only.
 func TestLiveSupervisors_ACorruptFileCountsTowardTheTotalOnly(t *testing.T) {
@@ -9553,6 +9587,8 @@ func TestRun_AMarkedArmNeverStartsAfterAStop(t *testing.T) {
 				}
 			} else {
 				t.Setenv(marker, *tc.marker)
+				// The daemon that marks a child also hands it the repository (#2111).
+				t.Setenv("CENCI_BABYSIT_ARM_REPO", "o/r")
 			}
 
 			res, err := e.arm()
@@ -9574,8 +9610,8 @@ func TestRun_AMarkedArmNeverStartsAfterAStop(t *testing.T) {
 			}
 		})
 	}
-	if got := ScrubSupervisorEnv([]string{marker + "=1", "A=b"}); !slices.Equal(got, []string{"A=b"}) {
-		t.Errorf("ScrubSupervisorEnv = %q, want the marker stripped", got)
+	if got := ScrubSupervisorEnv([]string{marker + "=1", "CENCI_BABYSIT_ARM_REPO=o/r", "A=b"}); !slices.Equal(got, []string{"A=b"}) {
+		t.Errorf("ScrubSupervisorEnv = %q, want the marker and the repository stripped", got)
 	}
 }
 
@@ -10485,13 +10521,36 @@ func newAdoptionEnvChild(t *testing.T, requester, parent procID, origin string, 
 	return e
 }
 
+// handDaemonEnv sets the environment entries the daemon adds to the arming child
+// it starts for o/r at generation 1 (#2111), exactly as ChildEnv words them.
+func handDaemonEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range (ForwardedArm{Repo: "o/r", PR: "42", Generation: 1}).ChildEnv() {
+		key, value, _ := strings.Cut(kv, "=")
+		t.Setenv(key, value)
+	}
+}
+
+// requireDaemonEnvUnset fails the test when an arm left either of the daemon's
+// arming-child variables set.
+func requireDaemonEnvUnset(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"CENCI_BABYSIT_ARM_REPO", "CENCI_BABYSIT_ARM_GENERATION"} {
+		if v, set := os.LookupEnv(key); set {
+			t.Errorf("%s = %q after the arm, want it unset", key, v)
+		}
+	}
+}
+
 // Q&A 1: the arming child started by the daemon takes over the daemon's requested
 // record (same generation, same origin) when the daemon is its live parent. It
-// still resolves the repo and the PR with gh and goes through requestAdopting().
+// takes the repository from the daemon (#2111), reads the PR with gh and goes
+// through requestAdopting().
 func TestRun_DaemonChildAdoptsItsParentsRequestedRecord(t *testing.T) {
 	parent := forwardedParent()
 	origin := originOf(forwardedLaunchID, procID{})
 	e := newAdoptionEnv(t, parent, parent, origin)
+	handDaemonEnv(t)
 
 	res, err := e.arm()
 
@@ -10505,22 +10564,162 @@ func TestRun_DaemonChildAdoptsItsParentsRequestedRecord(t *testing.T) {
 	if rec.Requester != selfProc() {
 		t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, selfProc())
 	}
-	if !slices.Equal(e.ghCalls, []string{"repo view", "pr view"}) {
-		t.Errorf("gh calls = %v, want the repo lookup and the PR view, as before", e.ghCalls)
+	if !slices.Equal(e.ghCalls, []string{"pr view"}) {
+		t.Errorf("gh calls = %v, want the PR view only: the daemon gave the repository", e.ghCalls)
 	}
 	if e.started.Load() != 1 {
 		t.Errorf("supervisors started = %d, want 1", e.started.Load())
 	}
 }
 
+// #2111: the arming child of a forwarded arm uses the repository the daemon
+// verified and never asks gh for one, so a sandbox that redirects `gh repo view`
+// (an upstream remote, a gh default) cannot arm another repository.
+func TestRun_DaemonChildArmsTheDaemonsRepositoryNotGhs(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnv(t, parent, parent, originOf(forwardedLaunchID, procID{}))
+	handDaemonEnv(t)
+	recorded := execGh
+	execGh = func(args ...string) (string, string, error) {
+		out, stderr, err := recorded(args...)
+		if args[0] == "repo" {
+			return "o/other\n", "", nil
+		}
+		return out, stderr, err
+	}
+	var childEnv []string
+	start := startSupervisor
+	startSupervisor = func(cmd *exec.Cmd) error {
+		childEnv = cmd.Env
+		return start(cmd)
+	}
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Repo != "o/r" || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want o/r confirmed at the daemon's generation %d", res, err, e.seeded.Generation)
+	}
+	e.requireRecord(supConfirmed, e.seeded.Generation)
+	if !slices.Equal(e.ghCalls, []string{"pr view"}) {
+		t.Errorf("gh calls = %v, want no repo view", e.ghCalls)
+	}
+	if _, exists, err := e.sup().read("o/other", "42"); err != nil || exists {
+		t.Errorf("a record for gh's repository exists (exists %v, err %v), want none", exists, err)
+	}
+	if _, err := os.Stat(statePath(e.dir, "o/other", "42")); !os.IsNotExist(err) {
+		t.Errorf("a state file for gh's repository exists (stat err %v), want none", err)
+	}
+	requireDaemonEnvUnset(t)
+	for _, key := range []string{"CENCI_BABYSIT_ARM_REPO", "CENCI_BABYSIT_ARM_GENERATION"} {
+		if slices.ContainsFunc(childEnv, func(kv string) bool { return strings.HasPrefix(kv, key+"=") }) {
+			t.Errorf("the supervisor's environment carries %s", key)
+		}
+	}
+	if childEnv == nil {
+		t.Error("no supervisor command was captured")
+	}
+}
+
+// #2111: a marked child without a usable repository (an older daemon sends none)
+// is refused before any gh call and writes nothing; it never falls back to gh.
+func TestRun_AMarkedArmWithoutAValidRepositoryIsRefused(t *testing.T) {
+	value := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name string
+		repo *string // nil is unset
+	}{
+		{"no repository", nil},
+		{"an empty repository", value("")},
+		{"no owner", value("widgets")},
+		{"an empty owner", value("/widgets")},
+		{"an empty name", value("acme/")},
+		{"too many parts", value("a/b/c")},
+		{"a space", value("acme/wid gets")},
+		{"a trailing newline", value("acme/widgets\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := forwardedParent()
+			e := newAdoptionEnv(t, parent, parent, originOf(forwardedLaunchID, procID{}))
+			t.Setenv("CENCI_BABYSIT_ARM_GENERATION", "1")
+			t.Setenv("CENCI_BABYSIT_ARM_REPO", "")
+			if tc.repo == nil {
+				if err := os.Unsetenv("CENCI_BABYSIT_ARM_REPO"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Setenv("CENCI_BABYSIT_ARM_REPO", *tc.repo)
+			}
+			before := readFileBytes(t, e.recordPath())
+			tree := stateTreeSnapshot(t, e.dir)
+
+			res, err := e.arm()
+
+			if err == nil || res.Outcome != OutcomeRefused || !strings.Contains(res.Reason, "cenci daemon restart") || strings.Contains(res.Reason, e.dir) {
+				t.Fatalf("Arm = %+v, %v; want a path-free refusal that says to restart the daemon", res, err)
+			}
+			if len(e.ghCalls) != 0 || e.started.Load() != 0 {
+				t.Errorf("gh calls %v, supervisors started %d; want none", e.ghCalls, e.started.Load())
+			}
+			if after := readFileBytes(t, e.recordPath()); !bytes.Equal(after, before) {
+				t.Errorf("record = %s, want it byte for byte %s", after, before)
+			}
+			requireUnchanged(t, e.armEnv, tree)
+			requireDaemonEnvUnset(t)
+		})
+	}
+}
+
+// #2111: without the daemon's marker the repository variable means nothing: a host
+// arm arms what `gh repo view` reports, and both variables are unset either way.
+func TestRun_HostArmIgnoresTheDaemonsRepositoryWithoutItsMarker(t *testing.T) {
+	e := newArmEnv(t)
+	t.Setenv("CENCI_BABYSIT_ARM_REPO", "evil/repo")
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Repo != "o/r" {
+		t.Fatalf("Arm = %+v, %v; want a confirmed arm of o/r", res, err)
+	}
+	if _, exists, err := e.sup().read("evil/repo", "42"); err != nil || exists {
+		t.Errorf("a record for the environment's repo exists (exists %v, err %v), want none", exists, err)
+	}
+	if v, set := os.LookupEnv("CENCI_BABYSIT_ARM_REPO"); set {
+		t.Errorf("CENCI_BABYSIT_ARM_REPO = %q after the arm, want it unset", v)
+	}
+}
+
+// #2111: inside a sandbox the two variables are unset and otherwise ignored: the
+// request is forwarded with the repository gh reports there.
+func TestRun_SandboxArmUnsetsAndIgnoresTheDaemonsVariables(t *testing.T) {
+	newArmEnv(t)
+	t.Setenv("CENCI_SANDBOX", "1")
+	t.Setenv("CENCI_BABYSIT_ARM_GENERATION", "zero")
+	t.Setenv("CENCI_BABYSIT_ARM_REPO", "evil/repo")
+	original := sendArmRequest
+	var sent ipc.ArmRequest
+	sendArmRequest = func(_ string, req ipc.ArmRequest) (ipc.ArmResponse, error) {
+		sent = req
+		return ipc.ArmResponse{OK: true, Outcome: OutcomeConfirmed, Generation: 1}, nil
+	}
+	t.Cleanup(func() { sendArmRequest = original })
+
+	res, err := run(Options{PR: "42", Agent: "claude", Interval: time.Minute})
+
+	if err != nil || res.Outcome != OutcomeConfirmed || sent.Repo != "o/r" {
+		t.Fatalf("run = %+v, %v; sent repo %q, want the sandbox's o/r forwarded", res, err, sent.Repo)
+	}
+	requireDaemonEnvUnset(t)
+}
+
 // P33: what adopting the daemon's record costs the arming child, measured at the
-// seams (docs/babysit.md cites it). It adds no gh call over a host arm (the repo
-// lookup and the PR view, as before) and no extra process start, and the probes
-// are the adoption's own: the parent's identity, this process and the confirmed
+// seams (docs/babysit.md cites it). Its one gh call is the PR view (the daemon
+// gives the repository, #2111), with no extra process start, and the probes are
+// the adoption's own: the parent's identity, this process and the confirmed
 // owner's liveness reads.
 func TestRun_DaemonChildAdoptionCosts(t *testing.T) {
 	parent := forwardedParent()
 	e := newAdoptionEnv(t, parent, parent, originOf(forwardedLaunchID, procID{}))
+	handDaemonEnv(t)
 	var probes int
 	restore := SetSupervisionProbeForTest(func(pid int) (string, bool) {
 		probes++
@@ -10539,8 +10738,8 @@ func TestRun_DaemonChildAdoptionCosts(t *testing.T) {
 	// the identity this process already read for the request, and a record that names
 	// the child never enters the bounded re-read.
 	const wantProbes = 4
-	if len(e.ghCalls) != 2 || e.started.Load() != 1 || probes != wantProbes {
-		t.Errorf("gh calls %v, starts %d, probes %d; want 2 gh calls, 1 start and %d probes", e.ghCalls, e.started.Load(), probes, wantProbes)
+	if !slices.Equal(e.ghCalls, []string{"pr view"}) || e.started.Load() != 1 || probes != wantProbes {
+		t.Errorf("gh calls %v, starts %d, probes %d; want the PR view only, 1 start and %d probes", e.ghCalls, e.started.Load(), probes, wantProbes)
 	}
 }
 

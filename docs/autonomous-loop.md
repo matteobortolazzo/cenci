@@ -1294,10 +1294,12 @@ A tracked sandboxed Core terminal with no pane can arm too; one started with `ce
 no run record and needs a host arm. Until #2046 a Core-armed supervisor watches and merges but
 starts no repair, review or attention worker: it holds as `needs-input` with `Herdr Core worker
 launches are not available yet`. A state with no recorded target holds with `no launch target
-recorded; run cenci babysit reset <pr> --backend herdr`, which moves it to Core. For both holds
-`status` and `list` print the generic `cenci babysit reset <pr> --session <name> --tmux-socket
-<path>`, which moves the supervisor to tmux, where workers launch. After a move from tmux to
-Core, automerge holds while the capacity ledger has a repair entry for the PR or cannot be read.
+recorded; run cenci babysit reset <pr> --backend herdr`. Each hold has its own clear command in
+`status` and `list`. For the Core hold it is `cenci babysit reset <pr> --session <name>
+--tmux-socket <path>`, which moves the supervisor to tmux, where workers launch. For the
+no-target hold it is `cenci babysit reset <pr> --backend herdr`, which moves it to Core. After a
+move from tmux to Core, automerge holds while the capacity ledger has a repair entry for the PR
+or cannot be read.
 
 #### What every supervisor is waiting for
 

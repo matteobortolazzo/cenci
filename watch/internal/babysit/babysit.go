@@ -281,12 +281,14 @@ var resolveSupervisorExe = selfexe.Resolve
 // request's recorded fingerprint. The supervisor handoff names (CENCI_BABYSIT_GENERATION,
 // CENCI_BABYSIT_REPO) would let a spawner started from an environment that carries them
 // hand the child a record to confirm: each spawn appends its own handoff (or none)
-// after the scrub, so nothing inherited may skip either step. #1934 applies this to
-// every spawn: a daemon autostarted by a hook can carry another launch's ID.
+// after the scrub, so nothing inherited may skip either step. The daemon's two
+// arming-child names (#2023, #2111) are for that one child: the daemon appends its
+// own values after the scrub. #1934 applies this to every spawn: a daemon
+// autostarted by a hook can carry another launch's ID.
 var supervisorEnvStripKeys = []string{
 	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
 	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
-	envGeneration, envRepo, envArmGeneration,
+	envGeneration, envRepo, envArmGeneration, envArmRepo,
 }
 
 // ScrubSupervisorEnv returns env (an os.Environ()-shaped slice) with every key in
@@ -350,9 +352,14 @@ const (
 	envRepo       = "CENCI_BABYSIT_REPO"
 )
 
-// envArmGeneration is how the daemon marks the arming child of a forwarded arm
-// with its record's generation (#2023; ForwardedArm.ChildEnv, read by claimArm).
-const envArmGeneration = "CENCI_BABYSIT_ARM_GENERATION"
+// The two names the daemon sets for the arming child of a forwarded arm
+// (ForwardedArm.ChildEnv, read by takeForwardedArmEnv): the record's generation,
+// which marks the child (#2023), and the repository the daemon verified, which the
+// marked child uses without looking one up (#2111).
+const (
+	envArmGeneration = "CENCI_BABYSIT_ARM_GENERATION"
+	envArmRepo       = "CENCI_BABYSIT_ARM_REPO"
+)
 
 // Fixed, path-free reasons: they are stored in the record and may reach a sandbox.
 const (
@@ -364,6 +371,7 @@ const (
 
 	reasonStoppedBeforeConfirm = "the arm was stopped before the supervisor confirmed"
 	reasonBadArmMarker         = "the forwarded arm's generation marker is invalid"
+	reasonBadArmRepo           = "the forwarded arm names no valid repository; restart the host daemon with `cenci daemon restart`"
 	reasonNotStarted           = "the supervisor process could not be started"
 	reasonStateRefused         = "the supervisor state could not be used"
 	reasonLockUncleared        = "the stale supervisor lock could not be cleared"
@@ -391,8 +399,8 @@ const (
 // an arm forwarded from a sandbox the parent is the daemon's arming child (#1786),
 // and the daemon answers from the same record inside its own 4s armSpawnBudget, the
 // reply deadline being 5s. The two waits are not ordered: this one starts only after
-// the child's gh repo view, stale-lock check, gh pr view, state save and exec, while
-// the daemon's budget started at the spawn. The daemon may therefore answer pending
+// the child's stale-lock check, gh pr view, state save and exec, while the daemon's
+// budget started at the spawn. The daemon may therefore answer pending
 // before this wait marks the record pending, and a confirmation after either one is
 // still taken for the same generation.
 // supervisionPoll is the lock-free poll period (also AwaitForwarded's).
@@ -403,12 +411,12 @@ var (
 
 // adoptionChildWait bounds the arming child's re-read of its parent's record while
 // the daemon has not yet recorded the child it started (#1888). The daemon writes
-// that child within milliseconds of starting it, while the child first runs gh repo
-// view, so the first read normally already names it; the re-read, every
-// supervisionPoll, only covers the race. It stays well under supervisionConfirmWait
-// and the daemon's 4s armSpawnBudget, so an adoption that lands late still fits the
-// daemon's own wait for the confirmation. A record that names another child, or a
-// parent that is not the daemon, is never waited on.
+// that child within milliseconds of starting it, but the child looks up no
+// repository first (#2111), so its first read can come before that write; the
+// re-read, every supervisionPoll, covers the race. It stays well under
+// supervisionConfirmWait and the daemon's 4s armSpawnBudget, so an adoption that
+// lands late still fits the daemon's own wait for the confirmation. A record that
+// names another child, or a parent that is not the daemon, is never waited on.
 const adoptionChildWait = time.Second
 
 // defaultAwaitConfirmation polls the record lock-free until the child confirms it,
@@ -499,11 +507,14 @@ func Run(o Options) error {
 // hands the arming branch. A set repo is used instead of a `gh repo view`; a set
 // claimed is a recovery claim already written at that generation (#1848), so the
 // request step is skipped and the supervisor confirms exactly that generation. A set
-// exe is the binary the supervisor is started as (#1934: the recovery start's
-// selfexe.Resolve result); empty is os.Args[0], as every other start has always run it.
+// armed is the generation the daemon marked this arming child with (#2023), whose
+// repo is then the daemon's (#2111). A set exe is the binary the supervisor is
+// started as (#1934: the recovery start's selfexe.Resolve result); empty is
+// os.Args[0], as every other start has always run it.
 type armStart struct {
 	repo    string
 	claimed int64
+	armed   int64
 	exe     string
 }
 
@@ -1886,7 +1897,9 @@ type LiveCounts struct {
 	// `<12 hex>-<pr>.json`, in RepoCount for the repo that name hashes to (#1985).
 	Total int
 
-	live map[liveKey]struct{}
+	// live holds, per lower-cased key, the repository spellings the live states
+	// record.
+	live map[liveKey][]string
 	// unreadable counts the unreadable state files with a well-formed name per
 	// 12-hex repo prefix (stateFileRepoHash).
 	unreadable map[string]int
@@ -1940,6 +1953,15 @@ func (c LiveCounts) Live(repo, pr string) bool {
 	return ok
 }
 
+// LiveOnlyUnderAnotherSpelling reports whether (repo, pr) is live, but under no
+// state that spells the repository exactly as repo does (#2111). A state file, and
+// so its supervisor's lock, is named by the exact spelling (statePath), so a
+// supervisor started for repo would not find the one already running.
+func (c LiveCounts) LiveOnlyUnderAnotherSpelling(repo, pr string) bool {
+	spellings := c.live[liveKey{strings.ToLower(repo), pr}]
+	return len(spellings) > 0 && !slices.Contains(spellings, repo)
+}
+
 // LiveSupervisors counts the live supervisors in the babysit state directory
 // (stateDirOverride mirrors --state-dir; "" is the standard location), the
 // source of the daemon's per-repo and per-host arm caps (#1135). A state counts
@@ -1955,7 +1977,7 @@ func (c LiveCounts) Live(repo, pr string) bool {
 // ByRepo or Live (see LiveCounts.Total): refusing to under-count keeps the cap
 // fail-closed.
 func LiveSupervisors(stateDirOverride string) (LiveCounts, error) {
-	counts := LiveCounts{ByRepo: map[string]int{}, live: map[liveKey]struct{}{}, unreadable: map[string]int{}}
+	counts := LiveCounts{ByRepo: map[string]int{}, live: map[liveKey][]string{}, unreadable: map[string]int{}}
 	dir, err := stateDir(stateDirOverride)
 	if err != nil {
 		return LiveCounts{}, fmt.Errorf("resolve babysit state directory: %w", err)
@@ -1988,7 +2010,8 @@ func LiveSupervisors(stateDirOverride string) (LiveCounts, error) {
 		repo := strings.ToLower(s.Repo)
 		counts.ByRepo[repo]++
 		counts.Total++
-		counts.live[liveKey{repo, s.PR}] = struct{}{}
+		key := liveKey{repo, s.PR}
+		counts.live[key] = append(counts.live[key], s.Repo)
 	}
 	return counts, nil
 }

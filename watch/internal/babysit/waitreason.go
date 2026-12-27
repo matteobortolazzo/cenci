@@ -135,7 +135,7 @@ func recordNeedsInput(s *State) {
 	case s.HoldReason != "":
 		// HoldDetail names the host tmux socket, so it is not copied: shownHold shows
 		// the hold's own detail to a host reader, and WaitDetail stays path-free.
-		recordWait(s, s.HoldReason, "", recoverCommand(pr))
+		recordWait(s, s.HoldReason, "", holdClearCommand(s))
 	case s.HeadMoveHold != nil:
 		recordWait(s, headMoveNote(pr, s.HeadMoveHold), "", resolveCommand(pr, "head:"+s.HeadMoveHold.HeadSHA))
 	case len(s.HeldUntrustedKeys) > 0:

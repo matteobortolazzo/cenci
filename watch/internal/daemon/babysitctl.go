@@ -65,6 +65,10 @@ const (
 	ReasonBabysitControlLaunchUnverified = "babysit control request could not be matched to its sandbox launch"
 )
 
+// babysitKindArm is the request kind verifyBabysitLaunch gets for a forwarded arm
+// (bindArmLaunch); the other kinds are "stop" and "status".
+const babysitKindArm = "arm"
+
 // errBabysitControlUnavailable is what the inert default seams return.
 var errBabysitControlUnavailable = errors.New("babysit control seam not installed")
 
@@ -215,6 +219,9 @@ func (d *Daemon) admitBabysitControl(kind string, req ipc.BabysitStopRequest) (i
 // refine-run record carrying its launch ID whose container and runtime pass the
 // sandbox validators and whose own repo is the requested one (compared
 // case-insensitively, before any inspect: the record's repo is host-written).
+// An arm also needs that record to be a Herdr Core run (#2111), since its
+// supervisor is started on Core; stop and status act on an existing supervisor
+// and accept either backend.
 //
 // Every identity failure is the one ReasonBabysitControlLaunchUnverified; only a
 // deadline is told apart, as ReasonArmResolutionTimedOut. The launch ID is
@@ -253,6 +260,8 @@ func (d *Daemon) verifyBabysitLaunch(ctx context.Context, kind string, req ipc.B
 		return "", "", ReasonBabysitControlLaunchUnverified, "launch lookup: " + m.Reason
 	case !sandbox.IsSandboxContainerName(m.Container) || !sandbox.ValidLaunchRuntime(m.Runtime):
 		return "", "", ReasonBabysitControlLaunchUnverified, "launch record"
+	case kind == babysitKindArm && m.Backend != refinerun.BackendHerdr:
+		return "", "", ReasonBabysitControlLaunchUnverified, "launch record backend"
 	case !strings.EqualFold(m.Repo, req.Repo):
 		return "", "", ReasonArmHostRepoNotFound, "launch record repo"
 	}

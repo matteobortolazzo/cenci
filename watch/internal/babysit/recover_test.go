@@ -1747,6 +1747,10 @@ func TestRecoveryScanAdmitFailsClosed(t *testing.T) {
 			r.admitErr, r.admitReason = errors.New("count failed at /secret"), "daemon text /secret"
 		}, wantCountUnavailable},
 		{"a refused admission", func(r *recoverEnv) { r.admitReason = "daemon text /secret" }, wantCapReached},
+		// #2111: not a count failure, so the entry says what actually refused it.
+		{"another spelling", func(r *recoverEnv) {
+			r.admitErr, r.admitReason = fmt.Errorf("admit: %w", ErrArmOtherSpelling), "daemon text /secret"
+		}, "PR is supervised under another spelling of the repository"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

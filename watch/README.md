@@ -4601,12 +4601,23 @@ the 5s deadline. The client reports one of five outcomes:
 <pr>` and never claim the PR is watched; the `supervision` key of that command shows the
 record's state and generation. The daemon records the pid and start time of the child
 it started in the record before it waits, and only the child the daemon started can
-take the record over (#1888): another child of the same daemon that resolves the same
-repo and PR, or a daemon that could not record its child, leaves the record untaken.
-If the child's `gh repo view` resolves a different repo than the daemon verified, the
-daemon's record is never taken over and ends `refused` when the child exits, never
-`confirmed`. An older sandbox client sees `not armed: …`
+take the record over (#1888): another child of the same daemon for the same repo and
+PR, or a daemon that could not record its child, leaves the record untaken.
+The child takes its repository from the daemon (#2111): the one the daemon verified,
+against the container's `origin` and with its own `gh repo view <repo>` on the host, which
+must report the requested spelling exactly. The child runs no `gh repo view`, so an `upstream` remote or a `gh repo set-default` in the
+container's checkout cannot point the supervisor at another repository. A child marked
+by an older daemon that names no repository is refused until the daemon is restarted:
+the arm ends with `the spawned process exited without taking over the arm`, and
+`cenci daemon restart` on the host fixes it. An older sandbox client sees `not armed: …`
 for `pending`, because the daemon's `ok` is true only for `confirmed` and `duplicate`.
+When upgrading, two mixed versions still let the child look the repository up in the
+checkout: a new daemon whose installed `cenci` binary is older (update `cenci` on the
+host, then `cenci daemon restart`), and a daemon older than the generation marker
+(`cenci daemon restart`). Separately, commands you run on the host (arm, `status`,
+`stop`, `reset`, `resolve`, `wake`) resolve the repository in the current directory, so
+do not trust them inside a sandbox-writable checkout; see "Remaining gaps" in
+[`docs/tmux.md`](docs/tmux.md).
 The wait, the reaper and the cost comparison with the previous flow are in
 [`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786).
 
@@ -4971,19 +4982,27 @@ text, and a non-empty pane that is not `%<digits>` is refused with
 `tmux pane must match %<digits>` whatever its launch ID.
 
 **A launch ID but no tmux pane**, for example from a tracked Herdr Core terminal, is
-admitted (#1682) when an active `cenci run` record of the requested repository carries
-that ID, and is armed on Herdr Core. Workers started with `cenci open` have no record,
-so arm their PRs on the host.
+admitted (#1682) when an active Herdr Core `cenci run` record of the requested
+repository carries that ID, and is armed on Herdr Core. A paneless arm needs that Core
+run record (#2111): the record of a tracked tmux run that omits its pane is refused with
+**arm request could not be matched to its sandbox launch**. Workers started with `cenci
+open` have no record, so arm their PRs on the host.
 
 The host also caps live supervisors: a new (repo, PR) is refused with **arm supervisor
 limit reached** once that repo has 8 live supervisors or the host has 24, counting the
 host babysit state directory plus arms still spawning. The per-repo count is keyed by
-the repo the daemon verified against the container's `origin`, but the spawned
-supervisor resolves its own repo (`gh repo view`, which follows remotes and `gh repo
-set-default`) and records that one, so a container that adds an `upstream` remote or
-rewrites its `origin` can still consume slots under another repo's name and fill the
-shared host-wide limit. The caps bound resource use; they do not isolate repos or
-containers from one another. A re-arm of a PR that already
+the repo the daemon verified against the container's `origin`, which the spawned
+supervisor takes from the daemon and records, so a container that rewrites its `origin`
+can still consume slots under another repo's name and fill the shared host-wide limit.
+A forwarded arm is admitted only for the spelling GitHub itself reports, so a re-cased
+`origin` cannot start a second supervisor. Another spelling is refused with **host repo
+could not be resolved** (a failed or slow host lookup with **host repo resolution failed**
+or **host repo resolution timed out**). So is a new letter case while the PR's supervisor
+is still live under the old one, which happens only after the repository is re-cased on
+GitHub. `cenci babysit stop` looks a supervisor up by the spelling `gh repo view` reports
+and does not find one recorded under an old spelling; see
+[`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786). The caps bound
+resource use; they do not isolate repos or containers from one another. A re-arm of a PR that already
 has a live supervisor is never refused by the cap (the running supervisor's lock
 refuses it instead), and a state file that cannot be read counts toward the host
 total and, when its name is `<12 hex>-<pr>.json`, toward the per-repo count of the

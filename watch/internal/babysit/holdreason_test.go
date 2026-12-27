@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
 // #1713 P3, P4, P30, P41: the supervisor records why it is waiting, in the words it
@@ -236,6 +238,18 @@ func TestHoldReason_NeedsInputRecordsItsClearCommand(t *testing.T) {
 			wantReason:  "launch target missing",
 			wantDetail:  "",
 			wantCommand: "cenci babysit reset 42 --session <name> --tmux-socket <path>",
+		},
+		{
+			name:        "Core worker launches unavailable",
+			state:       State{PR: "42", Status: "needs-input", HoldReason: reasonCoreLaunchUnavailable, LaunchBackend: refinerun.BackendHerdr},
+			wantReason:  "Herdr Core worker launches are not available yet",
+			wantCommand: "cenci babysit reset 42 --session <name> --tmux-socket <path>",
+		},
+		{
+			name:        "no launch target recorded",
+			state:       State{PR: "42", Status: "needs-input", HoldReason: noLaunchTargetReason("42")},
+			wantReason:  "no launch target recorded; run cenci babysit reset 42 --backend herdr",
+			wantCommand: "cenci babysit reset 42 --backend herdr",
 		},
 		{
 			name:        "head moved during untrusted review",
