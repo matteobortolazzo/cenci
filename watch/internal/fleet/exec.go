@@ -43,7 +43,7 @@ func Exec(ctx context.Context, name, dir string, req Request) (Report, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "herdr-core", "exec", "--on", name, "--cwd", dir, "-i", "--", "cenci", "fleet", "worker")
-	cmd.Env = append(os.Environ(), "HC_SOCKET="+socket)
+	cmd.Env = append(herdr.WithoutRepoPin(os.Environ()), "HC_SOCKET="+socket)
 	cmd.WaitDelay = time.Second
 	cmd.Stdin = bytes.NewReader(append(data, '\n'))
 	var out reportBuffer

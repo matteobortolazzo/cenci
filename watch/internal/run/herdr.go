@@ -38,8 +38,12 @@ const herdrLaunchScript = herdrLaunchEnvSetup + `shift 2; exec "$@"`
 
 // herdrLaunchEnvSetup clears the inherited pane, question-policy and repository
 // variables and exports the first two positional arguments; both launch scripts
-// start with it. An inherited GH_REPO is the host's own and is left alone.
-const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN ` + StopQuestionsEnv + ` ` + RunRepoEnvName + `; ` +
+// start with it. It applies the rule of herdr.WithoutRepoPin to a Core that
+// already holds a pin: an inherited GH_REPO holding the same value as the
+// inherited CENCI_RUN_REPO is cleared too, so the two are compared before either
+// is unset. Any other GH_REPO is the host's own and is left alone.
+const herdrLaunchEnvSetup = `if [ -n "$` + RunRepoEnvName + `" ] && [ "$` + GHRepoEnvName + `" = "$` + RunRepoEnvName + `" ]; then unset ` + GHRepoEnvName + `; fi; ` +
+	`unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN ` + StopQuestionsEnv + ` ` + RunRepoEnvName + `; ` +
 	`if [ -n "$1" ]; then export CENCI_ATTENDED="$1" CENCI_ATTENDED_ORIGIN=pinned; fi; ` +
 	`if [ -n "$2" ]; then export CODEX_HOME="$2"; fi; `
 
@@ -213,6 +217,9 @@ func probeName(endpoint, name string) herdr.Result {
 // warning line says so. An untracked launch writes no record, is never pinned
 // and prints no such line.
 //
+// The `herdr-core run` child never gets this process's repository pin, tracked
+// or not, because the call can start a Core (#2135).
+//
 // A reserved launch that Core refuses while a live terminal already holds the
 // terminal name (Core keeps --name unique among live terminals) fails with one
 // line naming the cause and the fix instead of Core's own stderr (#1669).
@@ -233,7 +240,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	if remoteControl != "" && opts.Workflow == refinerun.WorkflowImplement {
 		pin = "1"
 	}
-	// The script cleared any inherited question policy and repository; only an
+	// The script cleared any inherited question policy and repository pin; only an
 	// unattended pane-mode launch (#2053) and a launch that was given a repository
 	// (#2124) set them again, on the agent argv.
 	var env []string
@@ -300,8 +307,9 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.WaitDelay = herdrLaunchWaitDelay
+	cmd.Env = herdr.WithoutRepoPin(os.Environ())
 	if endpoint != "" {
-		cmd.Env = append(os.Environ(), "HC_SOCKET="+endpoint)
+		cmd.Env = append(cmd.Env, "HC_SOCKET="+endpoint)
 	}
 	cmd.Stderr = opts.warnWriter()
 	// A reserved launch holds Core's stderr until it knows whether the

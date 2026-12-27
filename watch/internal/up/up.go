@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -95,24 +96,14 @@ func classify(tmuxEnv, cenciSocket string) entryPath {
 	return insidePersonal
 }
 
-// envValue returns the last value of key in env (os/exec's own duplicate rule).
-func envValue(env []string, key string) string {
-	value := ""
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, key+"="); ok {
-			value = v
-		}
-	}
-	return value
-}
-
-// ServerEnv drops TMUX and TMUX_PANE from env. A call that creates or
-// probes the cenci server must not resolve its target through the caller's own
-// tmux server, and the first client to start a server sets the environment every
-// pane inherits.
+// ServerEnv drops TMUX, TMUX_PANE and the repository pin (herdr.WithoutRepoPin)
+// from env. A call that creates or probes the cenci server must not resolve its
+// target through the caller's own tmux server, and the first client to start a
+// server sets the environment every pane inherits, so a worker's pin would reach
+// every later window (#2135).
 func ServerEnv(env []string) []string {
 	out := make([]string, 0, len(env))
-	for _, kv := range env {
+	for _, kv := range herdr.WithoutRepoPin(env) {
 		if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
 			continue
 		}
@@ -126,7 +117,7 @@ func ServerEnv(env []string) []string {
 type client struct {
 	path    string
 	session string
-	// scrubbed is the ambient environment without TMUX/TMUX_PANE: it runs every
+	// scrubbed is the ambient environment passed through ServerEnv: it runs every
 	// call but switch-client.
 	scrubbed []string
 	// ambient is the unchanged environment, for switch-client, which needs the
@@ -281,7 +272,7 @@ func start(ctx context.Context, o Opts, session string, detached bool) error {
 		}
 		return nil
 	}
-	entry := classify(envValue(ambient, "TMUX"), cenciSocket)
+	entry := classify(herdr.EnvValue(ambient, "TMUX"), cenciSocket)
 	if entry != insidePersonal && o.BeforeEntry != nil {
 		o.BeforeEntry()
 	}

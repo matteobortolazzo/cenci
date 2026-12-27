@@ -69,6 +69,62 @@ func TestProbeAt_AnUncleanOrRelativeSocketRunsNothing(t *testing.T) {
 	}
 }
 
+// unsetVar marks, in setOrUnset and in what a fake herdr-core records, a
+// variable that is not in the environment at all, as opposed to an empty one.
+const unsetVar = "unset"
+
+// setOrUnset gives key the value for this test, or removes it for unsetVar.
+func setOrUnset(t *testing.T, key, value string) {
+	t.Helper()
+	t.Setenv(key, value) // registers the restore
+	if value == unsetVar {
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("unset %s: %v", key, err)
+		}
+	}
+}
+
+// pinEnvBody is a fake herdr-core fragment that records the two repository pin
+// variables and HC_SOCKET of the child it runs as.
+func pinEnvBody(file string) string {
+	return `printf '%s %s %s' "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" "${HC_SOCKET-unset}" > ` + exectest.ShellQuote(file)
+}
+
+// A worker's repository pin never reaches a herdr-core get child, which may
+// start a long-lived Core (#2135). Any other GH_REPO is the user's and stays.
+func TestProbe_TheCoreChildGetsNoRepositoryPin(t *testing.T) {
+	probes := []struct {
+		name, socket string
+		probe        func() Result
+	}{
+		{"pinned socket", testCoreSocket, func() Result { return ProbeAt(context.Background(), testCoreSocket, "t1a2b") }},
+		{"ambient Core", ambientCoreSocket, func() Result { return Probe(context.Background(), "t1a2b") }},
+	}
+	for _, tc := range []struct{ name, runRepo, ghRepo, want string }{
+		{"both name the same repository", "acme/widgets", "acme/widgets", "unset unset"},
+		{"GH_REPO names another repository", "acme/widgets", "team/other", "unset team/other"},
+		{"only GH_REPO", unsetVar, "acme/widgets", "unset acme/widgets"},
+		{"CENCI_RUN_REPO is empty", "", "acme/widgets", "unset acme/widgets"},
+	} {
+		for _, p := range probes {
+			t.Run(tc.name+"/"+p.name, func(t *testing.T) {
+				seen := filepath.Join(t.TempDir(), "child-env")
+				fakeCore(t, pinEnvBody(seen)+"\nprintf '%s' '{\"address\":\"t1a2b\"}'")
+				t.Setenv("HC_SOCKET", ambientCoreSocket)
+				setOrUnset(t, "CENCI_RUN_REPO", tc.runRepo)
+				setOrUnset(t, "GH_REPO", tc.ghRepo)
+
+				if got := p.probe(); got != Present {
+					t.Fatalf("probe = %v, want Present", got)
+				}
+				if got, want := readLines(t, seen)[0], tc.want+" "+p.socket; got != want {
+					t.Errorf("the child saw CENCI_RUN_REPO, GH_REPO and HC_SOCKET as %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 // serveCore is a Core on its own short socket path that answers each hello with
 // reply.
 func serveCore(t *testing.T, reply string) string {

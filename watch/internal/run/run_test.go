@@ -1714,7 +1714,7 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"refine herdr", "", func(o *Opts) {
 			o.Workflow, o.Ticket, o.Backend, o.Dir = "refine", "42", "herdr", "/work/repo"
-		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN CENCI_STOP_QUESTIONS CENCI_RUN_REPO; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'if [ -n \"$CENCI_RUN_REPO\" ] && [ \"$GH_REPO\" = \"$CENCI_RUN_REPO\" ]; then unset GH_REPO; fi; unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN CENCI_STOP_QUESTIONS CENCI_RUN_REPO; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"implement tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "implement", "42" },
 			"session: work\nwindow:  42-implement\ncommand: cenci open -- '/cenci:implement 42'\ntemplate: built-in\n"},
 		{"refine codex", "", func(o *Opts) { o.Workflow, o.Ticket, o.Agent = "refine", "42", "codex" },
@@ -3263,24 +3263,32 @@ func TestRunWithRepoRemoteControlReadsNoOrigin(t *testing.T) {
 }
 
 // The program Core starts receives the named repository. Without one, an
-// inherited CENCI_RUN_REPO is cleared and an inherited GH_REPO is left alone.
+// inherited CENCI_RUN_REPO is cleared, an inherited GH_REPO holding the same
+// value is cleared with it, and any other GH_REPO is left alone. coreRunRepo and
+// coreGHRepo are what the fake Core's own environment holds.
 func TestRunHerdrHandsTheAgentTheRepository(t *testing.T) {
 	for _, tc := range []struct {
 		name, repo, launcherDir, ticket string
 		set                             func(*Opts)
+		coreRunRepo, coreGHRepo         string
 		want                            string
 	}{
-		{"named", "acme/widgets", "", "42", nil, "acme/widgets acme/widgets unset"},
-		{"named, untracked", "acme/widgets", "", "tidy", nil, "acme/widgets acme/widgets unset"},
+		{"named", "acme/widgets", "", "42", nil, "stale/run", "stale/gh", "acme/widgets acme/widgets unset"},
+		{"named, untracked", "acme/widgets", "", "tidy", nil, "stale/run", "stale/gh", "acme/widgets acme/widgets unset"},
 		{"named, pane mode", "acme/widgets", "", "42", func(o *Opts) { o.Unattended, o.StopQuestionsPane = true, true },
-			"acme/widgets acme/widgets pane"},
+			"stale/run", "stale/gh", "acme/widgets acme/widgets pane"},
 		// env would read a launcher path holding '=' as one more assignment.
-		{"named, launcher path with =", "acme/widgets", "toolchain=stable", "42", nil, "acme/widgets acme/widgets unset"},
-		{"not named", "", "", "42", nil, "unset stale/gh unset"},
+		{"named, launcher path with =", "acme/widgets", "toolchain=stable", "42", nil, "stale/run", "stale/gh", "acme/widgets acme/widgets unset"},
+		{"named, Core holds another pin", "acme/widgets", "", "42", nil, "stale/pin", "stale/pin", "acme/widgets acme/widgets unset"},
+		{"not named", "", "", "42", nil, "stale/run", "stale/gh", "unset stale/gh unset"},
+		{"not named, Core holds a pin", "", "", "42", nil, "stale/pin", "stale/pin", "unset unset unset"},
+		{"not named, untracked, Core holds a pin", "", "", "tidy", nil, "stale/pin", "stale/pin", "unset unset unset"},
+		{"not named, empty CENCI_RUN_REPO", "", "", "42", nil, "", "stale/gh", "unset stale/gh unset"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHerdrWorldScript(t, "while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\n"+
-				"CENCI_RUN_REPO=stale/run GH_REPO=stale/gh \"$@\" || exit 1\nprintf '%s' '{\"address\":\"t1a2\"}'\n")
+				"CENCI_RUN_REPO="+shellQuote(tc.coreRunRepo)+" GH_REPO="+shellQuote(tc.coreGHRepo)+
+				" \"$@\" || exit 1\nprintf '%s' '{\"address\":\"t1a2\"}'\n")
 			h.ordinary = true
 			seen := filepath.Join(t.TempDir(), "agent-env")
 			t.Setenv("AGENT_ENV", seen)
@@ -3312,6 +3320,43 @@ func TestRunHerdrHandsTheAgentTheRepository(t *testing.T) {
 			}
 			if string(got) != tc.want {
 				t.Errorf("the agent saw CENCI_RUN_REPO, GH_REPO and CENCI_STOP_QUESTIONS as %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// #2135: `herdr-core run` can start a stopped Core, which keeps its caller's
+// environment, so a worker's repository pin never reaches that child. A launch
+// that names a repository still hands it to the agent through the argv.
+func TestRunHerdrLaunchChildGetsNoRepositoryPin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*Opts)
+	}{
+		{"tracked", nil},
+		{"untracked", func(o *Opts) { o.Workflow = "address-review" }},
+		{"naming a repository", func(o *Opts) { o.Repo = "acme/widgets" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := filepath.Join(t.TempDir(), "child-env")
+			// Only `run` is recorded: the same fake also answers `get`.
+			h := newHerdrWorldScript(t, "if [ \"$2\" = run ]; then\n"+
+				"printf '%s %s' \"${CENCI_RUN_REPO-unset}\" \"${GH_REPO-unset}\" > "+shellQuote(seen)+"\n"+
+				"fi\nprintf '%s' '{\"address\":\"t1a2\"}'\n")
+			h.ordinary = true
+			t.Setenv("CENCI_RUN_REPO", "team/pinned")
+			t.Setenv("GH_REPO", "team/pinned")
+
+			if _, err := h.run(tc.set); err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+
+			got, err := os.ReadFile(seen)
+			if err != nil {
+				t.Fatalf("herdr-core run never ran: %v", err)
+			}
+			if string(got) != "unset unset" {
+				t.Errorf("herdr-core run saw CENCI_RUN_REPO and GH_REPO as %q, want %q", got, "unset unset")
 			}
 		})
 	}

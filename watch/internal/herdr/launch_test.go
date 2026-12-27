@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -25,8 +26,12 @@ func readLines(t *testing.T, path string) []string {
 }
 
 func TestLabelLaunch_WritesAPerLaunchKeyOnTheTerminalOfThatCore(t *testing.T) {
-	dir := t.TempDir()
-	argvLog := fakeCore(t, `printf '%s' "$HC_SOCKET" > `+dir+`/socket`)
+	seen := filepath.Join(t.TempDir(), "child-env")
+	argvLog := fakeCore(t, pinEnvBody(seen))
+	t.Setenv("HC_SOCKET", ambientCoreSocket)
+	// The pin of a worker the launcher runs in (#2135).
+	t.Setenv("CENCI_RUN_REPO", "acme/widgets")
+	t.Setenv("GH_REPO", "acme/widgets")
 
 	if err := LabelLaunch(context.Background(), testCoreSocket, "t7", testLaunchID); err != nil {
 		t.Fatalf("LabelLaunch: %v", err)
@@ -35,8 +40,8 @@ func TestLabelLaunch_WritesAPerLaunchKeyOnTheTerminalOfThatCore(t *testing.T) {
 	if got := readLines(t, argvLog); !slices.Equal(got, want) {
 		t.Fatalf("argv = %q, want %q", got, want)
 	}
-	if got := readLines(t, dir+"/socket"); got[0] != testCoreSocket {
-		t.Fatalf("HC_SOCKET = %q, want %q", got[0], testCoreSocket)
+	if got, want := readLines(t, seen)[0], "unset unset "+testCoreSocket; got != want {
+		t.Errorf("the child saw CENCI_RUN_REPO, GH_REPO and HC_SOCKET as %q, want %q", got, want)
 	}
 }
 
