@@ -122,6 +122,8 @@ jobs:
         working-directory: watch
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
@@ -175,6 +177,47 @@ jobs:
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^(TestHerdrCoreWatchCLI|TestHerdrCoreOwnedRuns)$' -v -count=1 | tee "${core_dir}/root.log"
           grep -E '^--- PASS: TestHerdrCoreOwnedRuns ' "${core_dir}/root.log"
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^TestHerdrCoreFleetCLI$' -v -count=1
+      # #2098: pinned native clients on the Core above, against a scripted model.
+      # This log is the source of the container rows in status-hook-evidence.md:
+      # change a client version only together with its checksum and those rows.
+      # A failed, skipped or missing test fails; a failed client check does not.
+      - name: Record native Claude Code and Codex status on Herdr Core
+        timeout-minutes: 25
+        env:
+          CENCI_TEST_HERDR_CORE: ${{ steps.herdr.outputs.core }}
+          CLAUDE_VERSION: "2.1.358"
+          CLAUDE_SHA512: 849ceaecafa85b02d901ee95969080be4d961376502b26f34af7811376bef550f920240792873e279c2ed5a89a6c9b9369f308987112f62f4241823a2df17528
+          CODEX_VERSION: "0.180.0"
+          CODEX_SHA512: 27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242
+        run: |
+          set -euo pipefail
+          native_dir=$(mktemp -d "${RUNNER_TEMP}/native-clients.XXXXXXXX") || exit 1
+          # Each package unpacks to package/, so each gets its own directory.
+          fetch() {
+            local name="$1" url="$2" sha512="$3"
+            mkdir "${native_dir}/${name}"
+            curl --fail --silent --show-error --location --retry 3 "${url}" -o "${native_dir}/${name}.tgz"
+            echo "${sha512}  ${native_dir}/${name}.tgz" | sha512sum --check
+            tar -xzf "${native_dir}/${name}.tgz" -C "${native_dir}/${name}"
+          }
+          fetch claude "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_VERSION}.tgz" "${CLAUDE_SHA512}"
+          fetch codex "https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_VERSION}-linux-x64.tgz" "${CODEX_SHA512}"
+
+          tests=(TestNativeStatusHost TestNativeStatusContainer TestNativeLauncherIdleHost TestNativeHookCostHost)
+          pattern=$(IFS='|'; echo "${tests[*]}")
+          # Codex finds its resources beside its executable: keep the vendor layout.
+          CENCI_TEST_CLAUDE="${native_dir}/claude/package/claude" \
+          CENCI_TEST_CODEX="${native_dir}/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex" \
+            go test -tags cenci_testhooks . -run "^(${pattern})\$" -v -count=1 -timeout 20m |
+            tee "${native_dir}/native.log"
+          for name in "${tests[@]}"; do
+            grep -E "^--- PASS: ${name} " "${native_dir}/native.log" ||
+              { echo "::error::${name} did not pass"; exit 1; }
+          done
+          if grep -E '^ *--- SKIP' "${native_dir}/native.log"; then
+            echo "::error::a native test or subtest was skipped"
+            exit 1
+          fi
       # #1802: `cenci run` needs no tmux. This runs on the pinned Core with no tmux
       # executable, so it stays ahead of the step below, which installs one.
       - name: Verify Herdr Core launches with no tmux installed

@@ -449,10 +449,16 @@ type ownedWorld struct {
 // command runs exe from the checkout with a bounded context. It never fails the
 // test itself, so cleanup and goroutines can use it.
 func (f *ownedWorld) command(env []string, stdin, exe string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), ownedWait)
+	return runBounded(ownedWait, f.root, env, stdin, exe, args...)
+}
+
+// runBounded runs exe from dir and returns its stdout, with its stderr in the
+// error.
+func runBounded(timeout time.Duration, dir string, env []string, stdin, exe string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.Dir, cmd.Env, cmd.WaitDelay = f.root, env, time.Second
+	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, time.Second
 	cmd.Stdin = strings.NewReader(stdin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -709,13 +715,25 @@ done
 	f.coreEnv = w.env(append(isolated, "HC_SOCKET=")...)
 	f.userEnv = w.env(append(isolated, "HC_SOCKET="+f.hintSocket)...)
 
-	f.hc("server", "start")
+	startIsolatedCore(t, func(args ...string) (string, error) { return f.command(f.coreEnv, "", core, args...) })
+	f.relay = newOwnedRelay(t, f.hintSocket, filepath.Join(dir, "herdr-core", "test.sock"))
+	startTestDaemon(t, f.root, append(append([]string{}, f.userEnv...), "CENCI_TEST_CALLER=daemon"))
+	return f
+}
+
+// startIsolatedCore starts the test-owned Core that command reaches, and
+// registers the cleanup that ends every terminal and stops it.
+func startIsolatedCore(t *testing.T, command func(args ...string) (string, error)) {
+	t.Helper()
+	if _, err := command("server", "start"); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		// A kept terminal would be resumed by a later start: end each one first.
 		var list struct {
 			Terminals *[]struct{ Address string }
 		}
-		out, err := f.command(f.coreEnv, "", core, "ls", "--json")
+		out, err := command("ls", "--json")
 		if err == nil {
 			err = json.Unmarshal([]byte(out), &list)
 		}
@@ -727,24 +745,28 @@ done
 			list.Terminals = &[]struct{ Address string }{}
 		}
 		for _, term := range *list.Terminals {
-			_, _ = f.command(f.coreEnv, "", core, "keep", term.Address, "--off")
+			_, _ = command("keep", term.Address, "--off")
 			// Exit 3 is Core's not_found: the terminal went since the listing.
 			var exit *exec.ExitError
-			if _, err := f.command(f.coreEnv, "", core, "kill", term.Address); err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 3) {
+			if _, err := command("kill", term.Address); err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 3) {
 				t.Error(err)
 			}
 		}
-		if _, err := f.command(f.coreEnv, "", core, "server", "stop"); err != nil {
+		if _, err := command("server", "stop"); err != nil {
 			t.Error(err)
 		}
 	})
-	f.relay = newOwnedRelay(t, f.hintSocket, filepath.Join(dir, "herdr-core", "test.sock"))
+}
 
+// startTestDaemon starts the built daemon from dir with env, waits for it and
+// registers its shutdown. The caller has set CENCI_SOCKET_DIR for this process.
+func startTestDaemon(t *testing.T, dir string, env []string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	daemon := exec.CommandContext(ctx, binaryPath, "daemon", "start", "-reap-interval=0",
 		"-window-cleanup-interval=0", "-worktree-cleanup-interval=0")
-	daemon.Dir, daemon.WaitDelay = f.root, time.Second
-	daemon.Env = append(append([]string{}, f.userEnv...), "CENCI_TEST_CALLER=daemon")
+	daemon.Dir, daemon.WaitDelay = dir, time.Second
+	daemon.Env = env
 	var logs bytes.Buffer
 	daemon.Stderr = &logs
 	if err := daemon.Start(); err != nil {
@@ -764,7 +786,6 @@ done
 		}
 	})
 	waitForFile(t, watch.DefaultPIDPath(), 30*time.Second)
-	return f
 }
 
 // TestHerdrCoreOwnedRuns drives tracked `cenci run` launches that publish no
