@@ -1448,7 +1448,9 @@ reports absent frees the slot, even under a live program.
   launched on.
 - The daemon is restarted with `cenci daemon restart`. A
   `cenci dispatch --interval` loop is restarted itself. A `cenci dispatch --once`
-  launch needs no restart: its process has already exited.
+  launch needs no restart: its process has already exited. That makes `--once`
+  weaker: only the two-minute launch grace protects a run whose terminal name
+  Core does not list, and after it the slot frees, even under a live program.
 - Restarting while the terminal is live is safe: the slot stays held and nothing
   is launched twice.
 - The slot frees on the next real pass, and the quota unit stays charged.

@@ -574,7 +574,8 @@ func TestCoreLaunch_SwitchOffLaunchesOnTmux(t *testing.T) {
 	}
 }
 
-// The switch is for tests only: no shipped code assigns it.
+// The switch is for tests only: no shipped code assigns it or takes its
+// address, which would let it be set elsewhere (flag.BoolVar).
 func TestCoreLaunch_NoShippedCodeTurnsTheSwitchOn(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -595,6 +596,10 @@ func TestCoreLaunch_NoShippedCodeTurnsTheSwitchOn(t *testing.T) {
 					if id, ok := lhs.(*ast.Ident); ok && id.Name == "coreDispatch" {
 						t.Errorf("%s assigns coreDispatch", name)
 					}
+				}
+			case *ast.UnaryExpr:
+				if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && s.Op == token.AND && id.Name == "coreDispatch" {
+					t.Errorf("%s takes the address of coreDispatch", name)
 				}
 			case *ast.ValueSpec:
 				for _, id := range s.Names {

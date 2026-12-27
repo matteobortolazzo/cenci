@@ -196,18 +196,20 @@ func launchEnvMatches(pid int, startIdentity, id string) launchProof {
 // coreInstance derives the Core instance of the terminal process pid: the
 // terminal's parent pid and that parent's start identity, as
 // `<ppid>:<ppid start>`. It is read once at Confirm and again at each check, so
-// a Core restart (a new parent) or a reparented terminal never matches.
+// a reparented terminal never matches. A killed Core server is not such a case:
+// the launched program keeps its pid and start time after the server is killed
+// and restarted.
 //
 // A parent pid of 1 or lower is no evidence (an orphan reparented to init, or
 // no parent at all): the result is empty, and checkCoreInstance reports unknown
 // for it. An unreadable or exited terminal or parent is empty too.
 //
-// Known gap: Herdr Core 0.1.23 reports no instance id and its terminal pid is
-// not known to be a direct child of the server. If it is a grandchild, the
-// parent is an intermediate shell, so the instance then proves only that
-// intermediate parent is unchanged, not that the server is; that fails closed
-// (a restarted server still reparents or replaces the chain). The two reads
-// are not atomic: a parent pid reused between them is the accepted residual.
+// Known gap: Herdr Core 0.1.23 reports no instance id, and the terminal's
+// parent is not the server. So the instance proves only that this parent is
+// unchanged, not that the server is: the program keeps its pid and start time
+// after the server is killed and restarted
+// (TestHerdrCoreOnlyServerKilledLeavesTheProgramRunning). The two reads are not
+// atomic: a parent pid reused between them is the accepted residual.
 func coreInstance(pid int) string {
 	if pid <= 0 {
 		return ""
