@@ -94,23 +94,34 @@ same narrow check before the write tokenizer (#1765). For example,
 `rg 'find' README.md 2>&1` duplicates an open descriptor. A literal pattern
 can contain a redirect, a JavaScript arrow or backticks without running them.
 
-The check accepts a **whole, single command** in printable ASCII with spaces
-between arguments. It starts with bare `grep` or `rg`, optionally followed by
-one of `-n`, `-F`, `-nF` or `-Fn`. The pattern is one nonempty single-quoted
-argument. One or more unquoted input paths follow, using letters, digits,
-`_`, `.`, `/` or `-`. Neither the pattern nor an input path may start with
-`-`, since even a quoted option can invoke a preprocessor. Only a separate
-final `2>&1` may follow the paths. The check assumes ordinary search binaries.
+The check consumes the **whole command**. A search starts with bare `grep`
+or `rg`, a bounded set of flags for matching, line numbers, context, counts
+and `rg` globs, a nonempty pattern and one or more plain input paths.
+Arguments can be single-quoted, double-quoted without expansion or escapes,
+or simple unquoted words. Quoted paths can include spaces. The pattern and
+paths cannot start with `-`, since even a quoted option can run a preprocessor.
+Searches may end with a separate `2>&1` or `2>/dev/null`. A pipe can pass
+output to another checked search (which can read stdin), `cat`, `wc -l`,
+`head` or `tail` with an optional line count. Each command after `&&`, `;`
+or a newline must start another complete search. Arguments are printable
+ASCII with space separators. The check assumes ordinary search binaries.
 A nonempty inherited `RIPGREP_CONFIG_PATH` for `rg` or `GREP_OPTIONS` for
 `grep` sends the command through the original checks because settings can
 add options. The hook never reads the search config. If the byte counter or
 parser fails, the guard blocks the request immediately. These write guards
 grant no read permissions and leave client-specific read restrictions in place.
 
-Everything else continues through the existing checks. This includes shell
-substitutions, extra commands, redirects to files and interpreter calls.
-Quoting a Python script or its heredoc disables some shell expansion but
-cannot establish what the interpreter writes. The guards keep the existing
+Shell substitutions, other pipelines and redirects to files still go through
+target extraction. A separate narrow check recognizes comparisons inside a
+bare `python3 - <<'PY'` heredoc with a quoted identifier as its delimiter.
+The first closing delimiter must end the command. An isolated Python parser
+reads the ASCII syntax tree without running the script. It accepts checks
+using `pathlib.Path`, `read_text()`, `re.findall`, `count`, `len`, simple
+assignments, loops, comparisons, assertions and printing. An unknown call,
+write, extra shell command or missing parser cannot pass this check. This
+rule only handles possible redirects inside that form. It assumes ordinary
+Python and standard-library imports. Other interpreter writes can be outside
+the shell guards' scope. The guards keep the existing
 raw-text backstops and their limits above, including the #1084 check for
 other inert commands. A write to a protected target and an unverifiable
 write-shaped request can both exit 2. A denied read can be narrowed to the

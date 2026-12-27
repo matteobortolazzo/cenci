@@ -71,6 +71,7 @@ guard_message() {
     unverifiable/jq) _text='The JSON parser is unavailable. Restore jq on PATH.' ;;
     unverifiable/awk) _text='awk was not found on PATH. Restore awk before running the guard.' ;;
     unverifiable/wc) _text='wc was not found on PATH. Restore wc before running the guard.' ;;
+    unverifiable/python) _text='python3 was not found on PATH. Restore Python 3 to verify a Python heredoc.' ;;
     unverifiable/resolver) _text='No path resolver is available. Restore realpath or readlink with -f support.' ;;
     unverifiable/parser) _text='Shell inspection failed. Check the installed guard and parser tools.' ;;
     *) return 1 ;;

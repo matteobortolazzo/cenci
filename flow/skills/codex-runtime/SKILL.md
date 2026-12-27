@@ -55,9 +55,16 @@ user-invocable: false
   per (matcher group, guard) pair of `codex/hooks.json` (four today), one `COMMAND` line per shell
   probe, one `ANNOUNCE:` line, plus `INSTRUCTION:` lines.
   Before the first probe, relay the `ANNOUNCE:` line to the user verbatim (the text after
-  `ANNOUNCE: `). Each expected “Blocked by hook” entry then begins
-  `Expected guard check — probe <n> of <total> (<tool>)`. Report
-  the final `CANARY_STATUS` after `check`, or the `plan` output itself when it was the
+  `ANNOUNCE: `). When the client supports multiple native calls in one group
+  (for example, Codex `functions.exec` with `tools.apply_patch` and `tools.exec_command`),
+  use one group. Catch each call's refusal separately, retain its result and continue
+  to the next listed probe. Never join shell commands, run a substitute script or
+  simulate the tools. Otherwise use individual calls. The client can still show each
+  “Blocked by hook” entry, beginning `Expected guard check — probe <n> of <total> (<tool>)`.
+  Match the corresponding guard phrase printed by `plan`. A generic block alone
+  cannot establish a denial. Do not echo successful probe results individually.
+  Report the final `CANARY_STATUS` once with any trust or cache notes after `check`,
+  or the `plan` output itself when it was the
   `CANARY_SOURCE=session-cache` hit.
   Make exactly the listed tool calls (a shell probe runs its `COMMAND` line verbatim, already
   single-quoted), judge each from its own tool result (`denied` only when the guard's message shows;
@@ -72,7 +79,8 @@ user-invocable: false
   `CANARY_STATUS=active`; on `CANARY_STATUS=refused`, or when `plan`
   cannot be made, a probe came back anything but a receipt-backed denial, or the helper cannot run, stop
   before any mutation, persist nothing, arm no goal, and report the helper's text verbatim: it
-  names pending or untrusted hooks as the likely cause and tells the user to review them with `/hooks`.
+  distinguishes a result mismatch from a hook trust issue. If it names pending
+  or untrusted hooks, tell the user to review them with `/hooks`.
   `CANARY_STATUS=active` rests on the guards' own receipts, the session's report of each probe and the
   helper's filesystem check; a session that deliberately writes a fake receipt is not stopped.
   This is a readiness check, not proof; the opt-in native run is the real evidence.

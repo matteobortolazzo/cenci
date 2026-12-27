@@ -96,8 +96,72 @@ for location in "${locations[@]}"; do
         probe shell-text 0 "grep -nF 'echo x | tee .env && echo > .env' ${main}/README.md"
         probe multiple-inputs 0 "grep -Fn 'tee' ${main}/README.md .env.example 2>&1"
 
-        # A redirect, append, pipe, or another command anywhere in the
-        # original call must still reach the normal path checks.
+        # A quoted match is data, including after a second read-only filter.
+        # Limit the pipe tail to consumers that cannot take output paths.
+        probe search-cat 0 "rg 'find' ${main}/.env.example 2>&1 | cat"
+        probe search-head 0 "rg -n -i 'find > .env | tee' '${main}/README.md' | head -n 25"
+        probe search-tail 0 "grep -in \"tee\" \"${main}/README.md\" | tail -5"
+        probe search-count 0 "rg -F 'tee' ${main}/README.md 2>/dev/null | wc -l"
+        probe search-chain 0 "rg -n 'export PATH > .env find' ${main}/README.md | rg -v 'tee' | head -20"
+        probe search-glob 0 "rg -n -g '*.sh' 'tee' '${main}' | grep -F 'example' | tail -n 3"
+        probe search-context 0 "rg -n -C 2 'tee' ${main}/README.md | head"
+        probe search-spaces 0 "grep -F 'tee' '${main}/a file' | wc -l"
+        probe search-conflict 0 "rg -n '^<<<<<<<|^=======|^>>>>>>>|self\\.env' ${main}/README.md | head -n 8"
+        probe search-batch 0 "rg -n 'tee' ${main}/README.md 2>/dev/null; grep 'find' ${main}/.env.example | head -5"
+        probe search-batch-and 0 "rg -n 'find >' '${main}/README.md' && rg -F 'tee' '${main}/.env.example' | cat"
+        probe search-batch-lines 0 "rg 'find' ${main}/.env.example | head -3"$'\n'"rg 'tee' ${main}/README.md 2>&1"
+        probe search-batch-write 2 "rg 'find' ${main}/.env.example | head -2; rg 'example' README.md > ${target}" "${policy}"
+        probe search-batch-tee 2 "rg 'find' ${main}/.env.example && grep 'x' README.md | tee ${target}" "${policy}"
+        probe search-batch-pre 2 "rg 'find' README.md;"$'\n'"rg --pre 'sh -c \"echo x > ${target}\"' 'x' README.md" unsupported
+        probe search-fake-fd 2 "rg 'find' ${main}/.env.example 2>/dev/nullx; echo x > ${target}" BLOCKED
+        probe search-joined 2 "rg 'find > ${target}' README.md | catrg 'x' README.md" unsupported
+
+        # A quoted Python heredoc is source text. The comparison used to
+        # become a shell redirect to a relative file called "=2,doc".
+        verify="python3 - <<'PY'
+from pathlib import Path
+import re
+for app,ios in [('alpha','18'), ('beta','17')]:
+ p=Path('projects/'+app)
+ x=(p/'project').read_text()
+ assert re.findall('VERSION = ([^;]+);',x)==['1.2.3']*2 and re.findall('BUILD = ([^;]+);',x)==[ios]*2,app+' version'
+ for doc in ['release.md','testing.md']:
+  s=Path(doc).read_text()
+  assert '1.2.3 ('+ios+')' in s and s.count('1.2.3 (15)')>=2,doc
+ print(app,'version checks passed')
+PY"
+        probe comparison 0 "${verify}"
+        probe spaced-comparison 0 "python3 - <<'CHECK'"$'\nassert 3 > 2 and 3 >= 1\nCHECK'
+        probe python-output-to-temp 0 "python3 - <<'PY' > /tmp/verification-result.txt"$'\nprint(12)\nPY'
+        probe python-without-assert 0 "python3 - <<'PY'"$'\nprint(3 > 2)\nPY'
+        probe python-quoted-delimiter 0 'python3 - <<"VERIFY"'$'\nassert 3>=2\nVERIFY'
+        probe python-split-body 2 "python3 - <<'PY'"$'\nassert 2 >= 1\nPY\n'"echo x > ${target}"$'\nPY' BLOCKED
+        probe python-malformed 2 "python3 - <<'PY'"$'\nassert 3 >=\nPY' BLOCKED
+        probe python-encoding 2 "python3 - <<'PY'"$'\n# coding: unicode_escape\nassert 3 >= 1\nPY' BLOCKED
+        probe python-print-file 2 "python3 - <<'PY'"$'\n'"print(3 >= 1, file=open('${target}', 'w'))"$'\nPY' BLOCKED
+        probe after-python 2 "${verify}"$'\n'"echo x > ${target}" BLOCKED
+        probe before-python 2 "python3 - > '${target}' <<'PY'"$'\nassert 3 >= 2\nPY' BLOCKED
+        probe hidden-shell 2 "python3 - <<'PY'"$'\nPY\n'"echo x > ${target}"$'\nPY' BLOCKED
+        probe expanding-delimiter 2 "python3 - <<PY"$'\n'"print(\"\$(echo x > ${target})\")"$'\nPY' BLOCKED
+        for action in "Path('${target}').write_text('x')" "open('${target}', 'w')" "exec('pass')" "import os"; do
+            probe python-effect 2 "python3 - <<'PY'"$'\n'"from pathlib import Path
+assert 3>=2, 'file'
+${action}
+PY" BLOCKED
+        done
+
+        # A real write, executable substitution or unknown consumer anywhere
+        # in the original call must still reach the normal path checks.
+        probe pipe-write 2 "rg 'find' ${main}/.env.example | head -n 5 > ${target}" "${policy}"
+        probe pipe-append 2 "rg 'find' ${main}/.env.example | wc -l >> ${alias_path}" "${policy}"
+        probe pipe-tee 2 "rg 'find' ${main}/.env.example | head | tee ${target}" "${policy}"
+        probe pipe-compound 2 "rg 'find' ${main}/.env.example | cat; echo x > ${target}" "${policy}"
+        probe pipe-interpreter 2 "rg 'find > ${target}' README.md | sh" unsupported
+        probe pipe-preprocessor 2 "grep 'find' README.md | rg --pre 'sh -c \"echo x > ${target}\"' 'x'" unsupported
+        probe pipe-substitution 2 "rg 'find' README.md | head -n \"\$(echo x > ${target})\"" unsupported
+        probe pipe-quoted-substitution 2 "rg \"\$(echo x > ${target})\" README.md | head" unsupported
+        probe pipe-option-path 2 "rg 'find' '--pre=sh -c echo > ${target}' | cat" unsupported
+        probe pipe-unclosed 2 "rg 'find > ${target} | head -1" unsupported
         probe descriptor-write 2 "rg '.env' README.md 2>&1 > ${target}" "${policy}"
         probe append 2 "grep -n 'export PATH > .env' README.md >> ${target}" "${policy}"
         probe tee-write 2 "grep -n 'example' .env.example | tee -a ${target}" "${policy}"
@@ -114,7 +178,7 @@ for location in "${locations[@]}"; do
         probe preprocessor 2 "rg --pre 'sh -c \"echo x > ${target}\"' README.md" unsupported
         probe option-pattern 2 "rg '--pre=sh -c echo > ${target}' README.md" unsupported
         probe option-input 2 "rg 'find' '--pre=sh -c echo > ${target}'" unsupported
-        probe ambiguous-pipeline 2 "rg 'find' ${main}/.env.example 2>&1 | cat" unsupported
+        probe ambiguous-pipeline 2 "rg 'find' ${main}/.env.example 2>&1 | sh" unsupported
         probe assignment-prefix 2 "RIPGREP_CONFIG_PATH=config rg 'awk' ${main}/.env.example 2>&1" unsupported
         probe malformed-quote 2 "rg 'find > ${target}" unsupported
         check_call malformed-json 2 '{"tool_input":' BLOCKED
@@ -165,6 +229,31 @@ for search in rg grep; do
         RIPGREP_CONFIG_PATH="${fixture}/unused" probe independent-grep 0 "${cmd}"
     fi
 done
+RIPGREP_CONFIG_PATH="${fixture}/unused" probe inherited-filter-rg 2 "grep 'find' ${main}/.env.example 2>&1 | rg 'example'" unsupported
+GREP_OPTIONS='-F' probe inherited-filter-grep 2 "rg 'find' ${main}/.env.example 2>&1 | grep 'example'" unsupported
+RIPGREP_CONFIG_PATH="${fixture}/unused" probe inherited-batch-rg 2 "grep 'find' ${main}/.env.example 2>&1; rg 'x' README.md" unsupported
+
+# The inspection process must never import a repository module, execute
+# the request, or accept plausible stdout from a parser that failed.
+sentinel="${fixture}/executed"
+printf 'open("%s", "w").close()\n' "${sentinel}" > "${main}/ast.py"
+PYTHONPATH="${main}" probe isolated-python 0 "${verify}"
+probe no-execution 2 "python3 - <<'PY'"$'\n'"open('${sentinel}', 'w').close()
+assert 3 >= 1
+PY" unsupported
+[[ ! -e "${sentinel}" ]] || exit 1
+bin="${fixture}/missing-python"
+mkdir "${bin}"
+for tool in git cat jq mktemp rm realpath awk wc tr; do
+    real=$(command -v "${tool}") || exit 1
+    ln -s "${real}" "${bin}/${tool}"
+done
+payload=$(jq -cn --arg cmd "${verify}" '{tool_name:"Bash",tool_input:{command:$cmd}}') || exit 1
+PATH="${bin}" check_call missing-python 2 "${payload}" 'python3 was not found on PATH'
+printf '#!/bin/sh\nprintf "read\\n"\nexit 1\n' > "${bin}/python3"
+chmod +x "${bin}/python3"
+PATH="${bin}" check_call broken-python 2 "${payload}" '[unverifiable/parser]'
+
 printf -v padding '%100001s' ''
 probe oversized-search 2 "rg 'find${padding}' ${main}/.env.example 2>&1" 'too long to inspect'
 payload=$(jq -cn --arg cwd "${cwd}" --arg cmd "rg 'find' ${main}/.env.example 2>&1" \

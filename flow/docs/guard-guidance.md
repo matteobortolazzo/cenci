@@ -7,6 +7,11 @@ verified absolute feature-worktree path. Leave sensitive files untouched.
 Moving a blocked script to disk or retrying it through another shell editor
 doesn't establish what the interpreter will write.
 
+The [recognized read-only forms](adapter-contract.md#literal-searches-in-both-bash-write-guards)
+include `rg -n 'tee' README.md | head -n 10` and quoted Python heredocs
+that verify text with assertions such as `assert s.count('v1') >= 2`.
+The guard checks the entire request, including later commands in a batch.
+
 ## One source, refreshed in place
 
 [The policy helper](../hooks/scripts/guard-guidance.sh) runs once per matching

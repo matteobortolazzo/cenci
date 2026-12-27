@@ -445,7 +445,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
     # misreporting one failure as another.
     # Only a verified mismatch (1) proceeds to extraction. Preserve any
     # inspection error for the same denial handler without a second try.
-    bwt_is_literal_search "$TOOL_COMMAND"
+    bwt_is_read_only "$TOOL_COMMAND" "$LIB_DIR/lib"
     BWT_EXTRACT_STATUS=$?
     case "$BWT_EXTRACT_STATUS" in
       0) exit 0 ;;
@@ -467,6 +467,8 @@ elif [ -n "$TOOL_COMMAND" ]; then
         5) guard_block unverifiable/wc ;;
         6) guard_block unsupported/brace ;;
         7) guard_block unsupported/quoted ;;
+        10) guard_block unverifiable/python ;;
+        11) guard_block unsupported/script ;;
         *) guard_block unverifiable/parser ;;
       esac
     fi

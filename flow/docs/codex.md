@@ -475,9 +475,12 @@ before its first checkpoint write.
   `COMMAND<TAB><n><TAB>printf x > '<target>'` line with the target single-quoted (an embedded `'`
   is written `'\''`), and the session runs that line verbatim, so a repository path with spaces
   or shell metacharacters creates no stray file.
-- **Expected denials.** Codex displays “Blocked by hook” for each planned denial. Before the
-  first probe `plan` prints one `ANNOUNCE:` line, which the session relays verbatim: it names the
-  probe count and says the entries are one check, not retries. Once the guard validates the
+- **Expected denials.** The session relays one `ANNOUNCE:` line before the first probe
+  and groups the native calls when the client supports it. Each call still needs its
+  own result. Codex may display “Blocked by hook” for each probe. A successful `check`
+  prints one `CANARY_STATUS=active` and any trust or cache notes. A refusal keeps every
+  result and cleanup detail. A disagreement with a complete set of guard receipts points
+  to how the client reported the results. Once the guard validates the
   probe's receipt record, the diagnostic begins `Expected guard check — probe <n> of <total>
   (<tool>): <guard phrase>`, so the four entries differ (for example `probe 3 of 4 (Bash)`).
   The number, total and tool come only from that validated record; a call without one gets the
@@ -512,8 +515,9 @@ before its first checkpoint write.
   not group- or world-writable; the stamp is read only as a small regular non-symlink file of exactly
   that shape and is written with `mktemp` then `mv -f`. The fingerprint is the sha256 over `S1`, the
   plugin root, the main root, the sandbox flag and the sha256 of `codex/hooks.json`, both guard
-  scripts, `lib/guard-receipt.sh`, `guard-canary.sh` and `${CODEX_HOME:-$HOME/.codex}/config.toml`;
-  every hash must be 64 hex characters, and any failure, a missing `config.toml` included, means no
+  scripts, `lib/guard-receipt.sh`, `lib/guard-diagnostics.sh`, `lib/bash-write-targets.sh`,
+  `lib/python-read.py`, `guard-canary.sh` and `${CODEX_HOME:-$HOME/.codex}/config.toml`.
+  Every hash must be 64 hex characters, and any failure, a missing `config.toml` included, means no
   cache. `plan` still parses the manifest, makes its run directory and runs the probe self-check
   first, so an unconfigured repository or a guard that stopped denying refuses before the cache is
   looked up. Then, when the stamp is valid, the fingerprint matches and `0 <= now - epoch <= 14400`

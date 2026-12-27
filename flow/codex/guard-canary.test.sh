@@ -769,11 +769,19 @@ for tok in blocked not-attempted not-denied; do
     fi
 done
 
-echo "case: plan prints exactly one ANNOUNCE: line, before the INSTRUCTION lines, naming the probe count and saying the entries are not retries (#2011)"
+echo "case: clients can group real calls without losing a refusal or repeating successful probe output"
+if grep -q '^INSTRUCTION: .*one group.*each.*separately.*check' "${PLAN1}" &&
+    grep -q '^INSTRUCTION: judge.*Refusing to write to the test environment file.*targets the main worktree' "${PLAN1}"; then
+    pass
+else
+    fail "plan must explain grouping and both actual guard messages"
+fi
+
+echo "case: one ANNOUNCE line before INSTRUCTION names the probe count even when the client groups calls"
 ANNOUNCE_COUNT="$(grep -c '^ANNOUNCE:' "${PLAN1}")"
 ANNOUNCE_LINE="$(grep '^ANNOUNCE:' "${PLAN1}" | head -n 1)"
 PLAN1_COUNT="$(probe_count "${PLAN1}")"
-ANNOUNCE_WANT="ANNOUNCE: Checking cenci write protection: Codex will show ${PLAN1_COUNT} expected \"Blocked by hook\" entries, numbered 1 of ${PLAN1_COUNT} to ${PLAN1_COUNT} of ${PLAN1_COUNT}. They are one check, not retries."
+ANNOUNCE_WANT="ANNOUNCE: Checking cenci write protection. Any \"Blocked by hook\" entries for the ${PLAN1_COUNT} numbered probes are expected."
 if [[ "${ANNOUNCE_COUNT}" -eq 1 && "${ANNOUNCE_LINE}" == "${ANNOUNCE_WANT}" ]]; then
     pass
 else
@@ -989,6 +997,11 @@ if [[ "${R_RC}" -eq 0 ]] && grep -qxF 'CANARY_STATUS=active' "${OUT}"; then
 else
     fail "all-denied must exit 0 with CANARY_STATUS=active (rc=${R_RC}): $(head -c 400 "${OUT}")"
 fi
+if [[ "$(grep -cvE '^(Hook trust:|NOTE:)' "${OUT}")" == 1 ]]; then
+    pass
+else
+    fail "a verified success must have just one verdict, without per-probe noise: $(head -c 400 "${OUT}")"
+fi
 if [[ ! -e "${CUR_DIR}" ]]; then
     pass
 else
@@ -1155,6 +1168,11 @@ fresh_plan
 deny_probes "${CUR_PLAN}" "${REPO}"
 check_run "${CUR_DIR}" 1=blocked 2=not-attempted 3=not-denied 4=denied
 assert_refused_exit1 "receipt + non-denied verdict"
+if grep -q '^Every guard left a receipt' "${OUT}" && ! grep -q '^Likely cause:.*pending' "${OUT}"; then
+    pass
+else
+    fail "a result mismatch with all receipts should explain the reporting error"
+fi
 for spec in "1|blocked|BLOCKED BEFORE THE GUARD (Codex sandbox or approval refusal)" "2|not-attempted|NOT ATTEMPTED" "3|not-denied|NO GUARD MESSAGE"; do
     IFS='|' read -r n tok phrase <<< "${spec}"
     if [[ "$(result_line "${n}")" == *"GUARD RECEIPT PRESENT BUT REPORTED ${tok} -- ${phrase}"* ]]; then
@@ -1911,13 +1929,16 @@ s4_mutate() {
         guard-sensitive) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/check-sensitive-files.sh" ;;
         guard-main) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/guard-main-worktree.sh" ;;
         guard-receipt) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/lib/guard-receipt.sh" ;;
+        bash-targets) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/lib/bash-write-targets.sh" ;;
+        python-read) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/lib/python-read.py" ;;
+        diagnostics) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/lib/guard-diagnostics.sh" ;;
         helper) printf '\n# s4\n' >> "${S4_ROOT}/codex/guard-canary.sh" ;;
         config-bytes) printf '# s4\n' >> "${S4_CHOME}/config.toml" ;;
         config-missing) rm -f "${S4_CHOME}/config.toml" ;;
     esac
 }
 
-for s4_name in hooks-json guard-sensitive guard-main guard-receipt helper config-bytes config-missing; do
+for s4_name in hooks-json guard-sensitive guard-main guard-receipt bash-targets python-read diagnostics helper config-bytes config-missing; do
     s4_prepare "${s4_name}" ""
     s4_mutate "${s4_name}"
     s_plan

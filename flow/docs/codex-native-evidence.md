@@ -154,13 +154,19 @@ Likely cause: the cenci hooks are pending or untrusted in Codex, and Codex skips
 ### Session cache: `CODEX_THREAD_ID` (#2012)
 
 `codex/guard-canary.sh` keys its per-thread cache on `CODEX_THREAD_ID`. The deterministic suite
-fixes the variable itself; what a real Codex exports is not recorded yet, so the cache's
-assumptions about it are a pending native run, and the native runner always calls `plan --fresh`
-so it never depends on them.
+sets the variable itself. The native runner always calls `plan --fresh`.
+
+On 2026-12-27 a sandboxed Codex session ran the revised helper with the installed
+Flow 1.68.2 guards. One Code Mode group made two native patch calls and two shell
+calls. Each returned its own guard denial. `check` verified all four receipts and
+reported `CANARY_STATUS=active` and the launcher's hook trust notice. A second
+`plan` in the same turn returned `CANARY_SOURCE=session-cache` without any probes.
+This exercised grouping and a same-turn cache hit. The checks across turns and
+across threads remain open.
 
 | Observation | Expected | Result |
 |---|---|---|
-| `CODEX_THREAD_ID` is present in the environment of shell tool calls | present | pending native run |
+| `CODEX_THREAD_ID` is present in the environment of shell tool calls | present | observed in the sandbox, value withheld |
 | It is stable across turns of the same thread (including `persist` then `apply` in one session) | same value | pending native run |
 | It is distinct per thread (two sessions, a resumed thread, a nested Codex) | distinct values; a nested Codex inherits its parent's | pending native run |
 

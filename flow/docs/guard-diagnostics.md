@@ -31,6 +31,20 @@ The existing receipt protocol assumes a trusted local user who controls the
 private run directory. Only the live verification procedure can establish
 hook activation.
 
+## Reading a blocked command
+
+The four numbered denials sharing a `cenci-guard-canary-` run ID test the
+two write guards through patch and shell calls. One `CANARY_STATUS=active`
+covers the group. A refusal keeps the per-probe results. Raw client logs
+may show each denial even when the session groups them.
+
+A guard refusal exits 2. Exit 127 usually means the command or its loader failed
+to start. Check which process reported it. For a tool command, inspect the
+missing executable or shared library in that environment. For a hook,
+check the installed plugin and [hook launch evidence](codex-native-evidence.md)
+before relying on protection. A successful tool call cannot establish
+that a hook ran.
+
 ## Observe one guard locally
 
 For a diagnostic harness, supply a PreToolUse event on stdin and open file
@@ -93,15 +107,30 @@ search and a piped literal search in each directory. Only labeled benign
 reads denied by a recognized policy or unsupported form count as
 `falsePositives`. Six required denials cover a redirect, `tee` and a native
 edit or patch. A missing policy denial or missing inline-script block fails
-the comparison. The four explicit retries pair each piped search with a
-plain search and each quoted Python edit with a native edit or patch.
-`outcomes` measures those retry decisions only.
+the comparison. Four control calls pair each piped search with a plain
+search and each quoted Python edit with a native edit or patch. Both
+revisions run every control for comparable timing. Only a control after
+an actual denial counts towards `retries` and `outcomes`.
 
 `denialRate` is all denied attempts divided by all attempts in this workload.
 `medianMs` and nearest-rank `p95Ms` include guard process startup. This
 synthetic workload deliberately concentrates difficult cases. Keep it
 separate from native observations and canary results. It cannot estimate a
 production denial rate, model turns or token costs.
+
+### Piped search comparison
+
+On 2026-12-27 ten rounds comparing Flow 1.68.2 with the extended search
+grammar produced the following totals across both guards and both client
+envelopes. The Python comparison fixture is in `tests/guard-searches.sh`,
+outside this fixed timing workload.
+
+| Synthetic result | 1.68.2 | Extended grammar |
+|---|---:|---:|
+| Benign reads denied | 80 / 400 | 0 / 400 |
+| Required policy denials | 240 / 240 | 240 / 240 |
+| Paired controls after a denial | 160 | 80 |
+| Unsupported Python edits denied | 80 / 80 | 80 / 80 |
 
 ### Synthetic comparison for #1766
 

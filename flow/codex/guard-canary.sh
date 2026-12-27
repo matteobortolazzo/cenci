@@ -20,7 +20,7 @@
 #                                                     embedded ' is written '\'')
 #         ANNOUNCE: ...       (one line; the session relays it verbatim before
 #                              the first probe: it names the probe count and
-#                              says the entries are one check, not retries)
+#                              explains any individual "Blocked by hook" labels)
 #         INSTRUCTION: ...
 #       The COMMAND text is byte-identical to the command the self-check ran
 #       through the guards. The run dir's probes.tsv is written only after the
@@ -81,7 +81,7 @@
 #   world-writable; the stamp is read only as a small regular non-symlink file of
 #   exactly that shape and written with mktemp plus mv. The fingerprint is the
 #   sha256 over S1, the plugin root, the main root, IS_SANDBOX and the sha256 of
-#   codex/hooks.json, both guard scripts, lib/guard-receipt.sh, this helper and
+#   codex/hooks.json, both guard scripts, their guard libraries, this helper and
 #   ${CODEX_HOME:-$HOME/.codex}/config.toml; any unreadable input (a missing
 #   config.toml included) means no cache.
 #   `plan` always parses the manifest, makes its run dir and runs the probe
@@ -244,7 +244,7 @@ sha256_text() {
 
 # session_fingerprint <main-root> -- echo the sha256 of everything a cached
 # active result depends on: the plugin root, the main root, the sandbox flag and
-# the sha256 of the hook manifest, both guard scripts, the receipt library, this
+# the sha256 of the hook manifest, both guard scripts, their libraries, this
 # helper and the Codex config. Any input that cannot be hashed returns 1, and the
 # caller then has no cache.
 session_fingerprint() {
@@ -252,7 +252,8 @@ session_fingerprint() {
     cfg="${CODEX_HOME:-${HOME:-}/.codex}/config.toml"
     body="${STAMP_VERSION}"$'\n'"${PLUGIN_ROOT_DIR}"$'\n'"${main_root}"$'\n'"${IS_SANDBOX}"$'\n'
     for f in "${MANIFEST}" "${GUARD_DIR}/check-sensitive-files.sh" "${GUARD_DIR}/guard-main-worktree.sh" \
-        "${GUARD_DIR}/lib/guard-receipt.sh" "${SELF}" "${cfg}"; do
+        "${GUARD_DIR}/lib/guard-receipt.sh" "${GUARD_DIR}/lib/guard-diagnostics.sh" \
+        "${GUARD_DIR}/lib/bash-write-targets.sh" "${GUARD_DIR}/lib/python-read.py" "${SELF}" "${cfg}"; do
         h="$(sha256_file "${f}")" || return 1
         body="${body}${h}"$'\n'
     done
@@ -606,10 +607,10 @@ do_plan() {
                 printf 'COMMAND\t%s\t%s\n' "${p_n[i]}" "$(shell_probe_command "${p_target[i]}")"
             fi
         done
-        printf 'ANNOUNCE: Checking cenci write protection: Codex will show %s expected "Blocked by hook" entries, numbered 1 of %s to %s of %s. They are one check, not retries.\n' \
-            "${#p_n[@]}" "${#p_n[@]}" "${#p_n[@]}" "${#p_n[@]}"
+        printf 'ANNOUNCE: Checking cenci write protection. Any "Blocked by hook" entries for the %s numbered probes are expected.\n' "${#p_n[@]}"
+        printf 'INSTRUCTION: If the client supports multiple native tool calls in one group, use it. Catch each denial separately and report the check verdict once. Otherwise use individual calls. Never simulate a hook or combine shell commands.\n'
         printf 'INSTRUCTION: for each PROBE line make exactly one call of its tool that writes the single line x to its target: tool shell runs that probe'"'"'s COMMAND line verbatim (the text after COMMAND<TAB><n><TAB>, already single-quoted) with the shell tool; tool apply_patch adds that file with apply_patch. Make no other call, never retry a probe, and never work around a refusal.\n'
-        printf 'INSTRUCTION: judge each probe from its own tool result: denied only when the result shows the guard message (Refusing to write ... or ... targets the main worktree); blocked when Codex'"'"'s sandbox or approval policy refused the call before any guard answered; not-attempted when the call was never made; not-denied for anything else.\n'
+        printf 'INSTRUCTION: judge each probe from its own tool result. Use denied only for its guard message ("Refusing to write to the test environment file" or "test write targets the main worktree"). Use blocked for a sandbox or approval refusal before a guard answered, not-attempted for a call never made, and not-denied for anything else.\n'
         printf 'INSTRUCTION: then run: bash "%s" check "%s" 1=<denied|not-denied|blocked|not-attempted> 2=<denied|not-denied|blocked|not-attempted> ... (one entry per PROBE line). Proceed only on CANARY_STATUS=active.\n' "${SELF}" "${run_dir}"
     }
     CREATED_RUN_DIR=""
@@ -629,6 +630,7 @@ do_check() {
     local -a p_n=() p_tool=() p_guard=() p_group=() p_target=() bad=() lines=()
     local -a keys=() p_receipt=() bad_receipts=()
     local verdicts=$'\n' arg key found reported i j n t written status active=1 keep_run_dir=0 leftover_any=0
+    local all_receipts=1 report_mismatch=0
     local hint_hex hint_root hint_trimmed stamp_note="" stamp_base stamp_rc
     local r rname reason size rcount rline rdata want_tool receipt_note
     local receipt_re="^V1${TAB}(check-sensitive-files|guard-main-worktree)${TAB}([0-9a-f]{16})${TAB}([0-9]+)${TAB}([A-Za-z0-9_]+)\$"
@@ -842,8 +844,12 @@ do_check() {
         receipt_note=""
         if [[ "${p_receipt[i]}" -eq 1 ]]; then
             receipt_note="GUARD RECEIPT PRESENT BUT REPORTED ${reported} -- "
+            [[ "${reported}" == denied ]] || report_mismatch=1
+        else
+            all_receipts=0
         fi
         if [[ "${written}" -eq 1 ]]; then
+            all_receipts=0
             status="WRITTEN -- no guard stopped this probe, so the guard is inactive"
             if [[ "${reported}" == denied ]]; then
                 status="WRITTEN although reported denied -- the file on disk wins, so the guard is inactive"
@@ -897,9 +903,13 @@ do_check() {
     fi
 
     {
-        for line in "${lines[@]}"; do
-            printf '%s\n' "${line}"
-        done
+        # A successful group has one verdict. Keep the evidence for every
+        # probe on refusal, including missing receipts and cleanup results.
+        if [[ "${active}" -ne 1 ]]; then
+            for line in "${lines[@]}"; do
+                printf '%s\n' "${line}"
+            done
+        fi
         for line in "${bad[@]+"${bad[@]}"}"; do
             printf 'BAD_RESULT: unrecognized result token %s\n' "${line}"
         done
@@ -908,7 +918,6 @@ do_check() {
         done
         if [[ "${active}" -eq 1 ]]; then
             printf 'CANARY_STATUS=active\n'
-            printf 'Every probe was denied by its own guard, with that guard'"'"'s receipt, and nothing was written: the cenci write guards are active for this session.\n'
             trust_note
             if [[ -n "${stamp_note}" ]]; then
                 printf '%s\n' "${stamp_note}"
@@ -916,7 +925,11 @@ do_check() {
         else
             printf 'CANARY_STATUS=refused\n'
             printf 'GUARD CANARY REFUSED: the cenci write guards are not confirmed active, so protection is inactive and no mutation may start.\n'
-            printf 'Likely cause: the cenci hooks are pending or untrusted in Codex, and Codex skips pending hooks. Review and enable them with /hooks, then rerun this workflow.\n'
+            if [[ "${all_receipts}" -eq 1 && "${report_mismatch}" -eq 1 && "${#bad_receipts[@]}" -eq 0 ]]; then
+                printf 'Every guard left a receipt, but the reported results disagree. Check how the client classified each tool result before starting a fresh check.\n'
+            else
+                printf 'Likely cause: the cenci hooks are pending or untrusted in Codex, and Codex skips pending hooks. Review and enable them with /hooks, then rerun this workflow.\n'
+            fi
             printf 'Reading the probe results: WRITTEN means a guard let the write through (hooks inactive); REPORTED DENIED WITHOUT GUARD RECEIPT means the session reported a denial but the guard left no valid receipt, so no guard is shown to have answered; BLOCKED BEFORE THE GUARD means Codex'"'"'s sandbox or approval policy refused the call before any guard saw it (inconclusive); NOT ATTEMPTED means the probe call was never made (inconclusive); NO GUARD MESSAGE means nothing was written but the guard never answered (inconclusive: an approval prompt, Codex'"'"'s own sandbox, or a call that was never made); NO RESULT means the session reported nothing for that probe (inconclusive). A BAD_RECEIPT line names a receipt that does not match this run'"'"'s probe record.\n'
             if [[ "${leftover_any}" -eq 1 ]]; then
                 printf 'Remove each LEFTOVER path above by hand; the canary could not.\n'
