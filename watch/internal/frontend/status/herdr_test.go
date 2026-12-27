@@ -344,6 +344,8 @@ func TestHerdrWidgetOwnedStatusDrivesTheRow(t *testing.T) {
 		{"done", "failed", "failed", "failed", false},
 		{"done", "escalated", "escalated", "escalated", true},
 		{"working", "stopped", "interrupted", "stopped", false},
+		// A run that may still be at its prompt still counts as interrupted.
+		{"idle", "unknown", "interrupted", "stopped", false},
 		{"working", "unknown", "unknown", "none", false},
 	} {
 		out := Format(ownedSnapshot(tt.core, ownedRow(tt.status, tt.owned)), testConfig())

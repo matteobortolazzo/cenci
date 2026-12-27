@@ -22,10 +22,13 @@ type SessionState struct {
 	// StatusAt is when a hook event last set Status, and StatusOrder that
 	// event's place among what the daemon saw. Both order it against Core's
 	// reports on an owned run (#2099).
-	StatusAt        time.Time
-	StatusOrder     uint64
-	AttentionSource string // permission-request, input-tool, action-required-title, native-alert
-	TaskName        string
+	StatusAt    time.Time
+	StatusOrder uint64
+	// SubagentQuestion says a subagent asked a pending question. It is
+	// meaningful only while Status is need-input.
+	SubagentQuestion bool
+	AttentionSource  string // permission-request, input-tool, action-required-title, native-alert
+	TaskName         string
 	// PromptTaskName is true after the first non-empty prompt label is pinned.
 	PromptTaskName bool
 	TmuxPane       string    // tmux pane ID (e.g. %5); empty = paneless session

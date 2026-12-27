@@ -203,15 +203,20 @@ func (o *ownedState) nextOrder() uint64 {
 
 // outdated says Core's change at c is newer than the hook status of sess: its
 // time is later and the daemon first saw it after it applied that status.
-// Neither alone proves it, as the clock can step back and a report can arrive
-// late. A missing time or a tie keeps the status.
+// Neither alone is enough, as the clock can step back and a report can arrive
+// late. A missing time or a tie keeps the status. Both can still hold for older
+// work: a clock step before the daemon saw it (docs/herdr-observation.md).
 func outdated(sess *frontend.SessionState, c coreTime) bool {
 	return !sess.StatusAt.IsZero() && c.seen > sess.StatusOrder && sess.StatusAt.UnixMilli() < int64(c.ms)
 }
 
 // hookStatus is sess's status as evidence about the run now: unknown once Core
-// has reported newer work, or, for running, a newer interruption.
+// has reported newer work, or, for running, a newer interruption. A subagent's
+// question stays: the run's work says nothing about it.
 func hookStatus(sess *frontend.SessionState, times coreTimes, interrupted bool) detect.Status {
+	if sess.Status == detect.StatusNeedInput && sess.SubagentQuestion {
+		return sess.Status
+	}
 	if outdated(sess, times.working) || sess.Status == detect.StatusRunning && interrupted && outdated(sess, times.status) {
 		return detect.StatusUnknown
 	}
@@ -273,7 +278,9 @@ type ownedEntry struct {
 	// published while the terminal was live.
 	published    bool
 	status, live ownedStatus
-	agent        string
+	// finished says the status is that of a terminal whose process exited.
+	finished bool
+	agent    string
 	// checked is the status whose observation a start check has just confirmed,
 	// recheckAt the earliest next check after a failed one.
 	checked   *ownedStatus
@@ -504,6 +511,7 @@ func (d *Daemon) bindOwned(e *ownedEntry) (status ownedStatus, due bool) {
 		// was never published has nothing proven to report; one that was comes
 		// back after an outage or a failed pass.
 		e.status, e.published = status, e.published || e.live != ownedUnknown
+		e.finished = b.Lifecycle == herdr.LifecycleFinished
 		return status, false
 	case e.published && e.status == status:
 	case e.checked != nil && *e.checked == status:
@@ -512,7 +520,7 @@ func (d *Daemon) bindOwned(e *ownedEntry) (status ownedStatus, due bool) {
 		e.checked = nil
 		return status, !d.now().Before(e.recheckAt)
 	}
-	e.live, e.checked, e.agent = status, nil, app
+	e.live, e.finished, e.checked, e.agent = status, false, nil, app
 	if app == "claude-code" {
 		e.agent = "claude"
 	}
@@ -685,13 +693,25 @@ func (d *Daemon) ownedOutcome(e *ownedEntry) ownedStatus {
 	return e.status
 }
 
+// rowStatus is the WindowState.Status of the run's row. Dispatch reads a
+// "stopped" row as a dead worker, so a client that was seen interrupted while
+// its terminal was live, and has not finished, reads unknown instead: it may
+// still sit at its prompt. A run interrupted by its terminal's end stays
+// "stopped", so a crashed worker is recovered.
+func (e *ownedEntry) rowStatus(status ownedStatus) string {
+	if status == ownedInterrupted && e.live == ownedInterrupted && !e.finished {
+		return ownedUnknown.window()
+	}
+	return status.window()
+}
+
 // ownedWindow is the run's row, with its hook session's details folded in. It
 // carries no launch ID, handle, host path or plain repository name: the broadcast
 // socket is mounted into sandboxes. HerdrTerminal lets a display pair the row
 // with its Core terminal instead of counting both.
 func (d *Daemon) ownedWindow(e *ownedEntry, status ownedStatus) watch.WindowState {
 	w := watch.WindowState{
-		WindowName: e.run.TerminalName, Status: status.window(), Agent: e.agent, HerdrTerminal: e.run.Address,
+		WindowName: e.run.TerminalName, Status: e.rowStatus(status), Agent: e.agent, HerdrTerminal: e.run.Address,
 		Owned: watch.OwnedHerdr, OwnedStatus: status.String(), Workflow: e.run.Workflow, RepoKey: herdr.RepoKey(e.run.Repository),
 	}
 	if sess := d.ownedSession(e); sess != nil {

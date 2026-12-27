@@ -1130,7 +1130,8 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 		shows("working", "running")
 		attention(0)
 		f.report(second, idle)
-		shows("interrupted", "stopped")
+		// Its client still runs at its prompt, so the row never reads stopped.
+		shows("interrupted", "unknown")
 		attention(0)
 
 		// The later steps expect a waiting run and no hook session.

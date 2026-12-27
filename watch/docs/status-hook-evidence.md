@@ -244,14 +244,21 @@ exited or before stopping the attended terminal.
 A mixed version is a run that gets hook events while Watch also reads Core
 ([#2099](https://github.com/matteobortolazzo/cenci/issues/2099),
 [the rule](herdr-observation.md#order-of-hook-and-core-evidence)). These results
-come from fake agents in the [daemon tests](../internal/daemon/herdrowned_test.go)
-and the `mixed clients` step of the [owned-run test](../herdr_observation_test.go),
-not from native clients. Native mixed-version verification is still pending.
+come from fake agents and reports in the
+[daemon tests](../internal/daemon/herdrowned_test.go) and the `mixed clients`
+step of the [owned-run test](../herdr_observation_test.go), not from native
+clients. Native mixed-version verification is still pending.
+
+A Claude batch run reports to Core only through the
+[formatter's adapter](status-hook-cutover.md#claude-batch-adapter), which
+`cenci run` puts around its built-in Claude `ci-repair`, `babysit-review` and
+`merge-repair` workers.
 
 | Client | Mode | Status from | Result | Evidence |
 |---|---|---|---|---|
 | Claude Code | attended | hooks and Core | One row with one status. A question whose follow-up was lost clears on newer Core work, a later question still waits, and an interruption reads `interrupted` | simulated |
-| Claude Code | batch | hooks alone | The hook's status. Core gets no client report ([batch verdict](#batch-verdict)) | simulated |
+| Claude Code | batch, with the adapter | hooks and Core | One row with one status: `working` until the result, then `turn complete` for Core's `done` or `failed` for its `error` | simulated |
+| Claude Code | batch, without it | hooks alone | The hook's status. Core gets no client report ([batch verdict](#batch-verdict)) | simulated |
 | Codex | attended | hooks and Core | As Claude Code attended. For `choice`, the question is known only from the hook, and Core's `done` does not clear it | simulated |
 | Codex | batch | hooks alone | The hook's status. Core gets no client report | simulated |
 

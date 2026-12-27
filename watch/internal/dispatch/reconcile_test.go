@@ -308,7 +308,9 @@ func TestReconcileUnseenCoreWorkerNarrow(t *testing.T) {
 }
 
 // An owned Herdr run's row (#2062) counts for liveness like any window: a
-// running or waiting run holds the ticket, a stopped one is recovered.
+// running or waiting run holds the ticket, a stopped one is recovered. The
+// daemon publishes a run that is idle after an interruption as unknown, so it
+// holds its ticket too (#2099).
 func TestReconcileOwnedRowLiveness(t *testing.T) {
 	for _, tt := range []struct {
 		status, owned string
@@ -316,13 +318,15 @@ func TestReconcileOwnedRowLiveness(t *testing.T) {
 	}{
 		{"running", "working", true},
 		{"need-input", "waiting for input", true},
+		{"unknown", "interrupted", true},
+		{"unknown", "unknown", true},
 		{"stopped", "interrupted", false},
 	} {
-		t.Run(tt.status, func(t *testing.T) {
+		t.Run(tt.status+" "+tt.owned, func(t *testing.T) {
 			in := workingInputs()
 			in.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{{
-				WindowName: "42-implement-0123abcd", Status: tt.status, Owned: watch.OwnedHerdr,
-				OwnedStatus: tt.owned, Workflow: "implement", RepoKey: herdr.RepoKey("o/r"),
+				WindowName: "42-implement-0123abcd", Agent: "claude", Status: tt.status, HerdrTerminal: "t1",
+				Owned: watch.OwnedHerdr, OwnedStatus: tt.owned, Workflow: "implement", RepoKey: herdr.RepoKey("o/r"),
 			}}}
 			res := Reconcile(in)
 

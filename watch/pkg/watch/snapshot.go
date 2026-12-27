@@ -166,12 +166,13 @@ type WindowState struct {
 	SessionID string `json:"session_id,omitempty"`
 	// Owned is the provenance of an entry for a run cenci launched and keeps a
 	// record of (#1683): OwnedHerdr for a Herdr run, empty for every other
-	// entry. An owned entry is counted in Summary by its status like any window,
-	// but never takes a worker slot (IsOwnedRun). Owned entries never carry a
-	// launch ID, handle or host path: the broadcast socket is mounted into
-	// sandboxes. Owned and the four fields below are omitted from the JSON when
-	// empty. A line too long for its readers drops those four first, and then
-	// the whole entry, never Owned alone.
+	// entry. An owned entry is counted in Summary like any window (an interrupted
+	// one as stopped, even where its Status reads unknown because its client may
+	// still be at its prompt), but never takes a worker slot (IsOwnedRun). Owned
+	// entries never carry a launch ID, handle or host path: the broadcast socket
+	// is mounted into sandboxes. Owned and the four fields below are omitted from
+	// the JSON when empty. A line too long for its readers drops those four first,
+	// and then the whole entry, never Owned alone.
 	Owned string `json:"owned,omitempty"`
 	// OwnedStatus is what the daemon derives for the owned run: "working",
 	// "waiting for input", "interrupted", "turn complete", "workflow complete",
