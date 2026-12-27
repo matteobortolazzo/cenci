@@ -1265,7 +1265,7 @@ enabled or cenci is updated. CI/review repair dispatch waits while that
 conflict episode is active. An active repair window suppresses duplicate launches,
 including across head changes. If that worker exits with conflicts remaining, babysit
 retries at the same head SHA, up to three launches per continuous conflict episode;
-an exhausted budget opens an attention window. An ambiguous resolution still needs a human. Babysit keeps polling
+an exhausted budget opens an attention session. An ambiguous resolution still needs a human. Babysit keeps polling
 at its normal interval and releases the hold once GitHub confirms the conflict has
 cleared and that merge worker has ended — no re-arm required.
 
@@ -1292,8 +1292,9 @@ never switches by itself. See [watch/docs/babysit.md](../watch/docs/babysit.md#l
 **Arming on Herdr Core.** `cenci babysit <pr>` needs no tmux. From a tmux pane, or with
 `--session`, it records tmux; otherwise it records Herdr Core (`--backend herdr|tmux` picks).
 A tracked sandboxed Core terminal with no pane can arm too; one started with `cenci open` has
-no run record and needs a host arm. A Core-armed supervisor starts `ci-repair`, `merge-repair`
-and `babysit-review` on Core, but no `babysit-attention` session yet. An unavailable Core holds it
+no run record and needs a host arm. A Core-armed supervisor starts `ci-repair`, `merge-repair`,
+`babysit-review` and `babysit-attention` on Core; the attention session opens once per hold
+episode. An unavailable Core holds it
 as `needs-input` with `Herdr Core is not available`, cleared by the next step the hold names; with
 no recorded endpoint or target it holds until `cenci babysit reset <pr> --backend herdr`.
 Automerge holds while the capacity ledger has a repair entry for the PR or cannot be read. See

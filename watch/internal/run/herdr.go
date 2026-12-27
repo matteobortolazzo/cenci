@@ -151,6 +151,16 @@ func callerSpace(opts Opts) string {
 	return id
 }
 
+// maybeSpawned is a failed untracked launch whose terminal may exist (#2125): it
+// keeps err's text and matches ErrWindowSpawned, so `cenci run` exits 3, the only
+// signal a caller of an untracked launch gets. A tracked launch needs none,
+// because its run evidence decides.
+type maybeSpawned struct{ err error }
+
+func (e maybeSpawned) Error() string        { return e.err.Error() }
+func (e maybeSpawned) Unwrap() error        { return e.err }
+func (e maybeSpawned) Is(target error) bool { return target == ErrWindowSpawned }
+
 // heldStderrCap bounds what heldStderr keeps back; Core's refusal text is a line.
 const heldStderrCap = 16 << 10
 
@@ -223,6 +233,13 @@ func probeName(endpoint, name string) herdr.Result {
 // A reserved launch that Core refuses while a live terminal already holds the
 // terminal name (Core keeps --name unique among live terminals) fails with one
 // line naming the cause and the fix instead of Core's own stderr (#1669).
+//
+// An untracked launch whose terminal may exist (herdr-core ended by a signal, ran
+// past the timeout or left its pipes open, returned an unreadable receipt, or the
+// address could not be written) returns a maybeSpawned error (#2125). A herdr-core
+// that never started, or that ended with its own non-zero status, does not: that
+// status is read as a refusal, although a Core server killed mid-launch can also
+// cause it (docs/herdr-run-identity.md, "Herdr Core behavior").
 func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance string, request remoteRequest, ticket, agent string, out io.Writer, ensureDaemon func(), result *RemoteResult) error {
 	remoteControl := request.identity.Name
 	dir, err := launchRepoDir(opts.Dir)
@@ -320,6 +337,14 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		cmd.Stderr = held
 	}
 	data, err := cmd.Output()
+	// mayHaveSpawned marks a failure that may have left a terminal, for an
+	// untracked launch only (maybeSpawned).
+	mayHaveSpawned := func(err error) error {
+		if rr == nil {
+			return maybeSpawned{err}
+		}
+		return err
+	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		refused := errors.As(err, &exitErr) && !killedBySignal(err)
@@ -329,7 +354,11 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 			// signal ended and any other failure after it started: neither can prove
 			// that herdr-core had not created the terminal yet.
 			held.flush()
-			return fmt.Errorf("unknown Herdr Core launch status: %w; inspect herdr-core ls before retrying", err)
+			unknown := fmt.Errorf("unknown Herdr Core launch status: %w; inspect herdr-core ls before retrying", err)
+			if notStarted {
+				return unknown
+			}
+			return mayHaveSpawned(unknown)
 		}
 		launchErr := fmt.Errorf("launching Herdr terminal %q: %w", name, err)
 		if rr != nil {
@@ -343,6 +372,9 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 			held.flush()
 			return rr.release(launchErr)
 		}
+		if !refused && !notStarted {
+			return mayHaveSpawned(launchErr)
+		}
 		return launchErr
 	}
 	held.flush()
@@ -350,7 +382,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		Address string `json:"address"`
 	}
 	if json.Unmarshal(data, &receipt) != nil || !herdrLocalAddress.MatchString(receipt.Address) {
-		return fmt.Errorf("invalid Herdr Core launch receipt; inspect herdr-core ls before retrying")
+		return mayHaveSpawned(errors.New("invalid Herdr Core launch receipt; inspect herdr-core ls before retrying"))
 	}
 	confirmRefused := false
 	if rr != nil {
@@ -376,7 +408,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 			}
 		}
 		if _, err = fmt.Fprintln(out, receipt.Address); err != nil {
-			return err
+			return mayHaveSpawned(err)
 		}
 	}
 	if remoteControl != "" {

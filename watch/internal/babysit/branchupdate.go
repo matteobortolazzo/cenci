@@ -121,7 +121,8 @@ type branchUpdateTick struct {
 	blocked  bool
 	// live reads (once per tick) the repair workers of this PR.
 	live func() (workerLiveness, error)
-	// checkpoint persists the state before the call (nil: not persisted).
+	// checkpoint persists the state before the call, and before a Core attention
+	// launch (nil: not persisted).
 	checkpoint func() error
 }
 
@@ -137,7 +138,7 @@ type branchUpdateTick struct {
 func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issuedNow bool, err error) {
 	settleBranchUpdate(s, pr)
 	if branchUpdateHeld(s) {
-		return false, false, notifyBranchUpdateHold(s)
+		return false, false, notifyBranchUpdateHold(s, bt.checkpoint)
 	}
 	// Only a clean BEHIND PR is updated; a conflict goes to merge-repair, and
 	// UNKNOWN (or any other mergeable value) is re-read next tick.
@@ -160,7 +161,7 @@ func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issue
 		return false, false, nil
 	}
 	if pr.IsCrossRepository != nil && *pr.IsCrossRepository {
-		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedFork, "")
+		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedFork, "", bt.checkpoint)
 	}
 
 	// A branch writer this tick launched, or one refused for capacity that will
@@ -201,9 +202,9 @@ func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issue
 	}
 	switch {
 	case pf.isInMergeQueue:
-		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedMergeQueue, "")
+		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedMergeQueue, "", bt.checkpoint)
 	case pf.isCrossRepository:
-		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedFork, "")
+		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedFork, "", bt.checkpoint)
 	case pf.headRefOID != pr.HeadRefOID || pf.baseRefOID != pr.BaseRefOID:
 		fmt.Printf("PR #%s: branch update skipped: the PR head or base moved since this tick read it; re-evaluating next tick\n", s.PR)
 		return false, false, nil
@@ -236,7 +237,7 @@ func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issue
 		"-f", "pullRequestId="+pf.id,
 		"-f", "expectedHeadOid="+pr.HeadRefOID,
 	)
-	return classifyBranchUpdate(s, pr, stdout, stderr, callErr)
+	return classifyBranchUpdate(s, pr, stdout, stderr, callErr, bt.checkpoint)
 }
 
 // classifyBranchUpdate turns the mutation's outcome into the record. A success
@@ -244,14 +245,14 @@ func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issue
 // head may still be the old one, and only a later tick's read that sees the head
 // move records it as updated. FORBIDDEN is unsupported (branch protection); every
 // other error, a timeout included, is one counted failed attempt.
-func classifyBranchUpdate(s *State, pr prView, stdout, stderr string, callErr error) (inFlight, issuedNow bool, err error) {
+func classifyBranchUpdate(s *State, pr prView, stdout, stderr string, callErr error, checkpoint func() error) (inFlight, issuedNow bool, err error) {
 	errs := decodeGraphQLErrors(stdout)
 	if callErr == nil && len(errs) == 0 && branchUpdateReturnedPullRequest(stdout) {
 		fmt.Printf("PR #%s: branch update issued for head %s on base %s\n", s.PR, pr.HeadRefOID, pr.BaseRefOID)
 		return true, true, nil
 	}
 	if slices.ContainsFunc(errs, func(e graphQLError) bool { return e.Type == graphQLForbidden }) {
-		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedProtection, branchUpdateFailureReason(callErr, stderr, errs))
+		return false, false, markBranchUpdateUnsupported(s, pr, unsupportedProtection, branchUpdateFailureReason(callErr, stderr, errs), checkpoint)
 	}
 	r := s.BranchUpdate
 	r.Outcome = branchUpdateFailed
@@ -260,7 +261,7 @@ func classifyBranchUpdate(s *State, pr prView, stdout, stderr string, callErr er
 	fmt.Printf("PR #%s: branch update failed (attempt %d of %d): %s\n", s.PR, r.FailedAttempts, branchUpdateCap, r.Reason)
 	if branchUpdateExhausted(r) {
 		fmt.Printf("PR #%s: %s\n", s.PR, noteBranchUpdateExhausted)
-		return false, false, notifyBranchUpdateHold(s)
+		return false, false, notifyBranchUpdateHold(s, checkpoint)
 	}
 	return false, false, nil
 }
@@ -322,28 +323,27 @@ func settleBranchUpdate(s *State, pr prView) {
 
 // markBranchUpdateUnsupported records the PR as unsupported (no further attempt)
 // and sends the one attention notice.
-func markBranchUpdateUnsupported(s *State, pr prView, reason, detail string) error {
+func markBranchUpdateUnsupported(s *State, pr prView, reason, detail string, checkpoint func() error) error {
 	s.BranchUpdate = &branchUpdate{HeadSHA: pr.HeadRefOID, BaseSHA: pr.BaseRefOID, Outcome: branchUpdateUnsupported, Reason: reason, AttemptedAt: time.Now().UTC()}
 	if detail != "" {
 		fmt.Printf("PR #%s: branch update refused: %s\n", s.PR, detail)
 	}
 	fmt.Printf("PR #%s: %s\n", s.PR, branchUpdateHold(s))
-	return notifyBranchUpdateHold(s)
+	return notifyBranchUpdateHold(s, checkpoint)
 }
 
-// notifyBranchUpdateHold launches the one babysit-attention session of a hold. A
-// launch failure, or a target no worker can launch on (#1682), leaves Notified
-// unset, so a later tick retries it.
-func notifyBranchUpdateHold(s *State) error {
+// notifyBranchUpdateHold launches the one babysit-attention session of a hold
+// (openAttention). A launch that opened nothing, or a target no worker can launch
+// on (#1682), leaves Notified unset, so a later tick retries it.
+func notifyBranchUpdateHold(s *State, checkpoint func() error) error {
 	r := s.BranchUpdate
 	if r == nil || r.Notified || !branchUpdateHeld(s) || holdWorkerLaunch(s, "babysit-attention") {
 		return nil
 	}
-	if err := launch(s, "babysit-attention", s.PR+" "+branchUpdateHold(s), nil); err != nil {
+	if err := openAttention(s, s.PR+" "+branchUpdateHold(s), checkpoint, func(sent bool) { r.Notified = sent }); err != nil {
 		recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
 		return err
 	}
-	r.Notified = true
 	return nil
 }
 

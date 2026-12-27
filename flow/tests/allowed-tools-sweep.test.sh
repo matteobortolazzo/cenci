@@ -475,6 +475,7 @@ Bash(cenci pipeline followup:*)
 Bash(git remote get-url:*)
 Bash(git worktree list:*)
 Bash(git pull --rebase:*)
+Bash(git check-ref-format:*)
 Bash(git diff --name-only:*)
 Bash(git add:*)
 Bash(git commit:*)
@@ -482,6 +483,7 @@ Bash(git push origin:*)
 Bash(jq -n:*)
 Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)
 Bash(printenv CENCI_ATTENDED)
+Bash(printenv CENCI_RUN_REPO)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*)
 Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)'
   check_bash_grant_set "${address_review_path}" "${ADDRESS_REVIEW_EXPECTED_GRANTS}" "skills/address-review/SKILL.md"
@@ -502,7 +504,7 @@ Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
   while IFS= read -r cmd; do
     [[ -n "${cmd}" ]] || continue
     case "${cmd}" in
-      "git remote get-url"*|"git worktree list"*|"git pull --rebase"*|"git diff --name-only"*|"git add"*|"git commit"*|"git push origin"*) ;;
+      "git remote get-url"*|"git worktree list"*|"git pull --rebase"*|"git check-ref-format"*|"git diff --name-only"*|"git add"*|"git commit"*|"git push origin"*) ;;
       *) fail "skills/address-review/SKILL.md: ungranted git invocation: [${cmd}]" ;;
     esac
   done < <(extract_bash_fences "${address_review_path}" | grep -oE '\bgit [A-Za-z-]+( [A-Za-z-]+){0,2}' | LC_ALL=C sort -u)
@@ -515,6 +517,15 @@ Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
     esac
   done < <(extract_bash_fences "${address_review_path}" | grep -oE '\bgh [a-z]+( [a-z]+)?' | LC_ALL=C sort -u)
 fi
+
+# =====================================================================
+# skills/ci-repair/SKILL.md and skills/merge-repair/SKILL.md (#2125): the one
+# read their repository rule needs, exact (no `:*`).
+# =====================================================================
+
+for repair_skill in ci-repair merge-repair; do
+  check_bash_grant_set "${FLOW_DIR}/skills/${repair_skill}/SKILL.md" 'Bash(printenv CENCI_RUN_REPO)' "skills/${repair_skill}/SKILL.md"
+done
 
 # =====================================================================
 # skills/configure/SKILL.md -- exempted from the invocation-vs-grant scan

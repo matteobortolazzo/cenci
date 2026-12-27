@@ -604,6 +604,8 @@ Every other Herdr launch stays untracked and keeps today's launch: free-text
 tickets, `review`, `address-review`, `configure` and other workflows, a repository
 with no GitHub `origin` and no `--repo`, and a custom `sandboxCommand`. They pass no `--name`, write
 no record and print only the terminal address, so repeating one launches again. An
+untracked launch that fails after its terminal may already exist exits `3` (see the
+`cenci run` exit statuses under [Dispatching workflows](#dispatching-workflows-cenci-run)). An
 origin that is not confirmed absent is not an absent origin: only git saying there is
 no repository here or above, or that it has no `origin` remote, or an origin that is
 not GitHub, is confirmed. A linked worktree whose git directory is missing (as for
@@ -1674,10 +1676,18 @@ Codex adapter check does not (see its entry):
 
 `cenci run` exit statuses: `0` launched (a failure to record `@cenci-repo-dir` on the
 new window only prints a warning); `1` refused or failed before the window was
-spawned; `2` usage error; `3` the window was spawned but a post-spawn step (setting
-`automatic-rename off`) failed, so an agent session is starting even though `run`
-reports an error. `cenci babysit` counts a `3` from a `ci-repair` or `babysit-review`
-launch as dispatched instead of launching a second worker.
+spawned; `2` usage error; `3` the window or terminal exists, or may exist, although
+`run` reports an error. On tmux, `3` means the window was spawned but a post-spawn step
+(setting `automatic-rename off`) failed, so an agent session is starting. On an untracked
+Herdr Core launch, `3` means `herdr-core` was ended by a signal, ran past the 30-second
+launch timeout or left its pipes open, returned an unreadable receipt, or the terminal
+address could not be written; check `herdr-core ls` before launching again. An untracked
+launch that Core refuses with `herdr-core`'s own exit status, or whose `herdr-core` never
+started, exits `1`. Tracked launches do not exit `3` for those five failures, because the
+run record decides (see [Tracked launches](#tracked-launches-on-herdr-core)).
+`cenci babysit` counts a `3` from a `ci-repair` or `babysit-review`
+launch as dispatched instead of launching a second worker, and a `3` from a Core
+`babysit-attention` launch as sent.
 
 The `2` cases for `--tmux-socket` (ticket #1431) both print one stderr line and
 create no window: a value that is not an absolute path, or that holds a tab or newline
@@ -4628,7 +4638,8 @@ directory (`git rev-parse --show-toplevel`, or `--dir`) in the state file *befor
 the first poll. From a tmux pane, or with `--session`, it records tmux and that
 session; otherwise it records Herdr Core, so no tmux is needed (#1682).
 `--backend herdr|tmux` picks explicitly. A Core-armed supervisor starts `ci-repair`,
-`merge-repair` and `babysit-review` on Herdr Core, but no `babysit-attention` yet; see
+`merge-repair`, `babysit-review` and `babysit-attention` on Herdr Core, the last one
+once per hold episode; see
 [Launch target](docs/babysit.md#launch-target-1711). With tmux, every later
 `ci-repair`/`merge-repair`/`babysit-attention`/
 `babysit-review` launch targets that recorded session explicitly, rather than
@@ -4672,7 +4683,8 @@ close it once its edits are preserved). An unreadable pane inventory,
 or a recorded session that no longer exists, fails the tick without launching. An ended
 worker (dead pane or no window) is retried at the same head until the budget is used.
 A `cenci run` exit status 3 (window spawned, post-spawn setup failed) counts as a
-dispatched attempt. Every one of these launches (`ci-repair`, `merge-repair` and
+dispatched attempt, and on Herdr Core a `babysit-attention` launch that exits 3 counts as
+sent. Every one of these launches (`ci-repair`, `merge-repair` and
 `babysit-review`, not `babysit-attention`) first reserves a slot against `dispatch.concurrencyCap`
 in the shared admission ledger (see [Shared worker limit](#shared-worker-limit-and-the-admission-ledger)):
 with the host full, or the ledger, the limits or the daemon snapshot unreadable, the
@@ -5094,8 +5106,7 @@ work (ticket #1601):
   from a tmux pane or arm on the host.
 
 The recovery steps are the same on Linux and macOS. A host arm outside tmux records
-Herdr Core, which starts repair and review workers but no attention session yet, so arm
-from a host tmux pane when you want one. A request with neither a pane nor a launch ID gets the missing-identity
+Herdr Core, which starts the repair, review and attention workers. A request with neither a pane nor a launch ID gets the missing-identity
 text, and a non-empty pane that is not `%<digits>` is refused with
 `tmux pane must match %<digits>` whatever its launch ID.
 
@@ -5414,7 +5425,8 @@ keeps polling, without launching duplicates even if the head changes. If the wor
 exits while conflicts remain, it retries at the same head SHA. A GitHub read that
 reports no conflict while that worker still runs keeps the episode until it ends. It
 defers CI and review repair dispatch during the conflict episode. After three repair launches,
-an unresolved conflict opens a deduplicated `babysit-attention` window and sets
+an unresolved conflict opens a deduplicated `babysit-attention` session (once per head on
+tmux, once per conflict episode on Herdr Core) and sets
 `Status = "needs-input"`; polling continues so a later confirmed conflict-free state
 releases the hold and resets the budget. Unknown mergeability never resets that budget.
 
@@ -5457,9 +5469,10 @@ CI repair has its own, separate budget, also capped at `fixCap` (3). A worker th
 ended without the checks going green is retried at the same head, one launch per tick,
 while a live CI, merge or review worker suppresses every other repair launch. After three
 `ci-repair` launches, the next failing, non-conflicting tick with no live worker records `ciRepairPaused`,
-sets `Status = "needs-input"` and opens one `babysit-attention` window for that
+sets `Status = "needs-input"` and opens one `babysit-attention` session for that
 episode (`ciCapNotified` marks it sent, so later failing heads and supervisor restarts
-do not reopen it; a failed launch is retried with backoff). The supervisor does not
+do not reopen it; a launch that opened nothing is retried with backoff, see
+[Launch target](docs/babysit.md#launch-target-1711) for Herdr Core). The supervisor does not
 exit: it keeps its PID and keeps polling, reconciling review feedback, repairing
 conflicts on the merge-repair budget and detecting MERGED or CLOSED. Only a fresh green
 read of the current head on a tick with no conflict hold and no live CI, merge or review worker

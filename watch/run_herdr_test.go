@@ -1085,6 +1085,74 @@ echo '{"installed":[{"pluginId":"cenci@cenci","version":"1","installed":true,"en
 	}
 }
 
+// attentionArgs is the `cenci run` command line babysit gives an attention
+// launch on Core, which is untracked.
+func attentionArgs(repo string) []string {
+	return []string{"run", "babysit-attention", "42 CI retry cap reached", "--backend", "herdr",
+		"--dir", repo, "--repo", "acme/widgets", "--unattended"}
+}
+
+// #2125: an untracked launch that may have opened a terminal exits 3, the only
+// signal babysit gets. A refusal with its own status, and a launcher that never
+// started, exit 1. The stderr text is the same either way. The timeout case runs
+// the real 30-second bound.
+func TestRunHerdrUntrackedUncertainLaunchExitsThree(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, ctl, stderr string
+		code                      int
+	}{
+		{"ended by a signal", "#!/bin/sh\nkill -KILL $$\n", "", "launching Herdr terminal", 3},
+		{"past the launch timeout", "#!/bin/sh\nexec sleep 60\n", "", "unknown Herdr Core launch status", 3},
+		{"pipes left open", "#!/bin/sh\nsleep 5 &\necho '{\"address\":\"t1\"}'\n", "", "unknown Herdr Core launch status", 3},
+		{"unreadable receipt", "", "bad-receipt", "invalid Herdr Core launch receipt", 3},
+		{"refused by Core", "#!/bin/sh\necho 'core server unavailable' >&2\nexit 9\n", "", "core server unavailable", 1},
+		{"never started", "#!/no/such/interpreter\n", "", "launching Herdr terminal", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, "herdr")
+			repo := w.repo("widgets", "acme/widgets")
+			if tc.script != "" {
+				w.install("herdr-core", tc.script, w.coreLog)
+			}
+			if tc.ctl != "" {
+				w.ctl(tc.ctl)
+			}
+
+			res := execCenci(t, w.env, attentionArgs(repo)...)
+
+			if res.code != tc.code || res.stdout != "" || !strings.Contains(res.stderr, tc.stderr) {
+				t.Errorf("run = exit %d, stdout %q, stderr %q; want exit %d, no stdout and %q", res.code, res.stdout, res.stderr, tc.code, tc.stderr)
+			}
+			w.requireNoRecords()
+		})
+	}
+}
+
+// The terminal exists once Core has answered, so an address that cannot be
+// written exits 3 too.
+func TestRunHerdrUntrackedUnwrittenAddressExitsThree(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("no /dev/full to fail the write with: %v", err)
+	}
+	t.Cleanup(func() { _ = full.Close() })
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+	cmd := exec.Command(binaryPath, attentionArgs(repo)...)
+	var stderr bytes.Buffer
+	cmd.Env, cmd.Stdout, cmd.Stderr = w.env, full, &stderr
+
+	err = cmd.Run()
+
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 3 || !strings.Contains(stderr.String(), "no space left on device") {
+		t.Errorf("run = %v, stderr %q; want exit 3 naming the failed write", err, stderr.String())
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want the one terminal", n)
+	}
+}
+
 const (
 	coreHolder  = "0123456789abcdef01234567"
 	otherHolder = "89abcdef0123456789abcdef"

@@ -503,6 +503,93 @@ func TestConflictRepairRetryCapOpensAttentionUnderCodexBaseEnrollment(t *testing
 	assertFlagValue(t, args, "--agent", "codex")
 }
 
+// cappedCore is a Core-armed supervisor whose merge-repair budget is used up.
+// saved is the conflict notice marker the checkpoint last persisted, and atLaunch
+// records it at every attention launch.
+type cappedCore struct {
+	State
+	saved    string
+	atLaunch []string
+}
+
+func newCappedCore(t *testing.T) *cappedCore {
+	t.Helper()
+	c := &cappedCore{State: coreState()}
+	c.ConflictRepairSHA, c.ConflictFixAttempts = "abc", fixCap
+	stubCoreRun(t, newCoreSupervisor(t), func(h *coreHost, r coreRun) (string, string, error) {
+		if r.args[1] != "babysit-attention" || r.args[2] != "42 merge repair retry cap reached" {
+			t.Errorf("cenci run %q, want only the merge-cap attention", r.args)
+		}
+		c.atLaunch = append(c.atLaunch, c.saved)
+		return answerLaunched(h, r)
+	})
+	return c
+}
+
+func (c *cappedCore) tick(t *testing.T, view string) {
+	t.Helper()
+	var calls [][]string
+	withCommands(t, []string{view, `[]`, `[]`, `[]`}, &calls)
+	checkpoint := func() error { c.saved = c.ConflictNotifiedSHA; return nil }
+	if _, _, err := tickWith(&c.State, checkpoint); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	requireNoRun(t, calls) // no tmux-path `cenci run`
+}
+
+// P84: one Core attention session per merge-repair hold episode, its marker saved
+// before the launch.
+func TestConflictRepairCapOpensOneCoreAttentionPerEpisode(t *testing.T) {
+	s := newCappedCore(t)
+
+	s.tick(t, conflictingOpenPR("abc"))
+	s.tick(t, conflictingOpenPR("abc"))
+	s.tick(t, `{"state":"OPEN","headRefOid":"abc","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}`)
+	s.tick(t, conflictingOpenPR("abc"))
+
+	if !slices.Equal(s.atLaunch, []string{"abc"}) {
+		t.Fatalf("saved marker at each launch = %q, want one launch with abc saved", s.atLaunch)
+	}
+	if s.ConflictNotifiedSHA != "abc" || s.Status != "needs-input" || !strings.HasPrefix(s.WaitReason, reasonMergeRepairRetryCap) {
+		t.Errorf("state = notified %q status %q wait %q", s.ConflictNotifiedSHA, s.Status, s.WaitReason)
+	}
+
+	// The conflict clears, so the episode ends; the next used-up budget is a new one.
+	s.tick(t, cleanOpenPR("abc"))
+	if s.ConflictNotifiedSHA != "" {
+		t.Fatalf("ConflictNotifiedSHA = %q after the conflict cleared", s.ConflictNotifiedSHA)
+	}
+	s.ConflictRepairSHA, s.ConflictFixAttempts = "def", fixCap
+	s.tick(t, conflictingOpenPR("def"))
+	if len(s.atLaunch) != 2 {
+		t.Errorf("attention launches = %d, want 2 (one per episode)", len(s.atLaunch))
+	}
+}
+
+// A new head during the hold is the same episode on Core. tmux keeps its launch
+// per head.
+func TestConflictRepairCapNewHeadOpensNoSecondCoreSession(t *testing.T) {
+	s := newCappedCore(t)
+
+	s.tick(t, conflictingOpenPR("abc"))
+	s.tick(t, conflictingOpenPR("def"))
+
+	if len(s.atLaunch) != 1 || s.ConflictNotifiedSHA != "abc" {
+		t.Errorf("attention launches %d, notified %q; want 1 and abc", len(s.atLaunch), s.ConflictNotifiedSHA)
+	}
+
+	var calls [][]string
+	withCommands(t, []string{conflictingOpenPR("def"), `[]`, `[]`, `[]`}, &calls)
+	tmux := conflictState("codex")
+	tmux.ConflictRepairSHA, tmux.ConflictFixAttempts, tmux.ConflictNotifiedSHA = "abc", fixCap, "abc"
+	if _, _, err := tick(&tmux); err != nil {
+		t.Fatal(err)
+	}
+	if n := countWorkflowLaunches(calls, "babysit-attention"); n != 1 || tmux.ConflictNotifiedSHA != "def" {
+		t.Errorf("tmux attention launches %d, notified %q; want 1 and def", n, tmux.ConflictNotifiedSHA)
+	}
+}
+
 // A work hold gates merge-repair before anything else: no `cenci run`, and the
 // hold's own reason is recorded, not the missing-Claude one.
 func TestConflictRepairWorkHoldsStillGateMergeRepair(t *testing.T) {

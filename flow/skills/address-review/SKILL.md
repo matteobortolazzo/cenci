@@ -5,7 +5,7 @@ compatibility: Requires Claude Code tools, interactive gates, and cenci pipeline
 argument-hint: <pr-number> [additional context] | --notes <abs-path> [--worktree <abs-path>] [additional context]
 disable-model-invocation: true
 user-invocable: true
-allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr view:*), Bash(gh pr checkout:*), Bash(gh pr comment:*), Bash(gh pr edit:*), Bash(gh api repos/:*), Bash(gh issue view:*), Bash(cenci pipeline followup:*), Bash(git remote get-url:*), Bash(git worktree list:*), Bash(git pull --rebase:*), Bash(git diff --name-only:*), Bash(git add:*), Bash(git commit:*), Bash(git push origin:*), Bash(jq -n:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(printenv CENCI_ATTENDED), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*), Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
+allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr view:*), Bash(gh pr checkout:*), Bash(gh pr comment:*), Bash(gh pr edit:*), Bash(gh api repos/:*), Bash(gh issue view:*), Bash(cenci pipeline followup:*), Bash(git remote get-url:*), Bash(git worktree list:*), Bash(git pull --rebase:*), Bash(git check-ref-format:*), Bash(git diff --name-only:*), Bash(git add:*), Bash(git commit:*), Bash(git push origin:*), Bash(jq -n:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(printenv CENCI_ATTENDED), Bash(printenv CENCI_RUN_REPO), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*), Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
 ---
 
 > **Codex Plan-mode gate**: In Codex only (Claude Code ignores this block), evaluate this gate from this text alone, before any tool call and before the Client dispatch below. `<target>` is the PR number, or `local-<slug>` in local notes mode. When a refusal below applies, make no tool call (no read, no shell, no `require-runtime.sh`), print only that one line with no text before or after it (no skill-usage announcement, such as which skill you are using), and end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request.
@@ -53,6 +53,48 @@ Split `$ARGUMENTS` into:
 A `--receipt-nonce <nonce>` token (with the `discussion:<id>=<sha256>[:untrusted]` tokens that follow it) is launch machinery from `cenci babysit`, not user context — the finite receipt branch below owns it.
 
 Read any relevant `docs/<topic>.md` files for the work area before addressing comments. If a legacy `.claude/rules/lessons-learned.md` exists in the project, read it as fallback.
+
+**Repository.** Before any `gh` call or write, run `printenv CENCI_RUN_REPO` as its own shell call: it
+prints the repository the launch supplies. The variable is unset only when that call exits 1 and prints
+nothing, and empty only when it exits 0 and prints an empty line. Every other result without a value (a
+denial, exit 126 or 127, a timeout) stops the run with no write and is never read as unset. A value is valid
+only when it matches `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` and neither part is `.` or `..` or starts with `-`;
+a set, non-empty value that fails this check stops the run with no write. A valid value is `<owner>/<repo>`
+for every `gh` call: pass `--repo <owner>/<repo>` on each one (`gh api` names it in its
+`repos/<owner>/<repo>/` path instead), and never choose the repository from `origin`. With a supplied value,
+`origin` is read only to compare, ignoring letter case: an `origin` that names another repository, cannot be
+read, or has any other shape stops the run before any write, because `git push origin` follows the checkout.
+Read it with `git remote get-url origin`; a URL containing `?`, `#`, `\`, whitespace or a control character
+(the line break that ends it aside) stops the run before anything is dropped from it. Reduce any other URL to
+`<owner>/<repo>`: in the https form only, first drop any userinfo from the host segment
+(between `https://` and the next `/`, everything through its
+last `@`, never an `@` after that `/`) and then strip one trailing `/`; in every form then strip one trailing
+`.git`. The only accepted shapes are `https://github.com/<owner>/<repo>`, `git@github.com:<owner>/<repo>` and
+`ssh://git@github.com/<owner>/<repo>`: the host is exactly `github.com`, so a URL with a port stops. A push
+URL can differ from that one, so with a supplied value also run `git remote get-url --push --all origin` and
+parse every line it prints the same way: any push URL that names another repository or has any other shape
+stops the run before any write too, as does a failed or empty read. Report the stop and advise the user to
+update `origin` to the supplied repository; never change `origin` yourself and never print any of its URLs.
+A checkout that still uses a renamed repository's old name stops this way too. Without a supplied repository
+(unset or empty) this rule adds no check and no stop: the repository is resolved as this procedure's own
+'Without a supplied repository' line says.
+
+**Without a supplied repository.** Take `<owner>/<repo>` from the URL `git remote get-url origin` prints,
+whatever its form (`git@github.com:owner/repo.git` gives `owner/repo`), and use it in the `gh` commands
+below, except `gh pr checkout`, which runs without `--repo`.
+
+**Push destination.** In a PR run, settle this from the Step 1A read before Step 2B and before any pull or
+edit that depends on the checkout. `<headRefName>` reaches a shell command only after it matches
+`^[A-Za-z0-9._/-]+$` (a name that starts with `-` is rejected like a pattern failure), and then only after
+`git check-ref-format refs/heads/<headRefName>` exits 0, run as its own Bash call. A rejected name means no pull and no push, and no command that carries the name is run or
+shown. With a supplied repository the only push is `git push origin HEAD:refs/heads/<headRefName>`, and you
+pull and push only when `isCrossRepository` reads exactly `false`: `true`, a missing value, a failed or
+unreadable read or a rejected branch name means no pull and no push. Without a supplied repository, push as
+Step 6B shows, after the same branch-name check. When this rule withholds the push, say why, and no reply or
+report says the change was pushed. This rule takes precedence over Step 2C, Step 6B and the finite receipt
+branch's push handling.
+
+Skip the **Repository.** rule in local notes mode, which makes no `gh` call and no push.
 
 **PR binding check.** Run it before the first question, and again after a context reset. Skip it in local notes mode and in the finite receipt branch below, which asks nothing. It runs only when the PR number matches `^[0-9]+$`. The main checkout is the first `worktree <path>` entry of this listing:
 
@@ -122,6 +164,14 @@ The `cenci babysit` supervisor launches this skill as its finite `babysit-review
 
 **Arguments.** The nonce must match `^[0-9a-f]{32}$`. Each token must match `^discussion:[0-9]+=[0-9a-f]{64}(:untrusted)?$` (a decimal `<id>`, a 64-hex `<sha256>` and an optional `:untrusted` suffix), and no duplicate `<id>`. If any of this fails, post nothing, report the argument error and stop — the supervisor holds on the missing receipt and a human recovers with `cenci babysit resolve`.
 
+**Repository stop.** A stop under the **Repository.** rule takes precedence over the table below: post nothing, not even a receipt with `failed` keys, because a receipt is a write. The supervisor then holds on the missing receipt.
+
+**Fork PR.** With a supplied repository, take the **Push destination.** read before Step 2B. Unless
+`isCrossRepository` reads exactly `false` and the branch name passes its check, make no edit and no push:
+every key that needs a change is `blocked`, inline and review items get no fix, and the receipt is still posted.
+This skips Step 2B, Step 2C, Phase 4 and Steps 6A and 6B. A rejected branch name does the same without a
+supplied repository.
+
 **No questions.** The branch asks nothing anywhere: Phase 3F is not run, and every point where the interactive path asks the user maps to a receipt outcome instead:
 
 | Interactive ask-the-user point | Finite handling |
@@ -135,7 +185,7 @@ The `cenci babysit` supervisor launches this skill as its finite `babysit-review
 
 **Work set and outcomes.**
 - Step 1C fetches PR conversation comments (`issues/<number>/comments`) together with the inline comments and reviews. The `discussion:` work set is exactly the listed ids: handle each by matching its comment id. A listed id missing from the fetch (deleted) is `failed`. A discussion comment that is not listed is never handled and never appears in the receipt. Inline (`comment:`) and review (`review:`) feedback is selected by Step 1D as usual and is not listed in the receipt. Apply **Author trust.** before Phase 3: `:untrusted` discussion keys and inline or review items from an author without write permission leave the set of work to act on.
-- Run Phases 1, 2 and 4 as written (Step 1D finding nothing actionable no longer stops the run — the receipt is still posted). Run Phase 3 through Step 3E only. In Phase 5, post inline thread replies as written; post no general PR comment (the receipt is the only conversation comment) and no followup ticket. Run Phase 6 Steps 6A through 6C as written, then post the receipt.
+- Run Phases 1, 2 and 4 as written (Step 1D finding nothing actionable no longer stops the run — the receipt is still posted). Run Phase 3 through Step 3E only. In Phase 5, post inline thread replies as written; post no general PR comment (the receipt is the only conversation comment) and no followup ticket. Run Phase 6 Steps 6A through 6C as written, then post the receipt. The **Fork PR.** rule above takes precedence over this bullet for the steps it names.
 - Outcome per listed key:
 
 | Outcome | When |
@@ -180,9 +230,9 @@ Fetch the PR metadata and all review comments.
 
 ## Step 1A: Fetch PR Metadata
 
-Extract owner/repo from `git remote get-url origin` (e.g. `git@github.com:owner/repo.git` → `owner/repo`), then run:
+Use the `<owner>/<repo>` of the **Repository.** rule (`## Context`), then run:
 ```bash
-gh pr view <number> --repo <owner>/<repo> --json number,title,body,headRefName,state,reviewDecision,reviews,reviewRequests,closingIssuesReferences,url
+gh pr view <number> --repo <owner>/<repo> --json number,title,body,headRefName,isCrossRepository,state,reviewDecision,reviews,reviewRequests,closingIssuesReferences,url
 ```
 
 `closingIssuesReferences` is the source of the `<original-ticket>` argument of `cenci pipeline followup` in Phase 5 (its first entry, the origin of the followup's `Related to #<original-ticket>` back-link) — it may be empty for ticketless PRs, in which case Phase 5 passes `--ticketless` instead. `url` is the `--pr-url` that call needs.
@@ -239,11 +289,17 @@ Scan the output for a worktree whose branch matches the PR's `headRefName`. Also
 
 **If no worktree exists**: Check out the PR branch:
 ```bash
-gh pr checkout <number>
+gh pr checkout <number> --repo <owner>/<repo>
 ```
 
 ## Step 2C: Ensure Branch is Up to Date
 
+**Push destination.** comes first (`## Context`): check the branch name as it says, and skip this pull on a
+rejected name, or with a supplied repository unless `isCrossRepository` reads exactly `false`.
+
+```bash
+git check-ref-format refs/heads/<headRefName>
+```
 ```bash
 git pull --rebase origin <headRefName>
 ```
@@ -515,12 +571,20 @@ If no files were changed (all comments were pushed back, clarified, or acknowled
 
 ## Step 6B: Push
 
+The **Push destination.** rule (`## Context`) takes precedence here: push nothing on a rejected branch name,
+or with a supplied repository unless `isCrossRepository` reads exactly `false`, and report why instead.
+
+With a supplied repository:
+```bash
+git push origin HEAD:refs/heads/<headRefName>
+```
+Without a supplied repository:
 ```bash
 git push origin <headRefName>
 ```
 
 If the push **fails** (e.g., an SSH remote with no keys in the container):
-1. Display the exact push command to the user
+1. Display the exact push command you ran to the user
 2. Explain that it likely needs an HTTPS remote (the container injects only `gh` HTTPS credentials, not SSH keys) or manual authentication
 3. Use `AskUserQuestion` ("Pushed, continue" / "Abort") to ask the user to run the push command manually and confirm before proceeding
 
@@ -549,6 +613,7 @@ PR #<number>: <title>
 - **Followup**: FAILED (<reason or exit code>) — items: <the Acknowledged items> — use this form instead when the capture failed
 
 Changes committed and pushed. Review re-requested from: <reviewer list>
+(when **Push destination.** withheld the push, replace "and pushed" with "but not pushed: <reason>")
 ```
 
 </details>
