@@ -329,12 +329,10 @@ func (p Placement) DirsOf(repo string) []string {
 // none of this is an error.
 //
 // Known gap: the config cannot tell an operator's alias from a swapped link.
-// An enrolled directory under a sandbox mount that is not itself enrolled can be
-// replaced with a link. Such a mount is all of ~/Repos for a sandbox opened
-// outside a git repository, or an unenrolled repository around an enrolled one.
-// The link's target then counts unless another repository's cleaned directory
-// holds it: a target that is not enrolled, or is enrolled only through an alias,
-// is still taken.
+// An enrolled directory that lives inside, or is aliased into, a checkout a
+// sandbox mounts can be replaced with a link. The link's target then counts
+// unless another repository's cleaned directory holds it: a target that is not
+// enrolled, or is enrolled only through an alias, is still taken.
 //
 // A missing file enrolls nothing. Everything else that leaves the answer
 // unknown is an error: a file Load refuses, a dir that is neither blank nor an
@@ -428,7 +426,8 @@ func PlaceCheckout(path, checkout string) (Placement, error) {
 			case p.Repo == "":
 				p.Repo = repo
 			case !strings.EqualFold(p.Repo, repo):
-				return Placement{}, fmt.Errorf("the checkout is in the enrolled directories of two repositories, %s and %s", p.Repo, repo)
+				return Placement{}, fmt.Errorf("the checkout is in the enrolled directories of two repositories, %s and %s; enroll each by its real "+
+					"path: run `cenci dispatch enroll --dir \"$(pwd -P)\"` from the repository's real directory", p.Repo, repo)
 			}
 		}
 	}

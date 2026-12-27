@@ -5956,8 +5956,9 @@ func (h hostRun) blockState(t *testing.T) {
 	}
 }
 
-// The refusal neither writes state (seeded) nor reads it (blocked: a read would
-// fail before the refusal does).
+// The refusal writes no state (seeded) and does not fail on a state read
+// (blocked: a read whose error is returned would surface first). A read whose
+// error is ignored, as in wake, is not caught.
 func TestHostCommandsInAnUnenrolledCheckoutRefuseARepositoryEnrolledElsewhere(t *testing.T) {
 	for _, verb := range hostVerbs() {
 		for state, blocked := range map[string]bool{"seeded state": false, "blocked state": true} {
