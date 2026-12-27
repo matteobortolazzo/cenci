@@ -262,7 +262,12 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 		}
 		return
 	}
+	// Sticky while the session waits: the main agent's Notification about a
+	// subagent's prompt names no agent.
+	sess.SubagentQuestion = status == detect.StatusNeedInput &&
+		(event.AgentID != "" || sess.Status == detect.StatusNeedInput && sess.SubagentQuestion)
 	sess.Status = status
+	sess.StatusAt, sess.StatusOrder = d.now(), d.owned.nextOrder()
 	// Track the #698 background-work hold for the sweep (#706): set exactly
 	// when a held main-agent Stop is applied, cleared by the main agent's next
 	// applied event. Subagent events (AgentID set) must not touch it — the

@@ -141,6 +141,42 @@ func TestObserveRecoversFromDroppedEventsAndRestart(t *testing.T) {
 	}
 }
 
+// A new subscription brings a snapshot without the transitions behind it, so the
+// observer carries what it saw of the same process (#2099).
+func TestObserveTurnFactsSurviveANewSubscription(t *testing.T) {
+	for _, tt := range []struct {
+		name                    string
+		started, before, rejoin uint64
+		want                    turnFacts
+	}{
+		{"unchanged", 100, 200, 200, turnFacts{200, 100, "idle"}},
+		{"changed meanwhile", 100, 200, 300, turnFacts{300, 100, ""}},
+		{"no time from Core", 0, 0, 0, turnFacts{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, opts := observerFixture(t)
+			out := observe(t.Context(), opts)
+			first := answer(t, ln, "[]", `{"seq":1,"terminals":[`+reportRow("t1", 22, 77, "working", tt.started)+`]}`)
+			next(t, out)
+			if _, err := fmt.Fprintf(first, `{"jsonrpc":"2.0","method":"event","params":{"seq":2,"type":"status","terminal":"t1","data":{"status":{"app":"claude-code","state":"idle"}%s}}}`+"\n", statusStamp(tt.before)); err != nil {
+				t.Fatal(err)
+			}
+			if seen := next(t, out); seen.Terminals["t1"].Status.State != "idle" {
+				t.Fatalf("the change never showed: %+v", seen.Terminals["t1"])
+			}
+			_ = first.Close()
+			if !next(t, out).Stale {
+				t.Fatal("stream disconnect did not mark cached view stale")
+			}
+			answer(t, ln, "[]", `{"seq":0,"terminals":[`+reportRow("t1", 22, 77, "idle", tt.rejoin)+`]}`)
+			got := next(t, out)
+			if got.Stale || got.Epoch != 2 || factsOf(got.Terminals["t1"]) != tt.want {
+				t.Fatalf("epoch %d, facts = %+v, want %+v", got.Epoch, factsOf(got.Terminals["t1"]), tt.want)
+			}
+		})
+	}
+}
+
 func TestObserveBoundsHalfOpenAndMalformedConnections(t *testing.T) {
 	for _, name := range []string{"heartbeat loss", "oversize", "bad JSON", "unsupported"} {
 		t.Run(name, func(t *testing.T) {
