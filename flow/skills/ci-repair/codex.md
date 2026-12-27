@@ -127,8 +127,10 @@ on the head branch with `git worktree list --porcelain`. Reuse it only when `git
 is empty; a dirty worktree is an `unrepaired:ambiguous:<head-sha>` block that never touches its uncommitted work
 and never creates a fresh worktree beside it. With no worktree on the branch, run
 `git fetch origin <branch>` and create one under `.worktrees/` with `git worktree add`. The worktree's HEAD must
-equal the PR head SHA or fast-forward to it; anything else is the same `ambiguous` block. Every write stays in
-that worktree; target it with `git -C <abs-worktree>` and absolute paths on every command, and never stash, reset,
+equal the PR head SHA or fast-forward to it. Anything else is the same `ambiguous` block.
+Every write stays in that worktree except for the private commit message and its
+temporary directory specified by `shell-rules`. Target the worktree with
+`git -C <abs-worktree>` and absolute paths on every command, and never stash, reset,
 check out over or discard anything.
 
 For both new and existing worktrees, run **Verify the target checkout** from

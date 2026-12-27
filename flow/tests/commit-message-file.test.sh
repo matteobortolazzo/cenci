@@ -18,7 +18,10 @@ git -C "$repo" commit --allow-empty -qm initial
 git -C "$repo" worktree add -q -b review "$worktree"
 printf 'change\n' > "$worktree/change.txt"
 git -C "$worktree" add -- change.txt
-message_dir=$(mktemp -d "$fixture/message files.XXXXXXXX") || exit 1
+TMPDIR="$fixture/message files"
+mkdir -m 700 -- "$TMPDIR"
+message_dir=$(mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX") || exit 1
+[[ -d "$message_dir" && "$message_dir" == "$TMPDIR"/cenci-commit.???????? ]]
 message_file="$message_dir/message.txt"
 # shellcheck disable=SC2016 # Literal backticks and substitutions must survive Git.
 body='fix(ui): restore pane focus and clean up notes

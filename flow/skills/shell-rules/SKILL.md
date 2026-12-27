@@ -95,6 +95,8 @@ Code can match words such as `restore` or `clean` anywhere after `git -C`,
 even inside quoted message text. Keep the deny rules and Git hooks enabled.
 
 1. Run `mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX"` on its own.
+   Keep the command exactly as written, including the quotes. Claude skills
+   with a rule for this command match the literal text.
    Require success and one absolute, private directory outside the checkout.
    Stop if you cannot verify it. Use its `message.txt` as `<message-file>`.
 2. With the client's file tool, write the exact subject, blank lines, body

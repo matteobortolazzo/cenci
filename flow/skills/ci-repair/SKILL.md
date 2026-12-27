@@ -4,7 +4,7 @@ description: Diagnose and repair failing CI for an existing pull request without
 argument-hint: <pr-number> <head-branch> <failing-checks>
 user-invocable: true
 disable-model-invocation: true
-allowed-tools: Bash(printenv CENCI_RUN_REPO)
+allowed-tools: Bash(printenv CENCI_RUN_REPO), Bash(mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX")
 ---
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `ci-repair/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.

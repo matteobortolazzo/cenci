@@ -119,7 +119,9 @@ resolved absolute path as `<worktree-path>`.
 
 Create the dedicated worktree before any repository mutation. Every edit and generated
 file must resolve beneath the absolute `<worktree-path>` and contain a `/.worktrees/`
-segment. Apply only the selected repairs. Run `check.sh --write` only when a selected
+segment. Only the private commit message and its temporary directory specified by
+`shell-rules` are exempt.
+Apply only the selected repairs. Run `check.sh --write` only when a selected
 Generated index drift repair requires it and `maintenance.generatedDocs` is not explicitly
 `false`.
 

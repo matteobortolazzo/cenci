@@ -6,7 +6,8 @@ synced copies (`flow/templates/settings.json`, `.claude/settings.json` and the m
 `flow/skills/configure/references/settings-template.md`); the gap prose there cites this record by probe ID.
 Read this doc before changing `permissions.deny` or that prose.
 
-Every statement below was **observed** in a real `claude -p` session on the tested build, except where a
+The [commit follow-up](#commit-follow-up-on-21358) has its own build and method.
+Each result in the original matrix was **observed** in a real `claude -p` session on the tested build, except where a
 statement is marked **inferred** (each one says so, and the unprobed forms are listed under "Not tested").
 Nothing here is taken from Claude Code's documentation or changelog, and nothing generalizes beyond the tested
 build. Every result was observed under `--permission-mode manual --permission-prompts none` and not under
@@ -643,9 +644,32 @@ per-key `-c` rules and `-C` mirrors are kept even where a blanket rule makes the
 configure heal step is append-only and the redundancy guards against a later Claude Code release changing
 matcher behavior.
 
+## Commit follow-up on 2.1.358
+
+On 2026-12-27, a Linux x64 fixture ran Claude Code 2.1.358 with the shipped
+`flow/templates/settings.json`, `--permission-mode manual --permission-prompts none`,
+and isolated home and temporary directories. A loopback test server supplied fixed
+tool calls. The CLI handled skill activation, permissions and tool execution.
+Each fixture skill used the corresponding `allowed-tools` line and a marker body.
+This tests permissions independently of how a model interprets the instructions.
+
+* With a recording Git stub, `git -C <repo> status` and `git -C <repo> commit -F <file>`
+  ran. An inline message containing `restore` and `clean` was denied.
+* With the original rules for `sync`, `configure`, `address-review`, `ci-repair` and
+  `maintain`, creating the message directory required approval. Even `maintain`'s
+  `Bash(mktemp:*)` failed for both the commit directory and its existing run-token
+  command. Exact rules for the commands in the skills let them run. A different
+  directory template (`other.XXXXXXXX`) was still denied in all five cases.
+* With real Git, each of those five skills and `implement` created a private directory,
+  wrote `message.txt` with `Write` and committed one staged fixture file with `-F`
+  in a disposable linked checkout. Each run added exactly one commit, preserved the
+  message including punctuation and the issue trailer, and left a clean checkout.
+  `address-review` used `git commit` from the target checkout. The others used `git -C`.
+  All six passed again with spaces in both the checkout and temporary directory paths.
+
 ## Not tested
 
-- Any Claude Code build other than `2.1.322`, and any model other than `haiku` relaying the command.
+- The full matrix on any Claude Code build other than `2.1.322`, or with any model other than `haiku` relaying the command.
 - Behavior under `bypassPermissions`. Sessions started through `cn` run in bypass mode (see
   `docs/selective-adoption.md`), while every probe here ran under `--permission-mode manual` with
   `--permission-prompts none`. Whether a deny rule applies the same way in bypass mode, and whether the
@@ -662,8 +686,8 @@ matcher behavior.
 - Deny keywords inside a commit message beyond the two probed (`restore`, N-FD1, and `clean`, N-FD2), such as
   `replace`, ` -c ` or `push --force`: the mirrors that match them use `*` across spaces like the probed ones, so
   they are inferred to be denied too, not observed.
-- Shell expansions other than the quote, escape and command-substitution forms in H2-H10, and path arguments
-  that contain spaces.
+- In the original matrix, shell expansions other than the quote, escape and command-substitution forms
+  in H2-H10, and path arguments that contain spaces.
 - `gh` forms beyond the ones recorded in G01-G16 and H1, H2, H12-H16: only one `PUT` and one lowercase `delete`
   form per position was probed (G13-G16), one stand-in `gh api graphql` request and one alias name were
   probed, and `gh repo delete` is the only native destructive subcommand that ran (`gh release delete`,
