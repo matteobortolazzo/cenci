@@ -1,5 +1,5 @@
 ARG UV_VERSION=0.14.0
-ARG SHELLCHECK_IMAGE=koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+ARG SHELLCHECK_IMAGE=docker.io/koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ${SHELLCHECK_IMAGE} AS shellcheck
 
