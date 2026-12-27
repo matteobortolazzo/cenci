@@ -18,7 +18,7 @@ key, in `$XDG_STATE_HOME/cenci/refine-runs/`, named
 |---|---|---|
 | Terminal name | `<number>-<workflow>-<first 8 hex of SHA-256(lowercased owner/name)>`, what `cenci run` passes as `--name`. A Herdr `refine` or `implement` record may also carry the bare `<number>-<workflow>` | Anyone |
 | Address | Core's handle for the terminal, such as `t3`. It belongs to one Core, and the record stores no Core socket | Anyone on the host |
-| Launch ID | 32 hex, exported into the agent environment, so the agent and its container can read it. It never authorizes confirm, release or stop | `cenci run --json` returns it to its caller; `cenci runs` never prints it |
+| Launch ID | 32 hex, exported into the agent environment, so the agent and its container can read it. It never authorizes confirm, release or stop: at most it selects a record, and the verified record authorizes a kill inside its own sandbox | `cenci run --json` returns it to its caller; `cenci runs` never prints it |
 | Generation | 32 hex, private to the host store and the reserving caller, always different from the launch ID. It authorizes confirm and release | Nobody: never printed, logged or exported |
 | Handle | First 16 hex of `SHA-256("cenci refine-run handle v1\x00" + generation)`. Changes with every new reservation | Anyone: this is what `cenci runs` takes |
 
@@ -179,6 +179,15 @@ reader of the daemon's snapshot sees a store error as `ownedIncomplete`
 ([when it is set](herdr-observation.md#owned-runs-in-the-daemon)). Dispatch reads
 it (#2053): it blocks a close, not a handoff, and defers recovery. `Owned` rows carry the
 launch ID, so they stay in process: never log them or send that ID over the daemon socket.
+
+**A print worker's own sandbox stop (#2105)** is read-only on the store. Outside tmux,
+`cenci format-stream --sandbox` passes its `CENCI_RUN_LAUNCH_ID` to `LookupLaunch`, with
+`Terminal` pinned to the Core at `$HC_TERMINAL_SOCKET` (unset, the default Core is asked;
+the record's identity check still applies), and accepts only a Herdr match (a
+tmux `active` is `unknown`). The match names the runtime and container whose processes of
+that launch ID it kills. It never stops the terminal, writes a record or touches
+`ledger.json`; on anything else it stops nothing in the sandbox
+([cancellation](babysit.md)).
 
 **Dispatch (#1681)** launches only through Reserve, spawn, then Confirm or Release,
 and only on `fresh`. `starting`, `active` and `unknown` all hold the ticket. Release
