@@ -1,6 +1,7 @@
 package capacity
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2877,6 +2878,84 @@ func TestReleaseFinishedKeepsACoreEntry(t *testing.T) {
 	snap, perr := e.ledger.Peek()
 	if err != nil || perr != nil || len(released) != 0 || len(snap.Entries) != 1 {
 		t.Errorf("released %+v, entries %+v, %v, %v; want the Core entry kept", released, snap.Entries, err, perr)
+	}
+}
+
+// -- Core terminal names by kind (#2122) --------------------------------------
+
+// coreTerminal is the repository-scoped Core terminal name of a workflow, built
+// here and not through coreWindow, which would make these tests circular.
+func coreTerminal(repo string, ticket int, workflow string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(repo)))
+	return fmt.Sprintf("%d-%s-%x", ticket, workflow, sum[:4])
+}
+
+// coreNamed is a Core request of kind for o/a#1 under window.
+func (e *testEnv) coreNamed(kind Kind, window string) Request {
+	r := e.req(kind, "o/a", 1)
+	r.Socket, r.LaunchID, r.Window = CoreSocket, coreLaunch, window
+	return r
+}
+
+func (e *testEnv) mustBeInvalid(req Request) {
+	e.t.Helper()
+	if d, err := e.ledger.Admit(req); !errors.Is(err, ErrInvalidRequest) {
+		e.t.Errorf("Admit(%s, window %q) = %+v, %v; want ErrInvalidRequest", req.Kind, req.Window, d, err)
+	}
+	if held := e.held(); len(held) != 0 {
+		e.t.Errorf("entries = %+v, want none", held)
+	}
+}
+
+var dispatchKinds = []Kind{KindImplement, KindPlan, KindReplan, KindResume}
+
+// Every dispatch kind runs the implement workflow, so its worker holds the slot
+// under the implement terminal name.
+func TestCoreDispatchKindsHoldTheImplementTerminalName(t *testing.T) {
+	for _, kind := range dispatchKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			e.mustAdmit(e.coreNamed(kind, coreTerminal("o/a", 1, "implement")))
+		})
+	}
+}
+
+func TestCoreDispatchKindsAreRefusedUnderTheirOwnName(t *testing.T) {
+	for _, kind := range []Kind{KindPlan, KindReplan, KindResume} {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			e.mustBeInvalid(e.coreNamed(kind, coreTerminal("o/a", 1, string(kind))))
+		})
+	}
+}
+
+// A repair runs its own workflow, under that name only.
+func TestCoreRepairKindsKeepTheirOwnTerminalName(t *testing.T) {
+	for _, kind := range []Kind{KindCIRepair, KindMergeRepair, KindBabysitReview} {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			e.mustBeInvalid(e.coreNamed(kind, coreTerminal("o/a", 1, "implement")))
+			e.mustAdmit(e.coreNamed(kind, coreTerminal("o/a", 1, string(kind))))
+		})
+	}
+}
+
+// An unknown kind must not read as implement: a caller comparing workflows would
+// accept it.
+func TestKindWorkflowOfAnUnknownKindIsEmpty(t *testing.T) {
+	for _, kind := range []Kind{"", "refine", "bogus"} {
+		if got := kind.Workflow(); got != "" {
+			t.Errorf("Kind(%q).Workflow() = %q, want empty", kind, got)
+		}
+	}
+}
+
+func TestCoreRefusesAnotherRepositorysImplementName(t *testing.T) {
+	for _, kind := range dispatchKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			e.mustBeInvalid(e.coreNamed(kind, coreTerminal("o/b", 1, "implement")))
+		})
 	}
 }
 

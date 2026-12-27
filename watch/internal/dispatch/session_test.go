@@ -725,9 +725,11 @@ func TestSessionGate_ProbeAndSpawnUseTrimmedConfiguredSession(t *testing.T) {
 // spawnThroughRealRun records each spawn's dispatch-built run.Opts, then runs
 // the real launcher over the pass's controller (host launch, no daemon start,
 // no user config), so the socket NewWindow receives is the one run.Run itself
-// resolved from those Opts.
+// resolved from those Opts. PATH is emptied for the test (#2122), so the real
+// launcher can reach no tmux, Core, container runtime or client.
 func spawnThroughRealRun(t *testing.T) *[]run.Opts {
 	t.Helper()
+	emptyPATH(t)
 	var got []run.Opts
 	stubRunFn(t, func(o run.Opts, ctrl run.Controller) error {
 		got = append(got, o)

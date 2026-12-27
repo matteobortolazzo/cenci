@@ -2030,7 +2030,6 @@ func (releaseFails) Release(refinerun.Key, string, string) error {
 }
 
 func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
-	const holder = "0123456789abcdef01234567"
 	gone := func(f *fakeLedger) { f.snap.Entries = nil }
 	for name, tc := range map[string]struct {
 		later      func(*fakeLedger)
@@ -2047,15 +2046,11 @@ func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
 			h.ordinary = true
-			key := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "ci-repair"}
-			h.ledger.snap.Entries = []capacity.Entry{{
-				HolderID: holder, Kind: capacity.KindCIRepair, Repo: "acme/widgets", Ticket: 42, Window: key.TerminalName(),
-				Socket: capacity.CoreSocket, LaunchID: strings.Repeat("a", 32), State: capacity.StateReserved,
-			}}
+			h.ledger.snap.Entries = []capacity.Entry{rcReservedEntry(capacity.KindCIRepair, "acme/widgets", 42, "ci-repair")}
 			h.ledger.later = tc.later
 
 			res, err := h.run(h.cenciRun(`{}`, func(o *Opts) {
-				o.Workflow, o.Reservation = "ci-repair", holder
+				o.Workflow, o.Reservation = "ci-repair", rcHolder
 				if tc.stuck {
 					o.Refine.Store = releaseFails{h.store}
 				}
@@ -2087,6 +2082,90 @@ func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
 				t.Errorf("run records = %v, %v; want kept %v", records, err, tc.stuck)
 			}
 		})
+	}
+}
+
+// -- #2122: a dispatch reservation runs the implement workflow ------------------
+
+var rcDispatchKinds = []capacity.Kind{capacity.KindImplement, capacity.KindPlan, capacity.KindReplan, capacity.KindResume}
+
+const rcHolder = "0123456789abcdef01234567"
+
+// rcReservedEntry is an open Core reservation of repo#ticket under the terminal
+// name of workflow.
+func rcReservedEntry(kind capacity.Kind, repo string, ticket int, workflow string) capacity.Entry {
+	key := refinerun.Key{Repo: repo, Issue: ticket, Workflow: workflow}
+	return capacity.Entry{
+		HolderID: rcHolder, Kind: kind, Repo: repo, Ticket: ticket, Window: key.TerminalName(),
+		Socket: capacity.CoreSocket, LaunchID: strings.Repeat("a", 32), State: capacity.StateReserved,
+	}
+}
+
+func (h *herdrWorld) runReserved(workflow, ticket string) (RemoteResult, error) {
+	return h.run(h.cenciRun(`{}`, func(o *Opts) { o.Workflow, o.Ticket, o.Reservation = workflow, ticket, rcHolder }))
+}
+
+func TestRemoteHerdrDispatchReservationLaunchesImplement(t *testing.T) {
+	for _, kind := range rcDispatchKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			h.ledger.snap.Entries = []capacity.Entry{rcReservedEntry(kind, "acme/widgets", 42, "implement")}
+			wantID := strings.Repeat("a", 32)
+
+			res, err := h.runReserved("implement", "42")
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			requireState(t, res, StateLaunched)
+			if res.LaunchID != wantID || len(h.issued) != 0 {
+				t.Errorf("launch ID = %q, minted %d; want the reservation's and none minted", res.LaunchID, len(h.issued))
+			}
+			calls := h.calls()
+			if len(calls) != 1 || !slices.Contains(calls[0], wantID) {
+				t.Errorf("herdr-core calls = %v, want one run carrying the reservation's launch ID", calls)
+			}
+		})
+	}
+}
+
+// A dispatch reservation is for one repository's implement run of one issue. Each
+// case gets the other fields right, so only the named one can refuse it.
+func TestRemoteHerdrDispatchReservationForAnotherRunLaunchesNothing(t *testing.T) {
+	for _, kind := range rcDispatchKinds {
+		for _, tc := range []struct {
+			name, workflow, ticket string
+			entry                  capacity.Entry
+		}{
+			{"another workflow", "ci-repair", "42", rcReservedEntry(kind, "acme/widgets", 42, "ci-repair")},
+			{"another issue", "implement", "43", func() capacity.Entry {
+				e := rcReservedEntry(kind, "acme/widgets", 43, "implement")
+				e.Ticket = 42
+				return e
+			}()},
+			{"another repository", "implement", "42", rcReservedEntry(kind, "acme/other", 42, "implement")},
+		} {
+			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				h.ordinary = true
+				h.ledger.snap.Entries = []capacity.Entry{tc.entry}
+
+				res, err := h.runReserved(tc.workflow, tc.ticket)
+
+				if err != nil {
+					t.Fatalf("RunResult: %v", err)
+				}
+				requireState(t, res, StateUnknown)
+				if res.Reason != reservationReason {
+					t.Errorf("reason = %q, want %q", res.Reason, reservationReason)
+				}
+				if calls := h.calls(); len(calls) != 0 || len(h.issued) != 0 {
+					t.Errorf("herdr-core calls = %v, minted %d; want nothing", calls, len(h.issued))
+				}
+				h.requireNoRecordFile()
+			})
+		}
 	}
 }
 
