@@ -30,6 +30,28 @@ To inspect the new worktree, use the client's working-directory option or separa
 `git -C`/inspection calls. Never combine `cd <repo>` with a redirection or write in
 one shell call; see `shell-rules` for client-specific approval behavior.
 
+## Verify the target checkout
+
+Before bootstrap, editing or assigning an existing checkout to a worker,
+check that specific path from the environment that will use it. A directory
+or a line in Git's registry can survive a missing mount or broken `.git` file.
+Run the following reads separately, using the expected absolute paths.
+
+```bash
+git -C "<repo-root>" worktree list --porcelain
+git -C "<repo-root>" rev-parse --path-format=absolute --git-common-dir
+git -C "<worktree-path>" rev-parse --path-format=absolute --show-toplevel --git-common-dir --symbolic-full-name --verify HEAD
+```
+
+Require a linked, non-prunable record for the expected branch, a regular
+`.git` file in the checkout, and three matching lines from the last read.
+The physical top level must be the target itself, the common directory must
+match the repository's, and the ref must equal `refs/heads/<expected-branch>`.
+Then require `git -C "<worktree-path>" status --short` to succeed. Apply the
+workflow's dirty-worktree rules to its output. An error is never a clean status.
+If any check fails, keep the files and report the path. Do not assign it or
+change its Git configuration. Unrelated worktrees do not block the task.
+
 ## Worktrees created in the other environment
 
 A worktree registered on the host may not work in the sandbox, and the reverse:

@@ -130,6 +130,15 @@ else
 fi
 
 # ── Run the built image and assert every toolchain works ──────────
+echo "case: common diagnostics run as dev with their runtime libraries"
+# shellcheck disable=SC2016 # The user check must run inside the image.
+if "${RUNTIME}" run --rm --entrypoint /bin/sh "cenci-sandbox-base:${BASE_TAG}" -c \
+    'user=$(id -un) && test "$user" = dev && file /bin/sh && shellcheck --version && strace -V && pstree -V'; then
+    pass
+else
+    fail "base image is missing a diagnostic tool or its runtime dependencies"
+fi
+
 # A generated per-repo image replaces the monolith whenever the repository
 # contains .cenci/Dockerfile. It must carry Node, but no root-owned agent CLI.
 echo "case: monolith and configured per-repo images contain no baked agent CLIs"

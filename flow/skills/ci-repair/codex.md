@@ -127,9 +127,15 @@ on the head branch with `git worktree list --porcelain`. Reuse it only when `git
 is empty; a dirty worktree is an `unrepaired:ambiguous:<head-sha>` block that never touches its uncommitted work
 and never creates a fresh worktree beside it. With no worktree on the branch, run
 `git fetch origin <branch>` and create one under `.worktrees/` with `git worktree add`. The worktree's HEAD must
-equal the PR head SHA or fast-forward to it; anything else is the same `ambiguous` block. Every write stays in
-that worktree; target it with `git -C <abs-worktree>` and absolute paths on every command, and never stash, reset,
+equal the PR head SHA or fast-forward to it. Anything else is the same `ambiguous` block.
+Every write stays in that worktree except for the private commit message and its
+temporary directory specified by `shell-rules`. Target the worktree with
+`git -C <abs-worktree>` and absolute paths on every command, and never stash, reset,
 check out over or discard anything.
+
+For both new and existing worktrees, run **Verify the target checkout** from
+`worktrees` before writing. A failed checkout or status read is the same
+`unrepaired:ambiguous:<head-sha>` block.
 
 ## Repair
 
@@ -157,8 +163,9 @@ check out over or discard anything.
      config, or by a `jq` failure is a gate failure, not a skip. When the skip is allowed, the push comes only
      after the locally reproduced failing command passes, and the report says "gate unset" and states why the
      gate was unset (no `gateCommand` at the top level or in any `projects[]` entry).
-5. Commit only explicit fix paths with `git -C <abs-worktree> add <path>...`, never `git add -A`, and record
-   `committed:<sha>`.
+5. Commit only explicit fix paths with `git -C <abs-worktree> add <path>...`, never `git add -A`.
+   Follow `shell-rules` → **Commit messages** and run `git -C "<abs-worktree>" commit -F "<message-file>"`.
+   Record `committed:<sha>` only on success.
 6. Push without force: `git -C <abs-worktree> push origin HEAD:refs/heads/<branch>`, never a force flag, never a `+`
    refspec and never `--force-with-lease`. Verify with `git ls-remote origin refs/heads/<branch>` that the remote
    head equals the pushed SHA, then record `pushed:<sha>`.

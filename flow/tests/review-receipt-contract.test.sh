@@ -397,7 +397,8 @@ assert_contains "$(grep -m1 '^allowed-tools:' "${SKILL_MD}")" 'Bash(git check-re
 
 # The summary is model-written text, so it reaches `git commit` as a file only.
 STEP_6A="$(extract_section_raw "${SKILL_CONTENT}" "## Step 6A: Commit")"
-assert_contains "${STEP_6A}" 'git commit -F ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md' "address-review/SKILL.md Step 6A must commit from a message file"
+assert_contains "${STEP_6A}" 'git commit -F "<message-file>"' "address-review/SKILL.md Step 6A must commit from a message file"
+assert_contains "${STEP_6A}" 'private `<message-file>` for this run' "address-review/SKILL.md Step 6A must isolate each run's message"
 if [[ "${STEP_6A}" == *'git commit -m'* ]]; then
   fail "address-review/SKILL.md Step 6A must not put the summary on the command line"
 fi

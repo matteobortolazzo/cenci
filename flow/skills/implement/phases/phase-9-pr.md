@@ -237,15 +237,21 @@ Read `$RUN_DIR/maintain-status.txt` — the same file the `## Checklist` renderi
 
 ## Commit
 
-Stage and commit:
+Write this plain text to `<message-file>` following `shell-rules` → **Commit messages**.
 
-```bash
-git -C <worktree-path> add -A
-git -C <worktree-path> commit -m "<type>(<scope>): <description>
+```text
+<type>(<scope>): <description>
 
 <body if needed>
 
-<ticket-ref>"
+<ticket-ref>
+```
+
+Stage and commit in separate calls.
+
+```bash
+git -C "<worktree-path>" add -A
+git -C "<worktree-path>" commit -F "<message-file>"
 ```
 
 If an earlier attempt already committed this work (a re-run re-entering after Commit ran once), `git -C <worktree-path> add -A` stages nothing new and `git -C <worktree-path> commit` reports nothing to commit — that is expected, not an error. Skip the commit in that case and proceed to Push (subject to the parent-reference reconciliation below on last-child and stale-reference runs); do not create an empty commit or fail the phase over it.
@@ -282,10 +288,10 @@ A failed read of this scan ⇒ stop, fail closed; do not guess at the branch's c
 
 **Classify what the scan found** and act:
 - Exactly one reference, on HEAD, already matching the required line ⇒ **no-op** — the trailer already agrees with the current verdict (the idempotency AC).
-- Exactly one reference, on HEAD, but the wrong line for this verdict ⇒ amend HEAD with the corrected message. The corrected message is externally derived (read back from the scan above, with one trailer line swapped) and, exactly like the Followup-ticket title handling below, must never be interpolated directly into the command line — a message containing `"`, backticks, `$(...)`, or `\` would otherwise be shell-interpreted or truncate the commit message. Use the `Write` tool to write it to `${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-amend-msg.txt`, then:
+- Exactly one reference, on HEAD, but the wrong line for this verdict ⇒ amend HEAD with the corrected message. Write the scanned message with only that trailer swapped to a fresh `<message-file>` per **Commit messages**. Never interpolate externally derived text into the command.
 
 ```bash
-git -C <worktree-path> commit --amend -F ${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-amend-msg.txt
+git -C "<worktree-path>" commit --amend -F "<message-file>"
 ```
 
 Then re-read `git -C <worktree-path> log -1 --format=%B` and verify the correct line is present and the wrong one absent. Verification failure ⇒ stop, fail closed.
@@ -348,13 +354,13 @@ Screenshots are temporary review aids — never commit them to the repo. Host th
    ```
 
    The command prints the gist URL; extract `<gist-id>` from it. Do not pass `--public` — the gist must stay secret.
-4. **Push the images** through the gist's git remote (no `cd` compounds — see the `shell-rules` skill):
+4. **Push the images** through the gist's git remote. Write `PR screenshots` to a fresh `<message-file>` per `shell-rules`. Run each command separately.
 
    ```bash
    gh gist clone <gist-id> ${TMPDIR:-/tmp}/cenci/cenci-gist-<gist-id>
    cp ${TMPDIR:-/tmp}/cenci/cenci-screenshots/<ticket-id-or-slug>/*.png ${TMPDIR:-/tmp}/cenci/cenci-gist-<gist-id>/
    git -C ${TMPDIR:-/tmp}/cenci/cenci-gist-<gist-id> add -A
-   git -C ${TMPDIR:-/tmp}/cenci/cenci-gist-<gist-id> commit -m "PR screenshots"
+   git -C "${TMPDIR:-/tmp}/cenci/cenci-gist-<gist-id>" commit -F "<message-file>"
    git -C ${TMPDIR:-/tmp}/cenci/cenci-gist-<gist-id> push
    ```
 5. **Build embed URLs**: `https://gist.githubusercontent.com/<gh-user>/<gist-id>/raw/<filename>.png`, where `<gh-user>` comes from `gh api user -q .login`. These go into the PR body's `## Screenshots` section (template below). If any gist step fails (auth, network), do not block PR creation — write `## Screenshots` with "Not uploaded (<reason>); local copies at `${TMPDIR:-/tmp}/cenci/cenci-screenshots/<ticket-id-or-slug>/`" instead.

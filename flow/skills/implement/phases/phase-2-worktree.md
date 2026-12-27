@@ -50,10 +50,12 @@ Verify at least one commit exists:
 git rev-parse HEAD 2>/dev/null
 ```
 
-If the repository has no commits, create an initial commit:
+If the repository has no commits, write `chore: initial commit` to a private
+`<message-file>` per `shell-rules` → **Commit messages** and run separately.
 
 ```bash
-git add -A && git commit -m "chore: initial commit" --allow-empty
+git -C "<repo-root>" add -A
+git -C "<repo-root>" commit --allow-empty -F "<message-file>"
 ```
 
 Create the worktree:
@@ -64,6 +66,8 @@ Create the worktree:
 - Ticket mode, reuse trigger: when the plan file explicitly names an existing worktree/branch to reuse (rather than calling for a fresh `.worktrees/<id>-<description>`), use `cenci pipeline worktree <id> --attach <path>` instead of `--slug` — it validates `<path>` against `git worktree list --porcelain`, records the branch/worktree path as artifacts exactly like `--slug` does, and creates nothing. Render the returned `state`/`next_actions`/`warnings`/`errors` the same way; a non-empty `errors[]` is the same error gate as the `--slug` path above — stop and report the errors.
 - Ticketless mode: `git -C <repo-root> worktree add .worktrees/<auto-slug> -b feature/<auto-slug> <default-branch>` — the pipeline CLI operates on ticket IDs, and ticketless mode has none, so this stays a direct git call. Resolve `<default-branch>` first with `git -C <repo-root> symbolic-ref --short refs/remotes/origin/HEAD` (prints `origin/<name>` — strip the `origin/` prefix; if the command errors because no remote HEAD is set, fall back to `main`). Never hardcode `main` in its place: on a repo whose default branch is `master` or `trunk`, the `worktree add` would fail outright with an invalid-reference error.
 
+In both modes, run **Verify the target checkout** from `worktrees` before
+bootstrap or delegation. Stop on failure and leave the checkout intact.
 All subsequent phases run inside the worktree. Use absolute paths rooted at `<worktree-path>` when delegating file edits.
 
 ## Bootstrap Worktree

@@ -6,7 +6,7 @@ argument-hint: [additional context]
 user-invocable: true
 disable-model-invocation: true
 model: haiku
-allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bash(git add:*), Bash(git commit:*), Bash(git fetch:*), Bash(git checkout:*), Bash(git pull --ff-only:*), Bash(git branch -v:*), Bash(git branch -D:*), Bash(git worktree list:*), Bash(cenci worktrees prune --keep-other-environment), Bash(git -C:*)
+allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bash(git add:*), Bash(mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX"), Bash(git commit:*), Bash(git fetch:*), Bash(git checkout:*), Bash(git pull --ff-only:*), Bash(git branch -v:*), Bash(git branch -D:*), Bash(git worktree list:*), Bash(cenci worktrees prune --keep-other-environment), Bash(git -C:*)
 ---
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `sync/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
@@ -43,6 +43,7 @@ git status --short
 If the current branch has uncommitted changes, use `AskUserQuestion` to ask how to proceed, with options:
 - **Stash** — `git stash -u` the changes, then continue
 - **Commit** — commit the changes on the current branch, then continue
+  (use `shell-rules` → **Commit messages** and `git -C "<worktree-path>" commit -F "<message-file>"`)
 - **Abort** — stop the sync entirely, leaving the changes untouched
 
 ### Step 2: Update main

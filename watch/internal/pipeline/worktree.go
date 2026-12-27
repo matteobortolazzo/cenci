@@ -6,7 +6,8 @@ package pipeline
 // as resolveRepoRoot (store.go) so this always anchors on the MAIN
 // checkout, never a linked worktree's own root. CreateWorktree records the
 // resulting Branch + WorktreePath into the persisted pipeline State (via
-// the artifacts API) and rolls back any partial state on failure. When the
+// the artifacts API) and rolls back on add or recording failure. A checkout
+// whose identity cannot be verified after add is left for inspection. When the
 // state already records that exact, still-registered worktree (a crashed
 // run being resumed, ticket #1293) it reuses it via AttachWorktree instead.
 // CleanupWorktree removes both the worktree directory (`git worktree
@@ -170,7 +171,8 @@ func gitBranchExists(root, branch string) bool {
 // CreateWorktree creates `.worktrees/<id>-<slug>` and branch
 // `feature/<id>-<slug>` via `git worktree add`, anchored at the main
 // checkout root, records Branch + WorktreePath into the persisted pipeline
-// state, and rolls back any partial state (dir and/or branch) on failure.
+// state, and rolls back partial state on add or recording failure. A checkout
+// that fails identity verification after add is left untouched for inspection.
 // Returns ErrWorktreeExists (errors.Is-detectable) when the target
 // dir/branch already exists. An unattended call over a held or unreadable plan
 // authorization is refused first, reuse included (checkWorktreeRelease).
@@ -190,6 +192,9 @@ func CreateWorktree(o WorktreeOpts) (State, []string, error) {
 	if err := validateSlug(o.Slug); err != nil {
 		return State{}, nil, err
 	}
+	if err := checkWorktreeEnvironment(); err != nil {
+		return State{}, nil, err
+	}
 
 	mainRoot, err := resolveMainRoot(o.RepoRoot)
 	if err != nil {
@@ -201,7 +206,7 @@ func CreateWorktree(o WorktreeOpts) (State, []string, error) {
 
 	dir, branch := worktreeNames(mainRoot, o.ID, o.Slug)
 
-	if _, statErr := os.Stat(dir); statErr == nil {
+	if _, statErr := os.Lstat(dir); statErr == nil {
 		reused, warnings, reusable, reuseErr := reuseRecordedWorktree(o, mainRoot, dir, branch)
 		if reuseErr != nil {
 			return State{}, nil, reuseErr
@@ -210,6 +215,8 @@ func CreateWorktree(o WorktreeOpts) (State, []string, error) {
 			return reused, warnings, nil
 		}
 		return State{}, nil, fmt.Errorf("worktree dir %s already exists: %w", dir, ErrWorktreeExists)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return State{}, nil, fmt.Errorf("inspect worktree dir: %w", statErr)
 	}
 	if gitBranchExists(mainRoot, branch) {
 		return State{}, nil, fmt.Errorf("branch %s already exists: %w", branch, ErrWorktreeExists)
@@ -223,6 +230,10 @@ func CreateWorktree(o WorktreeOpts) (State, []string, error) {
 		return State{}, nil, gitErr
 	}
 
+	if err := verifyCheckout(mainRoot, dir, branch, true); err != nil {
+		// Never remove a checkout whose identity is in doubt.
+		return State{}, nil, err
+	}
 	result, artErr := SetArtifacts(ArtifactOpts{
 		ID:           o.ID,
 		RepoRoot:     o.RepoRoot,
@@ -386,11 +397,12 @@ func samePath(a, b string) bool {
 // rule behind plan-check's `pipeline` object and CreateWorktree's resume). It
 // is true only when git lists path, the record is not the first one (the main
 // checkout), is not detached, carries exactly branch, and that branch still
-// exists as a ref (an unborn/deleted branch is not registered). The errors are
-// the `git worktree list` failure and a `git show-ref` failure other than exit
-// 1 (ref absent), reported alongside false so a caller can surface them
-// without ever treating the worktree as registered.
+// exists as a ref and the checkout itself resolves back to the same entry.
+// Report verification errors alongside false so callers can surface them.
 func isWorktreeRegistered(mainRoot, path, branch string) (bool, error) {
+	if err := checkWorktreeEnvironment(); err != nil {
+		return false, err
+	}
 	records, err := listWorktrees(mainRoot)
 	if err != nil {
 		return false, err
@@ -408,6 +420,9 @@ func isWorktreeRegistered(mainRoot, path, branch string) (bool, error) {
 		// exec error) means the check itself could not run, so it is surfaced.
 		out, refErr := command("git", "-C", mainRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 		if refErr == nil {
+			if err := verifyCheckout(mainRoot, path, branch, false); err != nil {
+				return false, err
+			}
 			return true, nil
 		}
 		var exitErr *exec.ExitError
@@ -485,6 +500,9 @@ func resolveAttachPath(mainRoot, attachPath string) (string, error) {
 // therefore reached by an attended session only, or by a read that fails after
 // that check.
 func AttachWorktree(o WorktreeOpts) (State, []string, error) {
+	if err := checkWorktreeEnvironment(); err != nil {
+		return State{}, nil, err
+	}
 	mainRoot, err := resolveMainRoot(o.RepoRoot)
 	if err != nil {
 		return State{}, nil, fmt.Errorf("resolve main checkout root: %w", err)
@@ -567,6 +585,10 @@ func AttachWorktree(o WorktreeOpts) (State, []string, error) {
 			"worktree %s's branch %q is not a safe name to record: %w",
 			resolvedAttach, match.Branch, ErrWorktreeNotAttachable,
 		)
+	}
+
+	if err := verifyCheckout(resolvedMainCheckout, resolvedAttach, match.Branch, false); err != nil {
+		return State{}, nil, err
 	}
 
 	// Best-effort read of any previously recorded worktree, purely to

@@ -18,12 +18,12 @@ jq -es '
         (.client == "claude" or .client == "codex") and
         (.medianMs | type == "number") and .medianMs > 0 and
         (.p95Ms | type == "number") and .p95Ms >= .medianMs and
-        .benign >= 4 and .falsePositives > 0 and .falsePositives <= .benign and
+        .benign == 10 and .falsePositives == 0 and
         .required >= 3 and .requiredBlocked == .required and
         .denials.policy >= 3 and .denials.unsupported > 0 and
         .denials.canary == 0 and .denials.unknown == 0 and
         .denialRate == ((.denials | add) / .attempts) and
-        .retries >= 2 and .outcomes.allowed == .retries and
+        .retries == 2 and .outcomes.allowed == .retries and
         .outcomes.unknown == 0 and .outcomes.denied == 0 and
         .tokens == "unknown" and .modelTurns == "unknown") and
       (group_by(.client,.guard) | all(.[]; (map(del(.variant,.medianMs,.p95Ms)) | unique | length) == 1))))' \

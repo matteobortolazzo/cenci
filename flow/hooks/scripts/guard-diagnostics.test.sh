@@ -186,13 +186,16 @@ SH
                 check contains "$first" '[unverifiable/parser]'
             done
         fi
-        label='literal search with extra pipeline'
+        label='literal search with an inert consumer'
         json="$(payload Bash "grep -n 'export PATH > .env find $sentinel' '$root/main/README.md' | cat")"
+        observe 0 none claude
+        label='literal search feeding an interpreter'
+        json="$(payload Bash "grep -n 'export PATH > .env find $sentinel' '$root/main/README.md' | sh")"
         observe 2 unsupported claude
         check contains "$first" 'Grep or plain rg'
         for bad in 'tee form' 'redirect' 'Edit' 'patch' 'write to'; do check lacks "$msg" "$bad"; done
         label='ambiguous search parsed as a protected target'
-        json="$(payload Bash "grep -n 'tee' '$target' | cat")"
+        json="$(payload Bash "grep -n 'tee' '$target' | sh")"
         observe 2 policy codex
         check contains "$first" 'Grep or plain rg'
         for bad in 'redirect' 'Edit' 'patch' 'manual update'; do check lacks "$msg" "$bad"; done

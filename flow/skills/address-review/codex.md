@@ -64,8 +64,10 @@ guard canary preflight, `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`, as `
 describes, and on any refusal stop with nothing changed, reporting the helper's text and any
 `LEFTOVER:` path. Only after `CANARY_STATUS=active`,
 apply approved fixes, test, commit, push without force, reply, and re-request review. In both this path
-and the finite branch below, commit with a message file (`git commit -F <file>`) written under
-`${TMPDIR:-/tmp}/cenci/`, never with summary text on the command line. Every
+and the finite branch below, commit with a message file (`git commit -F <file>`).
+Follow `shell-rules` → **Commit messages** and run
+`git -C "<worktree-path>" commit -F "<message-file>"` for changed files.
+Never put summary text on the command line. Every
 reply — inline thread reply or general PR comment — opens with the blockquoted cenci
 attribution banner and carries no `<!-- cenci-<kind> -->` marker, matching the Claude Code
 procedure's "Posting Replies" template. Never resolve disputed feedback silently.

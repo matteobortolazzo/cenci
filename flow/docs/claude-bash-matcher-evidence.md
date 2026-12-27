@@ -6,7 +6,8 @@ synced copies (`flow/templates/settings.json`, `.claude/settings.json` and the m
 `flow/skills/configure/references/settings-template.md`); the gap prose there cites this record by probe ID.
 Read this doc before changing `permissions.deny` or that prose.
 
-Every statement below was **observed** in a real `claude -p` session on the tested build, except where a
+The [commit follow-up](#commit-follow-up-on-21358) has its own build and method.
+Each result in the original matrix was **observed** in a real `claude -p` session on the tested build, except where a
 statement is marked **inferred** (each one says so, and the unprobed forms are listed under "Not tested").
 Nothing here is taken from Claude Code's documentation or changelog, and nothing generalizes beyond the tested
 build. Every result was observed under `--permission-mode manual --permission-prompts none` and not under
@@ -229,7 +230,7 @@ and the blanket `-c` rules, including N-BL3, `git -C <repo> grep -c foo`, denied
 env-prefixed form carrying a `GIT_CONFIG_*` payload. N-FD1 to N-FD3 are ordinary commands whose argv merely
 contains a denied keyword after `-C <repo>`: a commit message with the word `restore` (N-FD1) or `clean`
 (N-FD2) and `git -C <repo> rev-parse --git-dir` (N-FD3). They were denied, which is a fail-closed false-deny
-accepted as a cost (skills commit with `git -C <path> commit -m "<message>"`, so the cost is real), with
+observed with the former `git -C <path> commit -m "<message>"` templates, with
 N-FD4 (`-F <file>`) and N-FD5 (a message without a denied keyword) as the executed controls. `G01`-`G10` are the ten uppercase
 `gh api` `DELETE` syntactic forms against a fake `<owner>/<repo>`. `H1`-`H10` check an env-prefixed `gh` form
 (H1) and quote, escape and substitution variants of earlier rows. Double, single, embedded and empty quotes and
@@ -633,21 +634,42 @@ changed):
 - The `-C` mirrors match their keyword anywhere after `-C <repo>`, because `*` spans spaces and quotes are
   removed before matching. Ordinary commands whose argv merely contains the keyword are denied: a commit
   message with the word `restore` (N-FD1) or `clean` (N-FD2), and the read-only `git -C <repo> rev-parse
-  --git-dir` (N-FD3). The same shape with a message without a denied keyword runs (N-FD5). Skills commit with
-  `git -C <path> commit -m "<message>"`, so a message that contains a deny keyword is blocked (probed: `restore`,
-  N-FD1, and `clean`, N-FD2; `--git-dir` is denied as a `rev-parse` argument, N-FD3). Other keywords matched by
+  --git-dir` (N-FD3). The same shape with a message without a denied keyword runs (N-FD5). Other keywords matched by
   the `*`-spanning mirrors (for example `replace`, ` -c ` and `push --force`) are **inferred** to behave the same
-  way; they were not probed. Mitigation, not applied to any skill here: pass the message with
-  `git -C <path> commit -F <file>`, so the message text never reaches the matched argv (N-FD4).
+  way. Flow now uses the N-FD4 control, `git -C <path> commit -F <file>`, so message text
+  stays out of argv. The deny rules remain in force. See `skills/shell-rules/SKILL.md`.
 
 Ineffective rules: none. S3 shows `*` spans spaces, so no existing mid-position rule is ineffective. Existing
 per-key `-c` rules and `-C` mirrors are kept even where a blanket rule makes them redundant, because the
 configure heal step is append-only and the redundancy guards against a later Claude Code release changing
 matcher behavior.
 
+## Commit follow-up on 2.1.358
+
+On 2026-12-27, a Linux x64 fixture ran Claude Code 2.1.358 with the shipped
+`flow/templates/settings.json`, `--permission-mode manual --permission-prompts none`,
+and isolated home and temporary directories. A loopback test server supplied fixed
+tool calls. The CLI handled skill activation, permissions and tool execution.
+Each fixture skill used the corresponding `allowed-tools` line and a marker body.
+This tests permissions independently of how a model interprets the instructions.
+
+* With a recording Git stub, `git -C <repo> status` and `git -C <repo> commit -F <file>`
+  ran. An inline message containing `restore` and `clean` was denied.
+* With the original rules for `sync`, `configure`, `address-review`, `ci-repair` and
+  `maintain`, creating the message directory required approval. Even `maintain`'s
+  `Bash(mktemp:*)` failed for both the commit directory and its existing run-token
+  command. Exact rules for the commands in the skills let them run. A different
+  directory template (`other.XXXXXXXX`) was still denied in all five cases.
+* With real Git, each of those five skills and `implement` created a private directory,
+  wrote `message.txt` with `Write` and committed one staged fixture file with `-F`
+  in a disposable linked checkout. Each run added exactly one commit, preserved the
+  message including punctuation and the issue trailer, and left a clean checkout.
+  `address-review` used `git commit` from the target checkout. The others used `git -C`.
+  All six passed again with spaces in both the checkout and temporary directory paths.
+
 ## Not tested
 
-- Any Claude Code build other than `2.1.322`, and any model other than `haiku` relaying the command.
+- The full matrix on any Claude Code build other than `2.1.322`, or with any model other than `haiku` relaying the command.
 - Behavior under `bypassPermissions`. Sessions started through `cn` run in bypass mode (see
   `docs/selective-adoption.md`), while every probe here ran under `--permission-mode manual` with
   `--permission-prompts none`. Whether a deny rule applies the same way in bypass mode, and whether the
@@ -664,8 +686,8 @@ matcher behavior.
 - Deny keywords inside a commit message beyond the two probed (`restore`, N-FD1, and `clean`, N-FD2), such as
   `replace`, ` -c ` or `push --force`: the mirrors that match them use `*` across spaces like the probed ones, so
   they are inferred to be denied too, not observed.
-- Shell expansions other than the quote, escape and command-substitution forms in H2-H10, and path arguments
-  that contain spaces.
+- In the original matrix, shell expansions other than the quote, escape and command-substitution forms
+  in H2-H10, and path arguments that contain spaces.
 - `gh` forms beyond the ones recorded in G01-G16 and H1, H2, H12-H16: only one `PUT` and one lowercase `delete`
   form per position was probed (G13-G16), one stand-in `gh api graphql` request and one alias name were
   probed, and `gh repo delete` is the only native destructive subcommand that ran (`gh release delete`,

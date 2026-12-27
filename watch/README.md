@@ -5850,10 +5850,17 @@ Behavior:
   unassigned, never replacing an existing assignee. `input-needed` carries
   no ownership check (the ticket is being handed *back* to a human, not
   claimed).
-- `worktree` rolls back any partial worktree/branch state on failure;
-  `worktree-cleanup` removes both the worktree and its branch and is used
-  only on that rollback path (not on a "baseline gate failed" retry path,
-  which deliberately keeps the worktree/branch around).
+- Before recording or reusing a worktree, Cenci asks Git inside the checkout
+  for its top level, common directory and branch. It checks both directions
+  of the `.git` link. A stale host or sandbox path can still appear in
+  `git worktree list`. If verification fails after creation, Cenci leaves
+  the checkout for inspection without handing it to a worker. Remove inherited
+  `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` overrides before starting.
+  An empty repository can create its first worktree on an unborn branch.
+  Attaching or resuming requires an existing branch.
+- `worktree` rolls back partial worktree/branch state on add or recording
+  failure. `worktree-cleanup` removes both the worktree and its branch and
+  is used only on that rollback path. A failed baseline gate keeps both for retry.
 - `worktree --slug` is idempotent for a crashed run (ticket #1293): when
   the target `.worktrees/<id>-<slug>` directory already exists **and** the
   pipeline state records exactly that path and the `feature/<id>-<slug>`
@@ -5924,7 +5931,9 @@ Behavior:
     record in `git worktree list --porcelain`, it is not the first record
     (the main checkout), it is not on a detached HEAD, its branch equals
     the recorded `branch`, and that branch still exists as a local ref
-    (`refs/heads/<branch>`). It is `false` without any git call when the state
+    (`refs/heads/<branch>`). The checkout must also pass the link, root and
+    branch checks above. A broken checkout yields one warning and `false`.
+    It is `false` without any git call when the state
     records no path or no branch. The object is purely additive: decisions,
     exit codes and every other key are unchanged. A git failure while
     listing worktrees yields `worktreeRegistered: false` plus exactly one

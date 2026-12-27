@@ -205,6 +205,9 @@ Image dependency versions are pinned via Dockerfile `ARG`s, all checked daily by
     proposed once the currently-pinned major's LTS support has ended; the PR is never
     auto-merged — always reviewed, merged, and rebuild-dispatched by hand.
 - **Manual only (not yet wired into `deps-bump.yml`)**:
+  - `SHELLCHECK_IMAGE` — `Dockerfile.base`. Update the upstream version and
+    multi-platform digest together. Run the installer and sandbox lint commands
+    above with that binary before rebuilding.
   - LSP pins (#1555): `TYPESCRIPT_LANGUAGE_SERVER_VERSION`, `TYPESCRIPT_VERSION`,
     `PYRIGHT_VERSION`, `GOPLS_VERSION`, `CSHARP_LS_VERSION` — `Dockerfile` (+ the matching
     `fragments/lsp-*.dockerfile`, byte-identical). Keep `TYPESCRIPT_VERSION` on 6.x:

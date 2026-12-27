@@ -88,6 +88,33 @@ This is the canonical tool-discipline rule for Claude Code subagents. The agents
 - Run one command per call, with no `echo` banners and no `&&`/`;` compounds.
 - Each agent's own banner names the Bash commands it may still run, such as `git` or read-only `wc -l`. That exception wins over the Grep/Glob/Read rule only for the commands it names.
 
+## Commit messages
+
+For every commit, keep the full message out of the shell command. Claude
+Code can match words such as `restore` or `clean` anywhere after `git -C`,
+even inside quoted message text. Keep the deny rules and Git hooks enabled.
+
+1. Run `mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX"` on its own.
+   Keep the command exactly as written, including the quotes. Claude skills
+   with a rule for this command match the literal text.
+   Require success and one absolute, private directory outside the checkout.
+   Stop if you cannot verify it. Use its `message.txt` as `<message-file>`.
+2. With the client's file tool, write the exact subject, blank lines, body
+   and trailers there as plain text. Never put this file in the index.
+3. After staging only the intended changes, run the commit separately.
+
+   ```bash
+   git -C "<worktree-path>" commit -F "<message-file>"
+   ```
+
+4. Check the exit status and the resulting commit before pushing. If a
+   commit fails, report the actual Git or hook error. Never retry by changing
+   the message wording or bypassing a hook. Clean up only your message file
+   and its empty directory. A cleanup failure never warrants a second commit.
+
+Use the same file procedure for an authorized amend or initial commit,
+retaining the flags and checkout specified by the calling skill.
+
 ## Body Files and Heredocs
 
 Heredocs can require shell-created temporary files and may fail in restricted

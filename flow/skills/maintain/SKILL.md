@@ -6,7 +6,7 @@ argument-hint: [mode] [scope] [additional context]
 user-invocable: true
 disable-model-invocation: true
 model: opus
-allowed-tools: Read, Edit, Write, Grep, Glob, Task, Bash(git:*), Bash(gh:*), Bash(bash flow/skills/maintain/scripts/check.sh:*), Bash(sh flow/hooks/scripts/run-gate.sh:*), Bash(mktemp:*), Bash(jq -n:*), AskUserQuestion
+allowed-tools: Read, Edit, Write, Grep, Glob, Task, Bash(git:*), Bash(gh:*), Bash(bash flow/skills/maintain/scripts/check.sh:*), Bash(sh flow/hooks/scripts/run-gate.sh:*), Bash(mktemp -u "${TMPDIR:-/tmp}/cenci/cenci-maintain-XXXXXX"), Bash(mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX"), Bash(jq -n:*), AskUserQuestion
 ---
 
 > **Codex Plan-mode gate**: In Codex only (Claude Code ignores this block), evaluate this gate from this text alone, before any tool call and before the Client dispatch below. `<target>` is `<mode>`, or `<mode>-<scope>` when a scope is given. When a refusal below applies, make no tool call (no read, no shell, no `require-runtime.sh`), print only that one line with no text before or after it (no skill-usage announcement, such as which skill you are using), and end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request.
@@ -175,7 +175,7 @@ every hardcoded `main` below.
 root `AGENTS.md` Critical Rules' ban on unchecked command substitution for security-critical paths:
 
 ```bash
-mktemp -u ${TMPDIR:-/tmp}/cenci/cenci-maintain-XXXXXX
+mktemp -u "${TMPDIR:-/tmp}/cenci/cenci-maintain-XXXXXX"
 ```
 
 Take the trailing `XXXXXX` portion of the printed path as `<run-token>`. Verify the command
@@ -190,8 +190,9 @@ Create a dedicated worktree following the `worktrees` skill:
 git -C <repo-root> worktree add .worktrees/maintain-<run-token> -b chore/maintain-<run-token> <base>
 ```
 
-**Hard gate**: every filesystem mutation in this phase — including `Edit` and `Write` — MUST
-target an absolute path containing `/.worktrees/`. Before each mutation, verify its
+**Hard gate**: except for the private commit message and its temporary directory
+specified by `shell-rules`, every filesystem mutation in this phase — including
+`Edit` and `Write` — MUST target an absolute path containing `/.worktrees/`. Before each mutation, verify its
 resolved target satisfies that check. If any staged mutation would resolve to the main worktree,
 **stop immediately** and report — do not write or delete anything, and do not rescue a stranded
 edit with git commands.
@@ -219,7 +220,8 @@ the health gate still reports fail (or warn) after the repair, **stop here** —
 gate above — do not commit, push, or open a PR. Report the failure to the user via
 `AskUserQuestion` instead: never open a PR carrying an unverified repair.
 
-Once both re-checks are clean, review the diff, then commit.
+Once both re-checks are clean, review the diff. Follow `shell-rules` →
+**Commit messages** and run `git -C "<worktree-path>" commit -F "<message-file>"`.
 
 **Gate B** — immediately before the first push, run the freshness probe again. If the base advanced
 again, integrate it, rerun the complete verification, and probe again.

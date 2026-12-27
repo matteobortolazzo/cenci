@@ -44,6 +44,7 @@
 # Covered files:
 #   - skills/babysit/SKILL.md
 #   - skills/sync/SKILL.md
+#   - skills/maintain/SKILL.md (its two temporary path commands)
 #   - skills/review/SKILL.md
 #   - skills/refactor/SKILL.md
 #   - skills/address-review/SKILL.md
@@ -147,6 +148,32 @@ ${actual_bash_grants}"
     fi
   done
 }
+
+# These skills share one scratch-directory command for git commit -F.
+# Pin the complete command so the rule cannot grant other mktemp calls.
+# shellcheck disable=SC2016 # Literal shell text in the skill, not this test's TMPDIR.
+commit_dir_command='mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX"'
+shell_rules=""
+require_doc shell_rules "skills/shell-rules/SKILL.md" || true
+assert_contains "${shell_rules}" "\`${commit_dir_command}\`" "shell-rules commit directory command"
+check_commit_grants() {
+  check_bash_grant_set "$1" "$2"$'\n'"Bash(${commit_dir_command})" "$3"
+}
+
+# The old mktemp prefix grant did not approve either command on Claude Code
+# 2.1.358. Retain the run-token command and allow only these exact forms.
+maintain_path="${FLOW_DIR}/skills/maintain/SKILL.md"
+# shellcheck disable=SC2016 # Literal command, shared with backlog.
+token_command='mktemp -u "${TMPDIR:-/tmp}/cenci/cenci-maintain-XXXXXX"'
+maintain=""
+require_doc maintain "skills/maintain/SKILL.md" || true
+assert_contains "${maintain}" $'\n'"${token_command}"$'\n' "maintain run-token command"
+backlog=""
+require_doc backlog "skills/maintain/modes/backlog.md" || true
+assert_contains "${backlog}" $'\n'"${token_command}"$'\n' "backlog run-token command"
+maintain_temp_grants="$(grep -m1 '^allowed-tools:' "${maintain_path}" | grep -o 'Bash(mktemp[^)]*)' | LC_ALL=C sort)"
+[[ "${maintain_temp_grants}" == "Bash(${commit_dir_command})"$'\n'"Bash(${token_command})" ]] ||
+  fail "skills/maintain/SKILL.md must grant exactly the commit and run-token mktemp commands"
 
 # assert_grant_field <skill_path> <exact-field> <label> -- asserts a plain
 # (non-Bash) tool name is present as its own comma-split field in
@@ -335,7 +362,7 @@ Bash(git branch -D:*)
 Bash(git worktree list:*)
 Bash(cenci worktrees prune --keep-other-environment)
 Bash(git -C:*)'
-  check_bash_grant_set "${sync_path}" "${SYNC_EXPECTED_GRANTS}" "skills/sync/SKILL.md"
+  check_commit_grants "${sync_path}" "${SYNC_EXPECTED_GRANTS}" "skills/sync/SKILL.md"
   assert_dropped_blanket_grants "${sync}" "skills/sync/SKILL.md"
 
   # Invocation-vs-grant scan (fenced blocks only).
@@ -486,7 +513,7 @@ Bash(printenv CENCI_ATTENDED)
 Bash(printenv CENCI_RUN_REPO)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*)
 Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)'
-  check_bash_grant_set "${address_review_path}" "${ADDRESS_REVIEW_EXPECTED_GRANTS}" "skills/address-review/SKILL.md"
+  check_commit_grants "${address_review_path}" "${ADDRESS_REVIEW_EXPECTED_GRANTS}" "skills/address-review/SKILL.md"
   assert_dropped_blanket_grants "${address_review}" "skills/address-review/SKILL.md"
 
   # Q2: inline-reply and general-reply posting sites migrate off
@@ -520,10 +547,12 @@ fi
 
 # =====================================================================
 # skills/ci-repair, merge-repair and babysit-attention SKILL.md (#2125): the one
-# read their repository rule needs, exact (no `:*`).
+# read their repository rule needs, exact (no `:*`). Only ci-repair
+# also prepares a commit message.
 # =====================================================================
 
-for repair_skill in ci-repair merge-repair babysit-attention; do
+check_commit_grants "${FLOW_DIR}/skills/ci-repair/SKILL.md" 'Bash(printenv CENCI_RUN_REPO)' "skills/ci-repair/SKILL.md"
+for repair_skill in merge-repair babysit-attention; do
   check_bash_grant_set "${FLOW_DIR}/skills/${repair_skill}/SKILL.md" 'Bash(printenv CENCI_RUN_REPO)' "skills/${repair_skill}/SKILL.md"
 done
 
@@ -572,7 +601,7 @@ Bash(cenci automerge status)
 Bash(cenci planning attended on)
 Bash(cenci planning attended off)
 Bash(cenci planning attended status --json)'
-  check_bash_grant_set "${configure_path}" "${CONFIGURE_EXPECTED_GRANTS}" "skills/configure/SKILL.md"
+  check_commit_grants "${configure_path}" "${CONFIGURE_EXPECTED_GRANTS}" "skills/configure/SKILL.md"
   # Test-bug fix (#773, narrow): unlike the other five swept skills,
   # assert_dropped_blanket_grants is NOT called for configure here. Per the
   # plan's own Test Strategy table ("configure grant set ... grant-presence +

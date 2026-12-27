@@ -43,10 +43,9 @@
 #   fixes to chase completeness — that loop does not converge (#795 review
 #   rounds 1-5); the backstop is the terminating design.
 #
-#   Before extraction, bwt_is_literal_search (#1765) recognizes one complete
-#   read-only grammar. This is the point where a quoted "tee" can be proven
-#   to be a search pattern before the tokenizer arms tee detection. All
-#   other candidates keep the tokenizer and each guard's backstops.
+#   Before extraction, bwt_is_read_only recognizes complete read-only
+#   commands. This is where a quoted "tee" can be proven to be a pattern,
+#   or a Python comparison distinguished from a shell redirect.
 #
 #   Unquoted brace expansion in WRITE-TARGET position (`tee f{1,2}`,
 #   `> f{1..3}`) is no longer a backstop-only case (#810): it is caught
@@ -332,7 +331,7 @@
 #
 # Functions:
 #   bwt_has_write_candidate <command>    -- cheap early-exit predicate
-#   bwt_is_literal_search <command>      -- complete, inert grep/rg invocation
+#   bwt_is_read_only <command> <lib-dir> -- complete read-only command
 #   bwt_extract_targets <command>        -- emits one raw target per line
 #   bwt_zero_parse_suspicious <command>  -- empty-parse backstop trigger
 #   bwt_has_delimited_tee <command>      -- delimited-tee raw-text scan (#810)
@@ -383,33 +382,112 @@ bwt_check_input() {
   [ "$_bwt_cmd_len" -le 100000 ] || return 4
 }
 
+# The shell tokenizer cannot prove targets inside Python source. Only
+# inspect a bare python3 heredoc with a quoted delimiter and a possible
+# redirect. The helper checks the entire envelope and parses, never runs,
+# its body. A missing parser, a crash or unexpected output cannot grant
+# permission. Avoid importing from the repository, user site or PYTHONPATH.
+# Keep the tokenizer statuses, with 10 for missing Python and 11 for an
+# unverified script. Status 9 belongs to the apply_patch parser.
+bwt_is_read_only() {
+  case "$1" in
+    "python3 - <<'"*[!=-]'>'*|'python3 - <<"'*[!=-]'>'*)
+      # The sign must be in the body, not a redirect on the command
+      # line. Leave arrows (=> and ->) to the usual shell checks.
+      _bwt_nl='
+'
+      case "${1%%"$_bwt_nl"*}" in *'>'*) return 1 ;; esac
+      bwt_check_input "$1" || return $?
+      command -v python3 >/dev/null 2>&1 || return 10
+      _bwt_py=$(BWT_CMD="$1" python3 -I -S -B "$2/python-read.py" 2>/dev/null) || return 8
+      case "$_bwt_py" in
+        read) return 0 ;;
+        unsupported) return 11 ;;
+        *) return 8 ;;
+      esac
+      ;;
+    *) bwt_is_literal_search "$1" ;;
+  esac
+}
+
 # #1765. Prove the whole command before extracting targets. A single-quoted
 # argument alone proves nothing: a shell or interpreter can parse it again,
 # and even rg can launch a --pre command. Require an exact bare verb, only
-# search flags, a single literal pattern, and plain non-option input paths.
-# Nothing may follow except a detached stderr-to-stdout duplication. The
-# first closing quote ends the pattern, even after a backslash, as in Bash.
-# No quote concatenation, expansions, wrappers, extra commands or redirects.
+# search flags, one literal pattern, and non-option input paths. Consume
+# every stage, including the end of the last one. Only the exact stderr
+# forms below and filters without output operands may follow a search.
+# No quote concatenation, expansions, wrappers or other shell operators.
 # Return 0 for a proven search, 1 for a shape requiring ordinary extraction,
 # and 3/4/5/8 for a failed inspection. A failure must never become a retry.
 bwt_is_literal_search() {
   # Inherited options may change the meaning of the visible arguments
   # (including an rg preprocessor). Never load the config here.
   case "$1" in
-    'grep '*) [ -z "${GREP_OPTIONS:-}" ] || return 1 ;;
-    'rg '*) [ -z "${RIPGREP_CONFIG_PATH:-}" ] || return 1 ;;
+    'grep '*|'rg '*) ;;
     *) return 1 ;;
   esac
   bwt_check_input "$1" || return $?
   _bwt_search=$(LC_ALL=C BWT_CMD="$1" awk '
-    function literal(cmd,   sq, endquote, tail) {
-      if (cmd ~ /[^ -~]/ || !sub(/^(grep|rg) +(-(n|F|nF|Fn) +)?/, "", cmd)) return 0
-      sq = sprintf("%c", 39)
-      if (substr(cmd, 1, 1) != sq || substr(cmd, 2, 1) == "-") return 0
-      endquote = index(substr(cmd, 2), sq)
-      if (endquote <= 1) return 0
-      tail = substr(cmd, endquote + 2)
-      return tail ~ /^( +[A-Za-z0-9_.\/][A-Za-z0-9_.\/-]*)+( +2>&1)? *$/
+    function boundary() {
+      return rest == "" || sub(/^ +/, "", rest) || rest ~ /^(;|&&|[|]|\n)/
+    }
+    # Consume one whole argument from rest. No escapes in double quotes.
+    function argument(   q, n) {
+      q = substr(rest, 1, 1)
+      if (q == sprintf("%c", 39) || q == "\"") {
+        n = index(substr(rest, 2), q)
+        if (n <= 1) return 0
+        value = substr(rest, 2, n - 1)
+        if (value ~ /\n/) return 0
+        if (q == "\"" && value ~ /[$`\\!]/) return 0
+        rest = substr(rest, n + 2)
+      } else {
+        if (!match(rest, /^[A-Za-z0-9_.\/][A-Za-z0-9_.\/-]*/)) return 0
+        value = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+      }
+      return boundary()
+    }
+    function search(first,   rg, flags, files) {
+      rg = sub(/^rg +/, "", rest)
+      if (!rg && !sub(/^grep +/, "", rest)) return 0
+      if (ENVIRON[rg ? "RIPGREP_CONFIG_PATH" : "GREP_OPTIONS"] != "") return 0
+      while (substr(rest, 1, 1) == "-") {
+        if (++flags > 16) return 0
+        if (sub(/^(-[nFiIvH]+|--fixed-strings|--line-number|--ignore-case|--invert-match) +/, "", rest)) continue
+        if (sub(/^-[mABC] *[0-9]+ +/, "", rest)) continue
+        if (rg && sub(/^(-g|--glob) +/, "", rest) && argument() &&
+            value ~ /^[a-zA-Z0-9_.*!][a-zA-Z0-9_.*!\/-]*$/) continue
+        return 0
+      }
+      if (!argument() || value ~ /^-/) return 0
+      while (rest != "" && rest !~ /^(;|&&|[|]|\n)/) {
+        if (sub(/^2>([&]1|\/dev\/null)/, "", rest)) {
+          if (!boundary()) return 0
+          break
+        }
+        if (++files > 64 || !argument() || value !~ /^[A-Za-z0-9_.\/][ A-Za-z0-9_.\/-]*$/) return 0
+      }
+      return !first || files > 0
+    }
+    function literal(cmd,   stages) {
+      if (cmd ~ /[^ -~\n]/) return 0
+      rest = cmd
+      if (!search(1)) return 0
+      while (rest != "") {
+        if (++stages > 8) return 0
+        if (sub(/^(;|&&|\n) */, "", rest)) {
+          if (!search(1)) return 0
+          continue
+        }
+        if (!sub(/^[|] +/, "", rest)) return 0
+        if (sub(/^(cat|wc +-l|(head|tail)( +-(n +)?[0-9]+)?)/, "", rest)) {
+          if (!boundary()) return 0
+          continue
+        }
+        if (!search(0)) return 0
+      }
+      return 1
     }
     BEGIN { print (literal(ENVIRON["BWT_CMD"]) ? "literal-search" : "extract") }
   ') || return 8

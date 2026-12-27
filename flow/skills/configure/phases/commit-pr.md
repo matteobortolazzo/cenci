@@ -6,12 +6,12 @@ Read this file on every run, after `phases/write-config.md` (see `SKILL.md` `###
 
    Read `<worktree-path>/docs/git-workflow.md` for the commit/branch/PR conventions used below. Target the worktree explicitly with `git -C <worktree-path>` on every command below so they resolve against the worktree and stay auto-approved (see `cenci:shell-rules` — never compound `cd` with the git command itself).
 
-   **Commit**:
+   **Commit**. Follow `shell-rules` → **Commit messages**. Write
+   `chore(configure): <one-line summary of what changed>`, a blank line and
+   the bullet list of generated or updated files to `<message-file>`.
    ```bash
-   git -C <worktree-path> add -A
-   git -C <worktree-path> commit -m "chore(configure): <one-line summary of what changed>
-
-   <bullet list of generated/updated files>"
+   git -C "<worktree-path>" add -A
+   git -C "<worktree-path>" commit -F "<message-file>"
    ```
    If nothing is staged (a re-run that changed nothing), skip Commit/Push/PR entirely and report "No configuration changes — nothing to commit" instead of opening an empty PR. A stamp-only diff still opens a PR; "No configuration changes — nothing to commit" applies only when nothing is staged. For example, a run that offered a new question and recorded the decline in `configureOffered` changes `.cenci/config.json` and so is not empty.
 

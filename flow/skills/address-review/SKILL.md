@@ -5,7 +5,7 @@ compatibility: Requires Claude Code tools, interactive gates, and cenci pipeline
 argument-hint: <pr-number> [additional context] | --notes <abs-path> [--worktree <abs-path>] [additional context]
 disable-model-invocation: true
 user-invocable: true
-allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr view:*), Bash(gh pr checkout:*), Bash(gh pr comment:*), Bash(gh pr edit:*), Bash(gh api repos/:*), Bash(gh issue view:*), Bash(cenci pipeline followup:*), Bash(git remote get-url:*), Bash(git worktree list:*), Bash(git pull --rebase:*), Bash(git check-ref-format:*), Bash(git diff --name-only:*), Bash(git add:*), Bash(git commit:*), Bash(git push origin:*), Bash(jq -n:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(printenv CENCI_ATTENDED), Bash(printenv CENCI_RUN_REPO), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*), Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
+allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr view:*), Bash(gh pr checkout:*), Bash(gh pr comment:*), Bash(gh pr edit:*), Bash(gh api repos/:*), Bash(gh issue view:*), Bash(cenci pipeline followup:*), Bash(git remote get-url:*), Bash(git worktree list:*), Bash(git pull --rebase:*), Bash(git check-ref-format:*), Bash(git diff --name-only:*), Bash(git add:*), Bash(mktemp -d "${TMPDIR:-/tmp}/cenci-commit.XXXXXXXX"), Bash(git commit:*), Bash(git push origin:*), Bash(jq -n:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(printenv CENCI_ATTENDED), Bash(printenv CENCI_RUN_REPO), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*), Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
 ---
 
 > **Codex Plan-mode gate**: In Codex only (Claude Code ignores this block), evaluate this gate from this text alone, before any tool call and before the Client dispatch below. `<target>` is the PR number, or `local-<slug>` in local notes mode. When a refusal below applies, make no tool call (no read, no shell, no `require-runtime.sh`), print only that one line with no text before or after it (no skill-usage announcement, such as which skill you are using), and end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request.
@@ -285,7 +285,8 @@ Scan the output for a worktree whose branch matches the PR's `headRefName`. Also
 
 ## Step 2B: Enter Working Directory
 
-**If worktree exists**: Use it as the working directory for all subsequent phases.
+**If worktree exists**: Run **Verify the target checkout** from `worktrees`
+for this PR branch before using it as the working directory. Stop on failure.
 
 **If no worktree exists**: Check out the PR branch:
 ```bash
@@ -561,21 +562,18 @@ Commit changes, push to the PR branch, and re-request review.
 
 If no files were changed (all comments were pushed back, clarified, or acknowledged), skip the commit and push steps.
 
-The summary is model-written text shaped by reviewer text, so it goes in a message file, never on the command
-line. Remove any stale file as its own Bash call:
-```bash
-rm -f ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md
-```
-Then use the `Write` tool to create `${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md`:
+The summary incorporates reviewer text. Keep it off the command line.
+Follow `shell-rules` → **Commit messages** and use `Write` to create a fresh
+private `<message-file>` for this run. Never reuse a previous run's file.
 ```text
 fix(review): address PR feedback
 
 - <summary of changes made>
 ```
-Stage and commit all changes:
+Stage and commit with the verified PR worktree as the working directory.
 ```bash
 git add -A
-git commit -F ${TMPDIR:-/tmp}/cenci/cenci-<pr-number>-commit-msg.md
+git commit -F "<message-file>"
 ```
 
 ## Step 6B: Push

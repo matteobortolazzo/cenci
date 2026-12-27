@@ -89,7 +89,9 @@ function measure(row, path, cwd, env, [label, request]) {
   // a policy, counting a missed denial, or labeling an unrelated success.
   if (label === 'required' && denial !== 'policy') throw Error()
   if (label === 'script' && denial !== 'unsupported') throw Error()
-  if (label === 'retry' && !row.lastBlocked) throw Error()
+  // Keep the paired control in both timing samples. It is a retry only
+  // when the preceding request was actually denied by this version.
+  const retry = label === 'retry' && row.lastBlocked
   row.lastBlocked = blocked
   row.attempts++
   row.times.push(elapsed)
@@ -100,7 +102,7 @@ function measure(row, path, cwd, env, [label, request]) {
   } else if (label === 'benign') {
     row.benign++
     if (blocked && (denial === 'policy' || denial === 'unsupported')) row.falsePositives++
-  } else if (label === 'retry') {
+  } else if (retry) {
     row.retries++
     row.outcomes[blocked ? 'denied' : 'allowed']++
   }

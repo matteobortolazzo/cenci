@@ -366,6 +366,8 @@ Then create the worktree: in ticket mode run `cenci pipeline worktree <id> --slu
 On an attach route print exactly one line after attaching: `Resuming #<id> from stage <stage> in <worktreePath> (branch <branch>, <n> commits ahead of main, <m> uncommitted files)`, with `<n>` from `git -C <worktreePath> rev-list --count main..HEAD` and `<m>` from the line count of `git -C <worktreePath> status --short`; if either count command fails (for example there is no local `main`), stop the resume with the git error and never guess a count.
 When `pipeline.worktreePath` is non-empty but `pipeline.worktreeRegistered` is false no attach route is taken: if the directory is gone, print `Recorded worktree <worktreePath> is gone — creating a fresh one`, run `--slug` and use no resume brief; if the directory still exists, run `--slug` and, on `ErrWorktreeExists` (a leftover directory, or the recorded branch still existing locally), stop naming that directory or branch and never remove the directory or delete the branch.
 The crashed run's uncommitted changes are never stashed, reset, checked out over or discarded by the root agent or any worker.
+In both modes run **Verify the target checkout** from `worktrees` before bootstrap
+or delegation. On failure, stop at the worktree checkpoint and leave the files intact.
 Then run `cenci pipeline execute <id>` (ticket mode), before the baseline gate.
 Before the baseline gate, in both modes, bootstrap the worktree with `( cd "<abs-worktree-path>" && sh "${PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh" )`, which copies the gitignored files `worktreeBootstrap` lists and runs its optional setup command. On an attach route whose `git -C <worktreePath> status --short` is non-empty (a non-zero exit from it counts as non-empty, never as clean), pass `--skip-setup` and print `Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run` (never when the status is `unset`); the script then copies only missing entries and runs no setup. The last stdout line is always `BOOTSTRAP_STATUS=`, and a setup failure also prints `BOOTSTRAP_LOG=<absolute path>` just before it; match it together with the exit code and fail closed. `BOOTSTRAP_STATUS=unset` → proceed silently; `BOOTSTRAP_STATUS=done` → relay the script's notice lines and proceed; `BOOTSTRAP_STATUS=refused` → stop as **bootstrap refused**; `BOOTSTRAP_STATUS=setup-failed` → stop as **bootstrap setup failed**, locating the failing detail in the `BOOTSTRAP_LOG` file with the client's search tool; an exit code that disagrees with the last line, a missing last line, a last line that is not one of the four statuses, or a non-zero exit with no `BOOTSTRAP_STATUS=` line → stop as **bootstrap could not run** (a script/config error, e.g. missing `jq`, malformed `worktreeBootstrap`). Any of the three: run `checkpoint.mjs block`, leave the goal as it is (**Goal lifecycle** stop step), retain the worktree and branch, report the distinct diagnostic plus its captured output, and tell the user to fix the bootstrap and re-run `cenci run implement apply`.
 On an attach route run the baseline gate only when `git -C <worktreePath> status --short` is empty; otherwise print `Baseline gate: skipped — resumed worktree has <m> uncommitted files from the crashed run` and proceed.
@@ -732,6 +734,11 @@ before artifact recording, cleanup or goal completion. This takes precedence
 over the recovery and launch instructions below. Skip the supervision lookup
 and launch for draft handoffs. Any failure blocks the `pr` checkpoint and
 runs the Goal lifecycle stop step. Keep all holds and cleanup on success.
+
+Prepare the message and its trailers in a private file per `shell-rules` →
+**Commit messages**. The command for this run's commit is
+`git -C "<abs-worktree-path>" commit -F "<message-file>"`.
+Keep `--amend --only` for the earlier message-only correction.
 
 Then commit, push, measure the final diff with
 `"${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
