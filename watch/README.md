@@ -6486,6 +6486,10 @@ launching a cenci container. They preserve the agent's permissions and sandbox
 settings; they do not enable permission bypasses or connect to another host over SSH.
 Running them inside a container still runs the agent inside that container.
 
+`cenci remote` starts the agent without `CENCI_RUN_REPO`, and without `GH_REPO`
+when it holds the same value; any other `GH_REPO` is kept. A Codex remote server
+already running with these variables keeps them until you stop and start it again.
+
 ```bash
 # Claude: expose this repo under its name in the app (e.g. cenci)
 cn remote claude

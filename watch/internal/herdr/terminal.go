@@ -98,7 +98,8 @@ const (
 // process started from a worker does not keep its repository pin (#2135), given
 // the current values of the two. CENCI_RUN_REPO always goes. GH_REPO goes with it
 // only when it holds the same non-empty value, so one the user set to anything
-// else stays. internal/run's Core launch script applies the same rule in shell.
+// else stays. The rule is repeated outside Go in internal/run's Core launch script
+// and in herdr.mjs and open.sh under flow/skills/orchestrate/scripts/.
 func repoPinKeys(runRepo, ghRepo string) []string {
 	if runRepo != "" && ghRepo == runRepo {
 		return []string{RunRepoEnvName, GHRepoEnvName}

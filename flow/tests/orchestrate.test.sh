@@ -159,6 +159,7 @@ printf '%032d' 1
         fake.write_text("""#!/bin/bash
 set -eu
 printf '%s|%s%s\\n' "$*" "${OPENAI_API_KEY:+key-present}" "${CONTEXT7_API_KEY:+unexpected}" >> "$HOME/calls"
+printf '%s %s %s\\n' "$1" "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" >> "$HOME/pins"
 case $1 in
     audit) printf '%s\\n' "$AUDIT"; exit "${AUDIT_EXIT:-0}" ;;
     open) exit "${OPEN_EXIT:-0}" ;;
@@ -202,6 +203,21 @@ esac
             self.audit["agent"] = client
             self.assertEqual(self.launch(client, "standard"),
                              [f"audit --agent {client} --json|", f"open {shortcut}|"])
+
+    def test_audit_and_open_see_no_inherited_repository_pin(self):
+        cases = (
+            ("matching pin", dict(CENCI_RUN_REPO="acme/widgets", GH_REPO="acme/widgets"), "unset unset"),
+            ("other repository", dict(CENCI_RUN_REPO="acme/widgets", GH_REPO="team/other"), "unset team/other"),
+            ("only GH_REPO", dict(GH_REPO="acme/widgets"), "unset acme/widgets"),
+            ("empty pin", dict(CENCI_RUN_REPO="", GH_REPO="acme/widgets"), "unset acme/widgets"),
+            ("neither set", dict(), "unset unset"),
+        )
+        pins = self.root / "pins"
+        for name, extra, seen in cases:
+            with self.subTest(name):
+                pins.unlink(missing_ok=True)
+                self.launch("codex", "standard", **extra)
+                self.assertEqual(pins.read_text().splitlines(), [f"audit {seen}", f"open {seen}"])
 
     def test_key_only_through_the_audited_environment(self):
         self.launch("codex", "openai", success=False)
