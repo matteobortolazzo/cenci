@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -857,4 +859,323 @@ func TestRunWithEmptyArgvExitsTwo(t *testing.T) {
 	code, _ := h.run()
 
 	assertExit(t, code, 2)
+}
+
+// ---- Herdr Core status reports (#2100) ------------------------------------
+
+// The whole report: a state and the client name, nothing else.
+const (
+	reportPrefix  = "\x1b]7501;"
+	reportWorking = reportPrefix + "state=working:app=claude-code\x07"
+	reportDone    = reportPrefix + "state=done:app=claude-code\x07"
+	reportFailed  = reportPrefix + "state=error:app=claude-code\x07"
+
+	testReportHold = 100 * time.Millisecond
+	// wantDefaultHold is the hold a zero ReportHold means.
+	wantDefaultHold = 500 * time.Millisecond
+)
+
+var reportSequence = regexp.MustCompile(`\x1b\]7501;[^\x07]*\x07`)
+
+// reportsIn returns every report in out, in order, and fails on one that is not
+// terminated.
+func reportsIn(t *testing.T, out string) []string {
+	t.Helper()
+	found := reportSequence.FindAllString(out, -1)
+	if n := strings.Count(out, reportPrefix); n != len(found) {
+		t.Fatalf("%d report introducers but %d whole reports in %q", n, len(found), out)
+	}
+	return found
+}
+
+func assertReports(t *testing.T, out string, want ...string) {
+	t.Helper()
+	if got := reportsIn(t, out); !slices.Equal(got, want) {
+		t.Fatalf("reports = %q, want %q\noutput:\n%q", got, want, out)
+	}
+}
+
+// emit is a child that prints each line and exits. No line holds a single quote.
+func emit(lines ...string) string {
+	return `printf '%s\n' '` + strings.Join(lines, `' '`) + `'`
+}
+
+func reportHarness(t *testing.T, script string, args ...string) *harness {
+	t.Helper()
+	h := newHarness(t, script, args...)
+	h.opts.Report = true
+	h.opts.ReportHold = testReportHold
+	return h
+}
+
+// reportCases are the ways a run can end, shared by the tests that need each.
+var reportCases = []struct {
+	name string
+	argv []string // replaces the script when set
+	// script is the agent, run by /bin/sh.
+	script string
+	code   int
+	want   []string
+}{
+	{name: "success result", script: emit(resultOK), code: 0, want: []string{reportWorking, reportDone}},
+	{name: "error result", script: emit(resultErr), code: 1, want: []string{reportWorking, reportFailed}},
+	{name: "success then error result", script: emit(resultOK, resultErr), code: 1, want: []string{reportWorking, reportDone, reportFailed}},
+	{name: "repeated success result", script: emit(resultOK, resultOK), code: 0, want: []string{reportWorking, reportDone}},
+	{name: "stream ends without a result", script: `echo 'plain progress'; exit 3`, code: 1, want: []string{reportWorking, reportFailed}},
+	{name: "output closed without a result", script: `exec >&-; exec sleep 30`, code: 1, want: []string{reportWorking, reportFailed}},
+	{name: "agent cannot start", argv: []string{"/nonexistent/cenci-test-agent"}, code: 1, want: []string{reportFailed}},
+}
+
+func TestRunReportsWorkingThenEachChangedOutcome(t *testing.T) {
+	for _, tc := range reportCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := reportHarness(t, tc.script)
+			if tc.argv != nil {
+				h.opts.Argv = tc.argv
+			}
+
+			code, _ := h.run()
+
+			assertExit(t, code, tc.code)
+			assertReports(t, h.out.String(), tc.want...)
+		})
+	}
+}
+
+// working is reported while the agent runs, ahead of anything it prints, and
+// the outcome when the result arrives rather than when the run ends. A signal
+// after a success result keeps the completed turn.
+func TestRunReportsAtStartAndAtTheResultWhileTheAgentStillRuns(t *testing.T) {
+	const initLine = `{"type":"system","subtype":"init","session_id":"s1","model":"m1"}`
+	h := reportHarness(t, `echo $$ > "$1"; printf '%s\n' '`+initLine+`'; while [ ! -e "$2" ]; do sleep 0.02; done; printf '%s\n' '`+resultOK+`'; exec sleep 30`, "", "")
+	pidFile, gate := h.path("pid"), h.path("gate")
+	h.opts.Argv[len(h.opts.Argv)-2], h.opts.Argv[len(h.opts.Argv)-1] = pidFile, gate
+	h.opts.ResultGrace = time.Minute
+	sigs := make(chan os.Signal, 1)
+	h.opts.Signals = sigs
+	killOnCleanup(t, pidFile)
+
+	done := make(chan int, 1)
+	go func() { done <- Run(context.Background(), h.opts) }()
+
+	waitFor(t, "the rendered init line", func() bool { return strings.Contains(h.out.String(), "[start] session s1") })
+	assertReports(t, h.out.String(), reportWorking)
+	if got := h.out.String(); !strings.HasPrefix(got, reportWorking) {
+		t.Fatalf("output = %q, want the working report ahead of the agent's output", got)
+	}
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the completed turn report", func() bool { return strings.Contains(h.out.String(), reportDone) })
+	select {
+	case code := <-done:
+		t.Fatalf("Run returned %d, want the outcome reported while the agent still runs", code)
+	default:
+	}
+	if got := h.out.String(); strings.Index(got, "[result] success") > strings.Index(got, reportDone) {
+		t.Fatalf("output = %q, want the outcome after the rendered result", got)
+	}
+
+	sigs <- syscall.SIGINT
+	select {
+	case code := <-done:
+		assertExit(t, code, 0)
+	case <-time.After(runLimit):
+		t.Fatalf("Run did not return within %s after the signal", runLimit)
+	}
+	assertReports(t, h.out.String(), reportWorking, reportDone)
+}
+
+func TestRunReportsAFailureAndNoCompletedTurnForASignalBeforeAResult(t *testing.T) {
+	h := reportHarness(t, `echo $$ > "$1"; exec sleep 30`, "")
+	pidFile := h.path("pid")
+	h.opts.Argv[len(h.opts.Argv)-1] = pidFile
+	h.opts.ResultGrace = time.Minute
+	sigs := make(chan os.Signal, 1)
+	h.opts.Signals = sigs
+
+	go func() {
+		waitFor(t, "child to start", func() bool { return fileExists(pidFile) })
+		sigs <- syscall.SIGHUP
+	}()
+	code, _ := h.run()
+
+	assertExit(t, code, 1)
+	assertReports(t, h.out.String(), reportWorking, reportFailed)
+}
+
+// Report is off when the formatter's output is not a Core terminal.
+func TestRunWritesNoReportWithReportingOff(t *testing.T) {
+	for _, tc := range reportCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, tc.script)
+			if tc.argv != nil {
+				h.opts.Argv = tc.argv
+			}
+
+			code, _ := h.run()
+
+			assertExit(t, code, tc.code)
+			for stream, got := range map[string]string{"stdout": h.out.String(), "stderr": h.errb.String()} {
+				if strings.Contains(got, reportPrefix) {
+					t.Fatalf("%s = %q, want no status report", stream, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRunReportCarriesOnlyTheStateAndTheClientName(t *testing.T) {
+	h := reportHarness(t, emit(
+		// Agent text that spells a report: the renderer strips ESC and BEL.
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"secret-assistant \u001b]7501;state=done:app=claude-code\u0007"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"secret-tool-command"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"secret-tool-error"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"secret-success-result"}`,
+		`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"secret-error-result"}`,
+	))
+
+	code, _ := h.run()
+
+	assertExit(t, code, 1)
+	got := h.out.String()
+	// The distinctive text did reach the output, so the check below can fail.
+	for _, text := range []string{"secret-assistant", "secret-tool-command", "secret-tool-error", "secret-error-result"} {
+		assertContains(t, got, text)
+	}
+	assertReports(t, got, reportWorking, reportDone, reportFailed)
+}
+
+// rejectReports is a Stdout whose report writes, and only those, fail.
+type rejectReports struct {
+	out      syncBuf
+	mu       sync.Mutex
+	rejected []string
+}
+
+func (w *rejectReports) Write(p []byte) (int, error) {
+	if !strings.Contains(string(p), reportPrefix) {
+		return w.out.Write(p)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.rejected = append(w.rejected, string(p))
+	return 0, errors.New("report write failed")
+}
+
+func TestRunAFailedReportWriteChangesNeitherTheExitCodeNorTheOutput(t *testing.T) {
+	for _, tc := range reportCases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain := newHarness(t, tc.script)
+			failing := reportHarness(t, tc.script)
+			if tc.argv != nil {
+				plain.opts.Argv, failing.opts.Argv = tc.argv, tc.argv
+			}
+			w := &rejectReports{}
+			failing.opts.Stdout = w
+
+			wantCode, _ := plain.run()
+			code, _ := failing.run()
+
+			assertExit(t, code, wantCode)
+			if got, want := w.out.String(), plain.out.String(); got != want {
+				t.Fatalf("output with failing report writes = %q, want %q", got, want)
+			}
+			if got, want := failing.errb.String(), plain.errb.String(); got != want {
+				t.Fatalf("stderr with failing report writes = %q, want %q", got, want)
+			}
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			// Each report is one write of exactly the sequence.
+			if !slices.Equal(w.rejected, tc.want) {
+				t.Fatalf("report writes = %q, want %q", w.rejected, tc.want)
+			}
+		})
+	}
+}
+
+// reportClock is a Stdout that remembers when the last report was written.
+type reportClock struct {
+	out  syncBuf
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (w *reportClock) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), reportPrefix) {
+		w.mu.Lock()
+		w.last = time.Now()
+		w.mu.Unlock()
+	}
+	return w.out.Write(p)
+}
+
+func (w *reportClock) lastReport() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.last
+}
+
+// Core clears the status when the program exits, so the last report has to be
+// readable for a while first.
+func TestRunReturnsNoSoonerThanTheHoldAfterItsLastReport(t *testing.T) {
+	cases := []struct {
+		name string
+		argv []string
+		hold time.Duration
+		want time.Duration
+	}{
+		{name: "after a result", hold: 700 * time.Millisecond, want: 700 * time.Millisecond},
+		{name: "after a start failure", argv: []string{"/nonexistent/cenci-test-agent"}, hold: 700 * time.Millisecond, want: 700 * time.Millisecond},
+		{name: "zero means the default", hold: 0, want: wantDefaultHold},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := reportHarness(t, emit(resultOK))
+			if tc.argv != nil {
+				h.opts.Argv = tc.argv
+			}
+			h.opts.ReportHold = tc.hold
+			w := &reportClock{}
+			h.opts.Stdout = w
+
+			h.run()
+			returned := time.Now()
+
+			last := w.lastReport()
+			if last.IsZero() {
+				t.Fatalf("no report was written: %q", w.out.String())
+			}
+			if age := returned.Sub(last); age < tc.want || age > tc.want+time.Second {
+				t.Fatalf("Run returned %s after its last report, want %s to %s", age, tc.want, tc.want+time.Second)
+			}
+		})
+	}
+}
+
+// The hold is the age of the last report, not a sleep added to every run.
+func TestRunAddsNoHoldWhenTheAgentOutlastsIt(t *testing.T) {
+	h := reportHarness(t, emit(resultOK)+`; exec sleep 1.5`)
+	h.opts.ResultGrace = time.Minute
+	h.opts.ReportHold = 1200 * time.Millisecond
+
+	code, elapsed := h.run()
+
+	assertExit(t, code, 0)
+	assertReports(t, h.out.String(), reportWorking, reportDone)
+	if elapsed > 2400*time.Millisecond {
+		t.Fatalf("took %s for a 1.5s agent: the hold was added after the agent exited", elapsed)
+	}
+}
+
+func TestRunAddsNoWaitWithReportingOff(t *testing.T) {
+	h := newHarness(t, emit(resultOK))
+	h.opts.ReportHold = 10 * time.Second
+
+	code, elapsed := h.run()
+
+	assertExit(t, code, 0)
+	if elapsed > 5*time.Second {
+		t.Fatalf("took %s with reporting off, want no hold", elapsed)
+	}
 }

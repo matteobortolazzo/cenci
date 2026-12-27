@@ -25,6 +25,17 @@ const (
 	// output to drain once the agent has exited: a grandchild that keeps the
 	// pipe open must not keep the window open.
 	DefaultWaitDelay = 2 * time.Second
+	// DefaultReportHold is how old the last status report is when Run returns:
+	// Core clears the status in the same moment the program exits, so the outcome
+	// has to stay readable for a while first.
+	DefaultReportHold = 500 * time.Millisecond
+
+	// statusReport is Herdr Core's status report (OSC 7501): a state and the
+	// client name, never any output text.
+	statusReport = "\x1b]7501;state=%s:app=claude-code\x07"
+	stateWorking = "working"
+	stateDone    = "done"
+	stateError   = "error"
 
 	// postKillWait is how long, on top of WaitDelay, the formatter waits for an
 	// agent to disappear after SIGKILL before giving up on it.
@@ -46,6 +57,13 @@ type Options struct {
 	// Stdout receives the rendered stream and every "[cenci]" note. Stderr is
 	// handed to the agent as its stderr, unrendered.
 	Stdout, Stderr io.Writer
+
+	// Report turns on the Herdr Core status reports (OSC 7501) on Stdout. The
+	// caller sets it only when Stdout is a Core terminal.
+	Report bool
+	// ReportHold is how old the last report must be before Run returns; zero
+	// means DefaultReportHold.
+	ReportHold time.Duration
 
 	// ResultGrace is the time the agent may keep running after its first result
 	// (or after its output ended) before SIGTERM; zero means DefaultResultGrace.
@@ -97,6 +115,11 @@ type Options struct {
 // signal on opts.Signals or a cancelled ctx stops it at once the same way.
 // Failures of the formatter's own helpers (the pane read, KillLaunch, stty) are
 // one "[cenci]" line each and never block the exit.
+//
+// Under Report the run's state is written to Stdout as it changes: working once
+// the agent has started, then done or error at each result, and error when the
+// run ends without one or the agent cannot start. A failed report write is
+// ignored, and Run returns no sooner than ReportHold after the last report.
 func Run(ctx context.Context, opts Options) int {
 	opts = withDefaults(opts)
 	s := &supervisor{
@@ -111,7 +134,9 @@ func Run(ctx context.Context, opts Options) int {
 		s.note("nothing to run: no command after --")
 		return 2
 	}
-	return s.run(ctx)
+	code := s.run(ctx)
+	s.holdReport()
+	return code
 }
 
 func withDefaults(o Options) Options {
@@ -126,6 +151,9 @@ func withDefaults(o Options) Options {
 	}
 	if o.WaitDelay <= 0 {
 		o.WaitDelay = DefaultWaitDelay
+	}
+	if o.ReportHold <= 0 {
+		o.ReportHold = DefaultReportHold
 	}
 	if o.KillGrace < 0 {
 		o.KillGrace = 0
@@ -168,6 +196,11 @@ type supervisor struct {
 	sawResult bool
 	resultErr bool // IsError of the last result seen
 
+	// The last status report. run writes these before it starts the reader and
+	// after the reader has returned, the reader in between, so no lock.
+	reported   string
+	reportedAt time.Time
+
 	resultCh chan struct{} // a result was rendered (coalesced)
 	readDone chan struct{} // closed when the reader has returned
 	waitDone chan struct{} // closed when cmd.Wait has returned
@@ -178,8 +211,7 @@ func (s *supervisor) run(ctx context.Context) int {
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		s.note("could not start %s: %v", s.opts.Argv[0], err)
-		return 1
+		return s.startFailed(err)
 	}
 	defer func() { _ = pr.Close() }()
 
@@ -195,10 +227,10 @@ func (s *supervisor) run(ctx context.Context) int {
 	err = s.cmd.Start()
 	_ = pw.Close() // the child holds its own copy now
 	if err != nil {
-		s.note("could not start %s: %v", s.opts.Argv[0], err)
-		return 1
+		return s.startFailed(err)
 	}
 
+	s.report(stateWorking) // before the reader, so it precedes any outcome
 	go s.read(pr)
 	go func() {
 		_ = s.cmd.Wait() // the exit status is read from cmd.ProcessState
@@ -210,15 +242,46 @@ func (s *supervisor) run(ctx context.Context) int {
 	return s.exitCode()
 }
 
-// read renders the child's output until EOF and records its results. A read
-// that fails for any reason other than the end of the stream is one note: the
-// stream ending that way must not look like the agent finishing.
+// startFailed notes and reports an agent that never ran and returns its exit
+// code.
+func (s *supervisor) startFailed(err error) int {
+	s.note("could not start %s: %v", s.opts.Argv[0], err)
+	s.report(stateError)
+	return 1
+}
+
+// report writes one status report when reporting is on and the state changed,
+// as a single write. A failure is ignored without a note: a status report never
+// changes the run's output or exit code.
+func (s *supervisor) report(state string) {
+	if !s.opts.Report || state == s.reported {
+		return
+	}
+	_, _ = fmt.Fprintf(s.out, statusReport, state)
+	s.reported, s.reportedAt = state, time.Now()
+}
+
+// holdReport waits until the last report is ReportHold old.
+func (s *supervisor) holdReport() {
+	if !s.reportedAt.IsZero() {
+		time.Sleep(s.opts.ReportHold - time.Since(s.reportedAt))
+	}
+}
+
+// read renders the child's output until EOF, recording and reporting its
+// results. A read that fails for any reason other than the end of the stream is
+// one note: the stream ending that way must not look like the agent finishing.
 func (s *supervisor) read(r io.Reader) {
 	defer close(s.readDone)
 	err := consume(r, s.out, func(res resultEvent) {
 		s.mu.Lock()
 		s.sawResult, s.resultErr = true, res.IsError
 		s.mu.Unlock()
+		if res.IsError {
+			s.report(stateError)
+		} else {
+			s.report(stateDone)
+		}
 		select {
 		case s.resultCh <- struct{}{}:
 		default:
@@ -403,6 +466,7 @@ func (s *supervisor) exitCode() int {
 		status = s.cmd.ProcessState.String()
 	}
 	s.note("run ended without a result (%s)", status)
+	s.report(stateError)
 	return 1
 }
 

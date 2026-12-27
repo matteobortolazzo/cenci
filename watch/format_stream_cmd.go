@@ -11,6 +11,7 @@ import (
 	"slices"
 	"syscall"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/streamfmt"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -39,6 +40,10 @@ The agent runs with stdin on /dev/null. A result that is not an error exits 0.
 Without a result (the stream ended or a signal came first), with an error
 result, or when the command cannot start, it exits 1. When stdin is a terminal,
 echo is turned off for the run and restored afterwards.
+
+When stdout is a Herdr Core terminal (not a tmux pane or a pipe), the run's
+state (working, then done or error) is reported to Core, and the command exits
+no sooner than 500ms after the last report.
 
 Exit codes: 0 success result, 1 error or no result, 2 usage error.
 `
@@ -88,6 +93,7 @@ func formatStream(args []string, stdout, stderr io.Writer) int {
 		Sandbox:    *sandboxMode,
 		Stdout:     stdout,
 		Stderr:     stderr,
+		Report:     reportsStatus(stdout),
 		KillGrace:  sandbox.GraceFromEnv(),
 		Signals:    signals,
 		Terminal:   stdinIsTerminal(),
@@ -95,4 +101,12 @@ func formatStream(args []string, stdout, stderr io.Writer) int {
 		ListPanes:  tmux.ListWindowPaneProcs,
 		KillLaunch: sandbox.KillLaunch,
 	})
+}
+
+// reportsStatus says whether the run's state goes to Herdr Core: only when
+// stdout itself is a terminal and it is a Core one (#2100). A tmux pane and a
+// pipe get no status report.
+func reportsStatus(stdout io.Writer) bool {
+	f, ok := stdout.(*os.File)
+	return ok && fdIsTerminal(f.Fd()) && herdr.InTerminal()
 }
