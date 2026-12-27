@@ -178,7 +178,7 @@ assert_banner_then_marker() {
 
 # The held persist call with its reason (#1695): a held plan records why it was
 # held, so the fence line is no longer the bare `--authorization held`.
-HELD_FENCE_LINE='cenci pipeline plan <id> --authorization held --hold-reason <code> [...] [--hold-match '"'"'<code>:<pattern>=<location>'"'"' ...]'
+HELD_FENCE_LINE='cenci pipeline plan <id> --authorization held --hold-reason <code> [...]'
 
 # =====================================================================
 # phase-1-plan.md — the front-matter key and its value table.
@@ -260,6 +260,11 @@ if require_content PHASE1_CONTENT "${PHASE1_PLAN}" "phase-1-plan.md" \
   EMPTY_HOLD_STILL_HELD='If the value is still empty, keep the plan held'
   assert_contains_ws "${EMPTY_HOLD_PARA}" 'This applies only to a plan being saved held.' \
     "phase-1-plan.md (## Persist the Plan) must scope the empty-reason rule to a plan being saved held (#2030)"
+  VERDICT_CODES_MARKER='A verdict-held plan takes its codes from Go, so this covers the holds the session records itself.'
+  assert_contains_ws "${EMPTY_HOLD_PARA}" "${VERDICT_CODES_MARKER}" \
+    "phase-1-plan.md (## Persist the Plan) must narrow the empty-reason rule to adapter-recorded holds (#1762)"
+  [[ "${EMPTY_HOLD_PARA//"${VERDICT_CODES_MARKER}"/}" != *"${VERDICT_CODES_MARKER}"* ]] \
+    || fail "self-test (#1762): removing the adapter-recorded scope was not detected"
   assert_contains_ws "${EMPTY_HOLD_PARA}" 're-evaluate the conditions of the route that reached this section once, before the front matter is written' \
     "phase-1-plan.md (## Persist the Plan) must re-evaluate an empty holdReasons once before the front matter (#2030)"
   assert_contains_ws "${EMPTY_HOLD_PARA}" 'record every condition that fails' \
@@ -585,7 +590,7 @@ if [[ -n "${PHASE1_CONTENT:-}" ]]; then
   if [[ -n "${PERSIST_SECTION:-}" ]]; then
     assert_contains_ws "${PERSIST_SECTION}" 'holdReason: <code>[,<code>...]' \
       "phase-1-plan.md (## Persist the Plan) front-matter template must carry the holdReason key (#1695)"
-    assert_contains_ws "${PERSIST_SECTION}" 'retry it once with every `--hold-reason` and `--hold-match` flag removed' \
+    assert_contains_ws "${PERSIST_SECTION}" 'retry it once with every `--hold-reason` flag removed' \
       "phase-1-plan.md (## Persist the Plan) must retry a refused reasoned held call once plain (exit 2, #1695)"
     assert_contains_ws "${PERSIST_SECTION}" '> Held for review: <condition>[; <condition>...]' \
       "phase-1-plan.md (## Persist the Plan) must document the Held for review: banner line (#1695)"

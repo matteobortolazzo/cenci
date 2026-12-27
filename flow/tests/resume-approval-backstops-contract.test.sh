@@ -13,20 +13,19 @@
 #
 # Pinned here, fence-aware, per section (`## Resume From Draft` and
 # `## Pane Stop Question`):
-#   - the markers `resume sensitive-path check` and `resume destructive-signal
-#     check` both appear before the FIRST `--authorization lean-resumed` or
-#     `--authorization lean-decided` in the section (ordering, not mere presence);
+#   - since #1762 the backstop is Go's verdict: the `**Eligibility Verdict**` and
+#     binding `decision` markers both appear before the FIRST lean authorization
+#     call, and the binding route is an allowlist;
 #   - the held branch: `approval: pending-human` / `approval: lean-decided`
 #     front matter plus `holdReason`, the held call fence line placed after the
 #     lean-resumed fence line and before the plain label fence line, the plain
 #     `cenci pipeline label <id> --transition planned` (no keep-Working flag, so
-#     the held branch never names `--trivial`), the exemption-unavailable line,
-#     the `missing heading` location, and "an answer is not plan approval";
+#     the held branch never names `--trivial`) and "an answer is not plan approval";
 #   - the pane branch: no Phase 2, `hasPlanFile` unset, the status summary names
-#     the hold and its matches.
+#     the hold and its reason.
 # Also checks the Go allowlist (watch/internal/pipeline/authorization.go
 # HoldSensitivePathLiterals / HoldDestructiveHeadings) against the SKILL.md
-# built-in sensitive-path list and the Lean Approval heading literals (Q1): the
+# built-in sensitive-path list and planner.md's Plan Output headings (Q1): the
 # CLI stores a sensitive-path pattern only from that table, so a drifted table
 # fails safe to a plain hold, but the drift must still be caught here.
 #
@@ -154,18 +153,16 @@ paragraph_with() {
 
 # --- Markers ----------------------------------------------------------------------
 
-MARK_SENSITIVE='resume sensitive-path check'
-MARK_DESTRUCTIVE='resume destructive-signal check'
-HELD_LINE='cenci pipeline plan <id> --authorization held --hold-reason <code> [...] [--hold-match '"'"'<code>:<pattern>=<location>'"'"' ...]'
-# The unquoted spelling of the same flag value: the prose requires each
-# --hold-match value to be single-quoted (it carries a heading or path literal),
-# so a fence that shows the bare form teaches an unsafe copy.
-UNQUOTED_HOLD_MATCH='--hold-match <code>:<pattern>=<location>'
+MARK_VERDICT='**Eligibility Verdict**'
+MARK_BIND='binding `decision`'
+HELD_LINE='cenci pipeline plan <id> --authorization held --hold-reason inconclusive'
+NEWPLAN_HELD_LINE='cenci pipeline plan <id> --authorization held --hold-reason <code> [...]'
+VERDICT_ROUTE='Continue only when `decision` is the requested kind or `human`; on `held` take the **Held outcome**; any other value, including no `decision`, stops.'
 RESUMED_LINE='cenci pipeline plan <id> --authorization lean-resumed'
 LABEL_LINE='cenci pipeline label <id> --transition planned'
 # The Pane Stop Question block that finalizes the plan: from step 9's lead line to
-# step 10's (the section's intro paragraph also names both checks, so the ordering
-# is judged inside this block only).
+# step 10's (the ordering is judged inside this block only, so text elsewhere in
+# the section cannot stand in for step 9's bullet).
 PANE_STEP9_LEAD='9. **Finalize the plan.**'
 PANE_STEP10_LEAD='10. **Keep Working and continue.**'
 
@@ -175,34 +172,33 @@ PANE_STEP10_LEAD='10. **Keep Working and continue.**'
 # lean-resumed / lean-decided authorization call; the call itself must exist, so
 # a section that lost it cannot pass vacuously.
 backstop_order_problems() {
-  local section="$1" off_s off_d off_p
+  local section="$1" off_v off_b off_p
   if [[ -z "${section}" ]]; then
     echo "section is empty or missing"
     return 0
   fi
-  off_s="$(first_offset "${section}" "${MARK_SENSITIVE}")"
-  off_d="$(first_offset "${section}" "${MARK_DESTRUCTIVE}")"
+  off_v="$(first_offset "${section}" "${MARK_VERDICT}")"
+  off_b="$(first_offset "${section}" "${MARK_BIND}")"
   off_p="$(first_auth_offset "${section}")"
-  [[ "${off_s}" -ge 0 ]] || echo "marker missing: [${MARK_SENSITIVE}]"
-  [[ "${off_d}" -ge 0 ]] || echo "marker missing: [${MARK_DESTRUCTIVE}]"
+  [[ "${off_v}" -ge 0 ]] || echo "marker missing: [${MARK_VERDICT}]"
+  [[ "${off_b}" -ge 0 ]] || echo "marker missing: [${MARK_BIND}]"
   if [[ "${off_p}" -lt 0 ]]; then
     echo "no --authorization lean-resumed|lean-decided occurrence found (the ordering check would be vacuous)"
     return 0
   fi
-  if [[ "${off_s}" -ge 0 && "${off_s}" -ge "${off_p}" ]]; then
-    echo "[${MARK_SENSITIVE}] does not precede the first lean authorization call"
+  if [[ "${off_v}" -ge 0 && "${off_v}" -ge "${off_p}" ]]; then
+    echo "[${MARK_VERDICT}] does not precede the first lean authorization call"
   fi
-  if [[ "${off_d}" -ge 0 && "${off_d}" -ge "${off_p}" ]]; then
-    echo "[${MARK_DESTRUCTIVE}] does not precede the first lean authorization call"
+  if [[ "${off_b}" -ge 0 && "${off_b}" -ge "${off_p}" ]]; then
+    echo "[${MARK_BIND}] does not precede the first lean authorization call"
   fi
   return 0
 }
 
 # pane_order_problems <pane-section> -- the ordering contract over the step 9
-# block only (its lead line up to, not including, step 10's). The section's intro
-# paragraph names both checks before any authorization text, so a whole-section
-# scan passes even when step 9's backstop bullet is deleted or moved. A block that
-# cannot be bounded is a problem, never a silent whole-section fallback.
+# block only (its lead line up to, not including, step 10's), so markers elsewhere
+# in the section cannot hide a deleted or moved step 9 backstop bullet. A block
+# that cannot be bounded is a problem, never a silent whole-section fallback.
 pane_order_problems() {
   local section="$1" block
   if [[ "${section}" != *"${PANE_STEP9_LEAD}"* || "${section}" != *$'\n'"${PANE_STEP10_LEAD}"* ]]; then
@@ -234,13 +230,20 @@ held_fence_problems() {
   return 0
 }
 
-# unquoted_hold_match_problems <content> -- the bare `--hold-match <code>:...`
-# spelling must not appear anywhere: every shown value is single-quoted. Pure.
-unquoted_hold_match_problems() {
-  if [[ "$1" == *"${UNQUOTED_HOLD_MATCH}"* ]]; then
-    echo "unquoted --hold-match value shown: [${UNQUOTED_HOLD_MATCH}]"
-  fi
+# route_problems <section> -- the binding call's allowlist routing sentence. Pure.
+route_problems() {
+  has_ws "$1" "${VERDICT_ROUTE}" || echo "binding route allowlist missing"
   return 0
+}
+
+# expect_route <section> <label> -- the real section carries the allowlist, and a
+# copy that lets a missing decision continue is reported (#1762).
+expect_route() {
+  local problems mutated
+  problems="$(route_problems "$1")"
+  [[ -z "${problems}" ]] || fail "phase-1-plan.md $2: ${problems}"
+  mutated="${1//'including no `decision`, stops'/'including no `decision`, continues'}"
+  expect_problem "$2: a missing decision let through" "binding route allowlist missing" "$(route_problems "${mutated}")"
 }
 
 # list_diff_problems <label><skill-list> <go-list> -- the two newline lists must
@@ -292,24 +295,14 @@ go_table() {
   ' <<<"$1"
 }
 
-# lean_headings <phase1-content> -- the four heading literals the Lean Approval
-# destructive backstop checks, in the order its sentence lists them. Pure.
-lean_headings() {
-  awk '
-    {
-      m = "The headings are checked in the order "
-      p = index($0, m)
-      if (p) {
-        rest = substr($0, p + length(m))
-        n = 0
-        while (n < 4 && match(rest, /`[^`]+`/)) {
-          print substr(rest, RSTART + 1, RLENGTH - 2)
-          rest = substr(rest, RSTART + RLENGTH)
-          n++
-        }
-        exit
-      }
-    }
+# planner_headings <planner-content> <go-list> -- the Go table's headings as the
+# planner's `## Plan Output` template spells them, in template order. Pure.
+planner_headings() {
+  awk -v list="$2" '
+    BEGIN { n = split(list, a, "\n"); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    $0 == "## Plan Output" { on = 1; next }
+    !on { next }
+    { t = $0; sub(/^[ \t]+/, "", t); if ((t in want) && !(t in seen)) { seen[t] = 1; print t } }
   ' <<<"$1"
 }
 
@@ -342,18 +335,14 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
 
     # Self-test: markers deleted (each alone, then both), and the authorization
     # call moved ahead of the checks.
-    expect_problem "${name}: sensitive marker deleted" "marker missing: [${MARK_SENSITIVE}]" \
-      "$(backstop_order_problems "${section//"${MARK_SENSITIVE}"/}")"
-    expect_problem "${name}: destructive marker deleted" "marker missing: [${MARK_DESTRUCTIVE}]" \
-      "$(backstop_order_problems "${section//"${MARK_DESTRUCTIVE}"/}")"
-    both_gone="${section//"${MARK_SENSITIVE}"/}"
-    both_gone="${both_gone//"${MARK_DESTRUCTIVE}"/}"
-    expect_problem "${name}: both markers deleted" "marker missing: [${MARK_DESTRUCTIVE}]" \
-      "$(backstop_order_problems "${both_gone}")"
+    expect_problem "${name}: verdict marker deleted" "marker missing: [${MARK_VERDICT}]" \
+      "$(backstop_order_problems "${section//"${MARK_VERDICT}"/}")"
+    expect_problem "${name}: binding marker deleted" "marker missing: [${MARK_BIND}]" \
+      "$(backstop_order_problems "${section//"${MARK_BIND}"/}")"
     moved="$(printf '%s\n%s\n%s' "${section%%$'\n'*}" "${RESUMED_LINE}" "${section#*$'\n'}")"
     moved_problems="$(backstop_order_problems "${moved}")"
-    expect_problem "${name}: authorization call moved before the checks (sensitive)" "does not precede the first lean authorization call" "${moved_problems}"
-    expect_problem "${name}: authorization call moved before the checks (destructive)" "[${MARK_DESTRUCTIVE}] does not precede" "${moved_problems}"
+    expect_problem "${name}: authorization call moved before the verdict" "does not precede the first lean authorization call" "${moved_problems}"
+    expect_problem "${name}: authorization call moved before the binding rule" "[${MARK_BIND}] does not precede" "${moved_problems}"
     expect_problem "${name}: authorization call removed" "no --authorization lean-resumed|lean-decided occurrence" \
       "$(backstop_order_problems "${section//--authorization lean-/--authorization held-}")"
   done
@@ -371,7 +360,7 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
     { print }
   ' <<<"${PANE}")"
   [[ "${pane_without_bullet}" != "${PANE}" ]] || fail "self-test: the pane step 9 backstop bullet was not found, so the mutations below are vacuous"
-  expect_problem "PANE: the step 9 backstop bullet deleted" "marker missing: [${MARK_SENSITIVE}]" \
+  expect_problem "PANE: the step 9 backstop bullet deleted" "marker missing: [${MARK_VERDICT}]" \
     "$(pane_order_problems "${pane_without_bullet}")"
   pane_swapped="$(awk -v k="${PANE_BULLET_KEY}" '
     { t = $0; sub(/^[ \t]+/, "", t) }
@@ -382,7 +371,7 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
   [[ "${pane_swapped}" != "${PANE}" && "${#pane_swapped}" -eq "${#PANE}" ]] || fail "self-test: the pane step 9 swap mutation did not move the bullet"
   expect_problem "PANE: the step 9 backstop bullet moved after the lean-resumed bullet" "does not precede the first lean authorization call" \
     "$(pane_order_problems "${pane_swapped}")"
-  expect_problem "PANE: destructive marker also gone with the step 9 bullet" "marker missing: [${MARK_DESTRUCTIVE}]" \
+  expect_problem "PANE: binding marker also gone with the step 9 bullet" "marker missing: [${MARK_BIND}]" \
     "$(pane_order_problems "${pane_without_bullet}")"
   pane_moved="$(awk -v lead="${PANE_STEP9_LEAD}" -v res="${RESUMED_LINE}" '
     { print }
@@ -395,22 +384,21 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
   expect_problem "PANE: step 9 block missing" "step 9 block not found" \
     "$(pane_order_problems "${PANE//9. \*\*Finalize the plan.\*\*/9. Finalize}")"
 
-  # The unquoted --hold-match spelling is reported, and both canonical held
-  # fences (Resume From Draft step 7, Persist the Plan) show the quoted form.
-  problems="$(unquoted_hold_match_problems "${PHASE1}")"
-  [[ -z "${problems}" ]] || fail "phase-1-plan.md: ${problems//$'\n'/; }"
-  expect_problem "an unquoted --hold-match fence" "unquoted --hold-match value shown" \
-    "$(unquoted_hold_match_problems "${PHASE1//"--hold-match '<code>:<pattern>=<location>'"/${UNQUOTED_HOLD_MATCH}}")"
+  # Go computes the matches (#1762): the adapter records none itself.
+  [[ "${PHASE1}" != *'--hold-match'* ]] || fail "phase-1-plan.md: must no longer pass --hold-match (#1762)"
   PERSIST="$(extract_h2 "${PHASE1}" '## Persist the Plan')"
-  [[ -n "$(exact_line_no "${PERSIST}" "${HELD_LINE}")" ]] || fail "phase-1-plan.md ## Persist the Plan: the quoted held fence line is missing: [${HELD_LINE}]"
-  [[ -n "$(exact_line_no "${RESUME}" "${HELD_LINE}")" ]] || fail "phase-1-plan.md ## Resume From Draft: the quoted held fence line is missing: [${HELD_LINE}]"
+  [[ -n "$(exact_line_no "${PERSIST}" "${NEWPLAN_HELD_LINE}")" ]] || fail "phase-1-plan.md ## Persist the Plan: the held fence line is missing: [${NEWPLAN_HELD_LINE}]"
+
+  # The binding route allowlist on the resume and pane paths (#1762).
+  expect_route "${RESUME}" '## Resume From Draft'
+  expect_route "${PANE}" '## Pane Stop Question'
 
   # A correctly ordered synthetic section reports nothing.
-  SYN_OK="$(printf '%s\n' '## Synthetic' "the ${MARK_SENSITIVE} and the ${MARK_DESTRUCTIVE} run first." "then ${RESUMED_LINE}")"
+  SYN_OK="$(printf '%s\n' '## Synthetic' "the ${MARK_VERDICT} and the ${MARK_BIND} run first." "then ${RESUMED_LINE}")"
   syn_problems="$(backstop_order_problems "${SYN_OK}")"
   [[ -z "${syn_problems}" ]] || fail "self-test: a correctly ordered synthetic section was flagged (${syn_problems//$'\n'/; })"
   # A fenced decoy heading must not end the real section early.
-  SYN_FENCED="$(printf '%s\n' '## Synthetic' '```text' '## Decoy' '```' "${MARK_SENSITIVE} ${MARK_DESTRUCTIVE}" "${RESUMED_LINE}" '## Next')"
+  SYN_FENCED="$(printf '%s\n' '## Synthetic' '```text' '## Decoy' '```' "${MARK_VERDICT} ${MARK_BIND}" "${RESUMED_LINE}" '## Next')"
   syn_section="$(extract_h2 "${SYN_FENCED}" '## Synthetic')"
   syn_problems="$(backstop_order_problems "${syn_section}")"
   [[ -z "${syn_problems}" ]] || fail "self-test: the extractor is not fence-aware (${syn_problems//$'\n'/; })"
@@ -440,25 +428,26 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
 
     declare -a RESUME_PINS=(
       "a human's answer to the stop question is not plan approval|the section must say a human's answer is not plan approval"
-      "a path that matches a resolved exemption glob, and no floor pattern, is not matched against the built-in default set|the sensitive-path check must restate the exemption rule"
-      "Sensitive-path exemptions unavailable (<status>) — applying the full built-in set|an unavailable exemption read must print the notice and apply the full built-in set"
-      "a missing heading is recorded with the pattern \`missing heading\` and that heading literal as its location|the destructive-signal check must record a missing heading under its own heading literal"
-      "A plan that matches neither check continues to step 6 and is recorded \`lean-resumed\` or \`lean-decided\` exactly as before|a clean plan must be recorded exactly as before"
+      "this session runs no scan of its own|Go must own the resume verdict"
+      "Run its pre-evaluation while the persisted stage is still \`waiting_for_input\`|the resume pre-evaluation must run before the binding call moves the stage"
+      "after the tail copy and before the re-extraction below, so \`cmp\` covers the edited file|step 6 must pre-evaluate and edit the candidate between the tail copy and the re-extraction"
       "front matter carries \`approval: pending-human\` (or \`approval: lean-decided\` when the plan carries a \`decided:\` entry) and \`holdReason: <code>[,<code>...]\`|step 6 must write the held front matter with holdReason"
       "**Held branch (#1695).**|step 7 must carry the held branch"
       "this call replaces the \`lean-resumed\`/\`lean-decided\` call above|the held call must replace, not follow, the lean authorization call"
-      "retry it once with every \`--hold-reason\` and \`--hold-match\` flag removed|an exit-2 refusal of the reasoned call must retry once plain"
+      "If that call exits 2, retry it once without the reason flags|an exit-2 refusal of the held call must retry once plain"
       "the plain \`cenci pipeline label <id> --transition planned\`|the held branch must use the plain label call"
-      "When a backstop held the plan, the stop report lists the matches|step 8 must list the matches"
+      "When the plan was held, the stop report gives the binding call's reason|step 8 must report the binding call's reason"
     )
     for entry in "${RESUME_PINS[@]}"; do
       pin="${entry%%|*}"
       msg="${entry#*|}"
       has_ws "${RESUME}" "${pin}" || fail "phase-1-plan.md ## Resume From Draft: ${msg}: [${pin}]"
+      mutated="$(normalize_ws "${RESUME}")"
+      ! has_ws "${mutated//"${pin}"/}" "${pin}" || fail "self-test: the pin survived its own removal: [${pin}]"
     done
 
-    # Both checks name their section rules (same sources as the Lean Approval Path).
-    for pin in '`SKILL.md`'"'"'s `### Sensitive-path backstop (deterministic)`' 'security.sensitivePaths' '`sensitive-path`' '`destructive-signal`' '### Files to Modify' '### Risks' 'cenci planning sensitive-exemptions --json'; do
+    # The backstop block names the verdict and both resume kinds.
+    for pin in '**Eligibility Verdict**' '`lean-resumed`' '`lean-decided`'; do
       has_ws "${RESUME_PARA}" "${pin}" || fail "phase-1-plan.md ## Resume From Draft backstop paragraph: missing reference [${pin}]"
     done
 
@@ -490,8 +479,8 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
   # --- Pane Stop Question: the backstops run in step 9, the held branch in step 10 --
   if [[ -n "${PANE}" ]]; then
     declare -a PANE_PINS=(
-      "the **resume sensitive-path check** and the **resume destructive-signal check**|step 9 must run both resume checks"
-      "A plan that matches either check is recorded \`held\`, never \`lean-resumed\` or \`lean-decided\`|step 9 must hold a matching plan"
+      "the **Eligibility Verdict** with kind \`lean-resumed\` (or \`lean-decided\`)|step 9 must run the verdict procedure"
+      "A plan the verdict holds is recorded \`held\`, never \`lean-resumed\` or \`lean-decided\`|step 9 must hold what the verdict holds"
       "**Held branch (#1695).**|step 10 must carry the held branch"
     )
     for entry in "${PANE_PINS[@]}"; do
@@ -503,7 +492,7 @@ if require_file PHASE1 "${PHASE1_FILE}" "phase-1-plan.md"; then
     if [[ -z "${PANE_HELD}" ]]; then
       fail "phase-1-plan.md ## Pane Stop Question: could not extract the step 10 held-branch paragraph"
     else
-      for pin in 'the plain `cenci pipeline label <id> --transition planned`' 'leave `hasPlanFile` unset' 'never enter Phase 2' 'names the hold and its matches' '`holdReason`'; do
+      for pin in 'the plain `cenci pipeline label <id> --transition planned`' 'leave `hasPlanFile` unset' 'never enter Phase 2' 'names the hold and its reason' '`holdReason`'; do
         has_ws "${PANE_HELD}" "${pin}" || fail "phase-1-plan.md ## Pane Stop Question held branch: missing [${pin}]"
       done
       if [[ "${PANE_HELD}" == *"--trivial"* ]]; then
@@ -534,15 +523,15 @@ if require_file SKILL "${SKILL_FILE}" "SKILL.md" && require_file GO "${GO_FILE}"
   expect_problem "a reordered Go table" "differ" \
     "$(list_diff_problems "x" "${SKILL_LIST}" "$(tac <<<"${GO_LIST}")")"
 
-  if [[ -n "${PHASE1:-}" ]]; then
-    HEADINGS_SKILL="$(lean_headings "${PHASE1}")"
+  if require_file PLANNER "${FLOW_DIR}/agents/planner.md" "planner.md"; then
     HEADINGS_GO="$(go_table "${GO}" HoldDestructiveHeadings)"
-    problems="$(list_diff_problems "destructive-signal headings" "${HEADINGS_SKILL}" "${HEADINGS_GO}")"
+    HEADINGS_PLANNER="$(planner_headings "${PLANNER}" "${HEADINGS_GO}")"
+    problems="$(list_diff_problems "destructive-signal headings (planner.md template)" "${HEADINGS_PLANNER}" "${HEADINGS_GO}")"
     [[ -z "${problems}" ]] || fail "${problems}"
-    heading_count="$(grep -c . <<<"${HEADINGS_SKILL}")"
-    [[ "${heading_count}" -eq 4 ]] || fail "phase-1-plan.md Lean Approval destructive backstop lists ${heading_count} headings (expected exactly 4)"
-    expect_problem "a heading dropped from the Go table" "differ" \
-      "$(list_diff_problems "x" "${HEADINGS_SKILL}" "$(head -n 3 <<<"${HEADINGS_GO}")")"
+    heading_count="$(grep -c . <<<"${HEADINGS_GO}")"
+    [[ "${heading_count}" -eq 4 ]] || fail "HoldDestructiveHeadings lists ${heading_count} headings (expected exactly 4)"
+    expect_problem "a heading dropped from the planner template" "differ" \
+      "$(list_diff_problems "x" "$(planner_headings "${PLANNER//'    ### Risks'/    ### Hazards}" "${HEADINGS_GO}")" "${HEADINGS_GO}")"
   fi
 fi
 

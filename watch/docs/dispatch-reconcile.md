@@ -894,10 +894,16 @@ planning.attended ...` line (`warnAttendedConfigUnreadable`), silent when
   never re-checked: approve is a no-op there. A `trivial` record had neither check when it
   was written, so on such a re-plan, or on a coordinated launch, neither check runs on it in
   Go.
-- Until the planning skills stop on `decision: held` (#1847), an attended `plan --approve`
-  (a human-launched session, including `CENCI_ATTENDED=0` with origin `host-config`) can
-  still continue a plan the pipeline held, turning it into `human`. An unattended one is
-  refused.
+- The planning skills stop on a binding `decision: held` (#1847), but Go does not refuse an
+  attended `plan --approve` over a `held` record: it turns it into `human`. So a
+  human-launched session (including `CENCI_ATTENDED=0` with origin `host-config`) that
+  breaks the Phase 1 procedure can still continue a plan the pipeline held. An unattended
+  one is refused.
+- `cenci planning eligibility` (#1847) is a preview: it ignores front matter and escalation
+  state, takes no lock and records nothing. The later `plan --authorization` call reads the
+  plan and tip policy again and owns the verdict, so the two can differ.
+- `security.sensitivePaths` is read from the confirmed default-branch tip, so an entry
+  present only in the working tree or on an unmerged branch no longer holds a plan.
 - The binding is to exact bytes, so nothing may rewrite the plan file between
   `cenci dispatch approve` and Phase 2's `plan --approve`. Checked for #1464: no watch
   production code writes `.plans/<file>`. In `flow/skills/implement`, Phase 1 finishes
@@ -924,7 +930,11 @@ planning.attended ...` line (`warnAttendedConfigUnreadable`), silent when
 state file (plain `json.Unmarshal`), and an old flow plugin calls `plan` without
 `--authorization`. Either way the plan is left unrecorded and held visibly, never
 silently admitted. A new plugin calling an old binary hits exit 2 on `--authorization`,
-and the pipeline stops. A sandbox session started by a launcher that predates the
+and the pipeline stops. A binary without `cenci planning eligibility` (#1847) exits 2
+with `unknown subcommand "eligibility"`, and flow records the plan `held` with
+`inconclusive`. `decision` in `plan --authorization` output is omitted when empty, so a
+binary from before the computed verdict (#1846) returns none: the adapters continue only
+on the requested kind or `human`. A sandbox session started by a launcher that predates the
 origin marker forwards `CENCI_ATTENDED=0` with no marker, so it counts as unattended
 (and `cenci dispatch approve` refuses there) until it is relaunched. A babysit supervisor
 started on an older binary launches unpinned sessions until it is restarted. The hold

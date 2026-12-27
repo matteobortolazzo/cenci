@@ -177,14 +177,10 @@ func runPipeline(args []string) {
 	// the rule set needs it or an unattended --approve re-checks an autonomous
 	// record (#2056).
 	if authorizationSet && opts.Authorization != string(pipeline.AuthorizationHeld) {
-		opts.Attended = resolveAttended()
+		opts.Attended = resolveAttended("cenci pipeline")
 	}
 	if stage == "plan" {
-		opts.Policy = func(repoRoot string) pipeline.PlanPolicy {
-			policy := dispatch.ResolvePlanningPolicy(repoRoot)
-			reportFailedPolicyRead(policy)
-			return policy.PlanPolicy()
-		}
+		opts.Policy = planPolicySource("cenci pipeline")
 	}
 
 	out, err := pipeline.Run(opts)
@@ -206,19 +202,29 @@ func runPipeline(args []string) {
 // decides, the fleet-wide planning.attended switch is queried only when the
 // variable is absent, and anything else (set but empty included, or a failed
 // query) is not attended. It is not !pipeline.Unattended(), which also reads the
-// origin marker.
-func resolveAttended() *bool {
+// origin marker. prefix is the calling command's message prefix.
+func resolveAttended(prefix string) *bool {
 	value, set := os.LookupEnv(pipeline.AttendedEnv)
 	attended := value == "1"
 	if !set {
 		queried, err := dispatch.QueryPlanningAttended("")
 		if err != nil {
 			// Fixed text: the error may carry a path or config content.
-			fmt.Fprintln(os.Stderr, "cenci pipeline: planning.attended query failed; treating the session as not attended")
+			fmt.Fprintf(os.Stderr, "%s: planning.attended query failed; treating the session as not attended\n", prefix)
 		}
 		attended = err == nil && queried
 	}
 	return &attended
+}
+
+// planPolicySource is the engine's trusted-policy source; a failed read is named
+// under prefix.
+func planPolicySource(prefix string) func(repoRoot string) pipeline.PlanPolicy {
+	return func(repoRoot string) pipeline.PlanPolicy {
+		policy := dispatch.ResolvePlanningPolicy(repoRoot)
+		reportFailedPolicyRead(prefix, policy)
+		return policy.PlanPolicy()
+	}
 }
 
 // reportFailedPolicyRead names a failed policy read on one stderr line, because
@@ -226,7 +232,7 @@ func resolveAttended() *bool {
 // dispatch.ResolvePlanningPolicy it never carries config content, configured
 // globs or a network call's stderr (an identity failure may name the local
 // directory and the redacted remote). It is never stored.
-func reportFailedPolicyRead(p dispatch.PlanningPolicy) {
+func reportFailedPolicyRead(prefix string, p dispatch.PlanningPolicy) {
 	key, status, detail := "security.sensitivePaths", string(p.SensitivePaths.Status), p.SensitivePaths.Detail
 	if p.SensitivePaths.Status == dispatch.SensitivePathsOK {
 		switch p.Exemptions.Status {
@@ -236,7 +242,7 @@ func reportFailedPolicyRead(p dispatch.PlanningPolicy) {
 			return
 		}
 	}
-	fmt.Fprintf(os.Stderr, "cenci pipeline: %s policy read is %s: %s\n", key, status, detail)
+	fmt.Fprintf(os.Stderr, "%s: %s policy read is %s: %s\n", prefix, key, status, detail)
 }
 
 // pipelineUsageExit prints pipeline's own usage hint to stderr and exits 2.

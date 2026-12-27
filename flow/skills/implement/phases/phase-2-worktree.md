@@ -11,8 +11,8 @@ Phase 2 runs when either of these holds:
 
 - (a) the skill was **invoked** with a `.plans/<filename>.md` argument — `hasPlanFile` set to true either during mode detection itself (ticketless-mode filename, no numeric prefix) or during Pre-flight Check's Plan Verification step (ticket-mode filename, numeric prefix — mode detection only extracts the ticket ID and defers to `cenci pipeline plan-check`; see `SKILL.md`), or
 - (b) the Trivial Fast Path in Phase 1 wrote a plan file this session (Trivial-Ticket Triage set `trivial = true`, and Phase 1's `## Trivial Fast Path` set `hasPlanFile = true`), or
-- (c) the Lean Approval Path in Phase 1 wrote a plan file this session (`planning.autonomy: "lean"`, no escalations, and Phase 1's `## Lean Approval Path` set `hasPlanFile = true`), or
-- (d) Phase 1's `## Pane Stop Question` finalized a `lean-resumed` or `lean-decided` plan this session and set `hasPlanFile = true` (`stopQuestions` resolved to `pane` and the stop question was answered in the pane; never under `planOnly`, where that section ends through Plan-only handoff and `hasPlanFile` stays unset).
+- (c) the Lean Approval Path in Phase 1 wrote a plan file this session (`planning.autonomy: "lean"`, no escalations, and Phase 1's `## Lean Approval Path` set `hasPlanFile = true` after an unheld binding `decision`), or
+- (d) Phase 1's `## Pane Stop Question` finalized a `lean-resumed` or `lean-decided` plan this session and set `hasPlanFile = true`, which a binding `decision: held` never does (`stopQuestions` resolved to `pane` and the stop question was answered in the pane; never under `planOnly`, where that section ends through Plan-only handoff and `hasPlanFile` stays unset).
 
 In all four cases a plan file exists on disk and `hasPlanFile` is true — that is the actual invariant this gate protects, not literally "was the skill invoked with a path argument." A plan file written by Phase 1's `## New Plan` branch in the current session does NOT satisfy this gate: ordinary new-plan sessions end at Phase 1, and implementation resumes in a fresh session.
 

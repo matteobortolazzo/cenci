@@ -225,9 +225,8 @@ def case_orchestrated_sizing():
           'verified human acceptance', 'never authorizes')
     check(phase, '### Split Gate', '**Over-bound plan', 'non-mechanical L',
           'no Proceed', 'parked notice', 'Accepted M-to-L correction')
-    for start, end in (('- **Split Gate.**', '- **Deterministic destructive-operation backstop.**'),
-                       ('**Reasoned-proceed carve-out', '**Lean ticket mode**')):
-        check(phase, start, end, 'excludes an orchestrated non-mechanical L', 'hard stop')
+    check(phase, '**Reasoned-proceed carve-out', '**Lean ticket mode**',
+          'excludes an orchestrated non-mechanical L', 'hard stop')
     for start, end in (('2. **Trivial Fast Path continues', '3. **Escalation stop**'),
                        ('3. **Escalation stop**', '4. **Split Gate stop**')):
         check(router, start, end, 'orchestrated non-mechanical L')

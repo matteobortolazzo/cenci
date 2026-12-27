@@ -5,7 +5,7 @@
 # `### Split Recommendation` **or** a `### Size Estimate` of `L`; routes to
 # an interactive/ticketless `AskUserQuestion` stop/proceed choice or, in
 # lean ticket mode, to the existing `## Unattended Escalation Path`), the
-# `## Lean Approval Path` third deterministic disqualifier, the
+# held `L` lean outcome (#1762), the
 # `## Pipeline: Plan Stage` second named exception, the Resume-mode note's
 # Split-Gate exemption, and the **single-deliverable invariant** (one plan
 # file, one branch, one PR per run) restated at each write point --
@@ -33,18 +33,17 @@
 # Marker precision (docs/shell-scripting-gotchas.md rule 3): several markers
 # below intentionally reuse a phrase that already exists once elsewhere in the
 # target file, then assert an *increased* occurrence count (>= 2) rather than
-# bare presence -- a bare-presence assertion on `can only disqualify, never
-# promote` (already used once by the Open Questions disqualifier) or on `the
-# client's available user-input mechanism` (already used once in codex.md's
-# maintenance-finding routing sentence) would vacuously pass today, before any
-# Split Gate text exists at all.
+# bare presence -- a bare-presence assertion on `the client's available
+# user-input mechanism` (already used once in codex.md's maintenance-finding
+# routing sentence) would vacuously pass today, before any Split Gate text
+# exists at all.
 #
 # Covered files:
 #   - flow/skills/implement/phases/phase-1-plan.md (## Pipeline: Plan Stage's
 #     second exception; ## Route Planner Output's new ### Split Gate --
 #     trigger wording, both AskUserQuestion option labels + ordering, Stop
 #     branch, lean-ticket routing; the Resume-mode note's exemption sentence;
-#     ## Lean Approval Path's third disqualifier; ## Persist the Plan's
+#     ## Lean Approval Path steps 2 and 8; ## Persist the Plan's
 #     restated invariant)
 #   - flow/skills/implement/SKILL.md (## Pipeline's single-deliverable
 #     invariant, mid-run scope-overflow rule, fourth named session shape)
@@ -355,23 +354,6 @@ fi
 # top-to-bottom).
 assert_marker_precedes "${PHASE1_PLAN}" "${STOP_OPTION_LABEL}" "${PROCEED_OPTION_LABEL}" \
   "phase-1-plan.md Split Gate option ordering (Stop/Recommended must precede Proceed)"
-
-# --- ## Lean Approval Path -- third deterministic disqualifier ------------
-
-SPLIT_GATE_DISQUALIFIER_LABEL='**Split Gate.**'
-CAN_ONLY_DISQUALIFY_MARKER='can only disqualify, never promote'
-
-if require_section LEAN_APPROVAL_SECTION "${PHASE1_CONTENT}" "## Lean Approval Path" "phase-1-plan.md"; then
-  assert_section_contains "${LEAN_APPROVAL_SECTION}" "${SPLIT_GATE_DISQUALIFIER_LABEL}" \
-    "phase-1-plan.md (## Lean Approval Path) must add a third deterministic disqualifier bullet labeled **Split Gate.**"
-fi
-# File-wide differential: "can only disqualify, never promote" already
-# occurs once today (the pre-existing Open Questions disqualifier) -- the
-# new Split Gate disqualifier bullet must carry the same clause, so the
-# file-wide count must become at least 2. A bare presence check would
-# vacuously pass against today's unmodified file.
-assert_file_occurs_at_least "${PHASE1_PLAN}" "${CAN_ONLY_DISQUALIFY_MARKER}" 2 \
-  "must carry the can-only-disqualify-never-promote clause on a second (Split Gate) disqualifier, beyond the pre-existing Open Questions one"
 
 # --- ## Persist the Plan -- restated single-deliverable invariant ---------
 
@@ -900,17 +882,18 @@ if require_subsection SPLIT_GATE_SUBSECTION "${PHASE1_CONTENT}" "### Split Gate"
   fi
 fi
 
-# --- phase-1-plan.md ## Lean Approval Path: disqualifier carve-out, step 2,
-#     step 8 -------------------------------------------------------------------
+# --- phase-1-plan.md: the held size outcome (#1762), then ## Lean Approval Path
+#     step 2 and step 8 --------------------------------------------------------
 
-LEAN_DISQUALIFIER_START='- **Split Gate.**'
-LEAN_DISQUALIFIER_VERDICT_MARKER='reasoned no-split verdict'
-LEAN_DISQUALIFIER_MISSING_MARKER='a missing heading'
-LEAN_DISQUALIFIER_EMPTY_MARKER='an empty section'
-LEAN_DISQUALIFIER_BARE_MARKER='a bare `None`/`None.`'
-LEAN_DISQUALIFIER_FREETEXT_MARKER='free text such as'
-LEAN_DISQUALIFIER_REAL_SPLIT_MARKER='a real split recommendation'
-LEAN_DISQUALIFIER_SIZE_MARKER='missing or malformed `### Size Estimate`'
+# Go holds every L lean plan, so the carve-out must say the session stops there.
+HELD_SIZE_MARKER='The **Eligibility Verdict** then holds such an `L` lean plan with `size`, so the session ends at Phase 1.'
+if require_section ROUTE_1762 "${PHASE1_CONTENT}" "## Route Planner Output" "phase-1-plan.md"; then
+  assert_contains_ws "${ROUTE_1762}" "${HELD_SIZE_MARKER}" \
+    "phase-1-plan.md (### Split Gate) must say a reasoned-proceed L plan is held with size (#1762)"
+  [[ "${ROUTE_1762//"${HELD_SIZE_MARKER}"/}" != *"${HELD_SIZE_MARKER}"* && "${ROUTE_1762}" == *"${HELD_SIZE_MARKER}"* ]] \
+    || fail "self-test (#1762): removing the held size outcome was not detected"
+fi
+
 LEAN_STEP2_START='2. Write the plan file'
 LEAN_STEP2_QUESTION_MARKER='Q: Split the oversized plan?'
 LEAN_STEP2_ROUTE_MARKER='reasoned-proceed route'
@@ -919,34 +902,6 @@ LEAN_STEP8_ROUTE_MARKER='reasoned-proceed route'
 LEAN_STEP8_ESTIMATE_MARKER='names the `L` estimate'
 
 if require_section LEAN_APPROVAL_1199 "${PHASE1_CONTENT}" "## Lean Approval Path" "phase-1-plan.md"; then
-  if require_block LEAN_DISQUALIFIER_BLOCK "${LEAN_APPROVAL_1199}" "${LEAN_DISQUALIFIER_START}" "phase-1-plan.md (## Lean Approval Path)"; then
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_VERDICT_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must carve out an L estimate with a reasoned no-split verdict"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_MISSING_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate: a missing heading is no verdict (restate, don't reference)"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_EMPTY_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate: an empty section is no verdict"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_BARE_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate: a bare None/None. is no verdict"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_FREETEXT_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate: free text is no verdict"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${VERDICT_NONE_EXACT_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate (not reference) the exact-None/None. definition of \"None\", with no prefix match"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${VERDICT_NONE_SINGLE_LINE_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate that a single-line well-formed verdict also counts as \"None\""
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${VERDICT_NONE_PREFIX_EXAMPLES_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate the None-prefixed counter-examples that still disqualify"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${VERDICT_ONE_LINE_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate that the verdict is exactly one non-blank line"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${VERDICT_FURTHER_CONTENT_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must restate that further non-blank content after the verdict line is no verdict (fails closed)"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_REAL_SPLIT_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must keep disqualifying on a real split recommendation"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${LEAN_DISQUALIFIER_SIZE_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must keep disqualifying on a missing or malformed Size Estimate"
-    assert_contains_ws "${LEAN_DISQUALIFIER_BLOCK}" "${CAN_ONLY_DISQUALIFY_MARKER}" \
-      "phase-1-plan.md (## Lean Approval Path) Split Gate disqualifier must keep the can-only-disqualify-never-promote clause"
-  fi
   if require_block LEAN_STEP2_BLOCK "${LEAN_APPROVAL_1199}" "${LEAN_STEP2_START}" "phase-1-plan.md (## Lean Approval Path step 2)"; then
     assert_contains_ws "${LEAN_STEP2_BLOCK}" "${LEAN_STEP2_QUESTION_MARKER}" \
       "phase-1-plan.md (## Lean Approval Path step 2) must record the Split the oversized plan? question for the reasoned-proceed route"

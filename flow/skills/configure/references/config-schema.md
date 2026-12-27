@@ -112,9 +112,12 @@ implement's Trivial-Ticket Triage sensitive-path backstop (see `skills/implement
 - `security.sensitivePathExemptions` — an array of path-glob strings, with the same semantics
   as `security.sensitivePaths` (whole path, `*` spans `/`, case-insensitive). A path that
   matches an entry, and no never-exempt floor pattern, is no longer matched against the
-  built-in default set at the two planning sites that decide lean self-approval (Phase 1's
-  Lean Approval sensitive-path bullet and the planner's security-sensitive stop class), but
-  is still matched against `security.sensitivePaths`. The floor is never exempt: paths
+  built-in default set by its two planning consumers,
+  the CLI verdict that decides lean self-approval (`cenci planning eligibility` and `cenci pipeline plan --authorization`)
+  and the planner's security-sensitive stop class, but
+  is still matched against `security.sensitivePaths`. That verdict reads
+  `security.sensitivePaths` from the confirmed default-branch tip too, so an entry
+  present only in the working tree no longer holds a lean plan. The floor is never exempt: paths
   starting with `.github/` or `.cenci/`, and `*.pem`, `*.key`, `*.env*`. An entry made only
   of `*` characters is ignored, and a value that is not an array of strings is malformed
   (no exemptions apply). `cenci planning sensitive-exemptions --json` reads it only from the
@@ -200,9 +203,10 @@ and `skills/implement/phases/phase-1-plan.md`'s `## Lean Approval Path`). Schema
   contradiction or ambiguity with exactly one grounded resolution is still self-resolved
   silently), and a plan persisted with no escalations — including an
   `L` estimate carrying a reasoned `None — <rationale>` no-split verdict — is implicitly
-  approved and continues straight into Phase 2 in the same session. That is the planning
-  session's own test: `cenci` records its own verdict over the saved plan and holds every `L`
-  lean plan, a reasoned no-split verdict included, until `cenci dispatch approve`.
+  approved and continues straight into Phase 2 in the same session, unless `cenci`'s verdict
+  over the saved plan holds it. The session obeys that verdict, and `cenci` holds every `L`
+  lean plan, a reasoned no-split verdict included, so it ends at planning until
+  `cenci dispatch approve` or an attended launch.
 
   `planning.autonomy` has a second consumer besides `skills/implement/phases/phase-1-plan.md`:
   `cenci dispatch`'s pickup gate (`watch/internal/dispatch/autonomy.go`) reads this same

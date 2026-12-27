@@ -21,9 +21,9 @@ import (
 
 var generatedPathsKeys = []string{"detail", "globs", "ignored", "ref", "status"}
 
-// threeVerbList is the exact list the no-subcommand hint and the
+// planningVerbList is the exact list the no-subcommand hint and the
 // unknown-subcommand error both end with.
-const threeVerbList = "attended, sensitive-exemptions or generated-paths"
+const planningVerbList = "attended, sensitive-exemptions, generated-paths or eligibility"
 
 // runGeneratedPaths runs the real binary and returns its stdout, stderr and
 // exit code.
@@ -149,27 +149,27 @@ func TestPlanningGeneratedPaths_UsageErrorsExit2(t *testing.T) {
 }
 
 // TestPlanningGeneratedPaths_NoSubcommandHintNamesAllVerbs: the "expected a
-// subcommand" hint lists all three verbs.
+// subcommand" hint lists every verb.
 func TestPlanningGeneratedPaths_NoSubcommandHintNamesAllVerbs(t *testing.T) {
 	out, err := exec.Command(binaryPath, "planning").CombinedOutput()
 	exitErr, ok := err.(*exec.ExitError)
 	if !ok || exitErr.ExitCode() != 2 {
 		t.Fatalf("planning (no subcommand): err = %v (out %q), want exit 2", err, out)
 	}
-	if !strings.Contains(string(out), threeVerbList) {
-		t.Errorf("hint = %q, want it to list %q", out, threeVerbList)
+	if !strings.Contains(string(out), planningVerbList) {
+		t.Errorf("hint = %q, want it to list %q", out, planningVerbList)
 	}
 }
 
 // TestPlanningGeneratedPaths_UnknownSubcommandNamesAllVerbs: the unknown
-// subcommand error names the offender and lists all three verbs.
+// subcommand error names the offender and lists every verb.
 func TestPlanningGeneratedPaths_UnknownSubcommandNamesAllVerbs(t *testing.T) {
 	out, err := exec.Command(binaryPath, "planning", "bogus-verb").CombinedOutput()
 	exitErr, ok := err.(*exec.ExitError)
 	if !ok || exitErr.ExitCode() != 2 {
 		t.Fatalf("planning bogus-verb: err = %v (out %q), want exit 2", err, out)
 	}
-	for _, want := range []string{"bogus-verb", threeVerbList} {
+	for _, want := range []string{"bogus-verb", planningVerbList} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("error = %q, want it to contain %q", out, want)
 		}

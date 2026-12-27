@@ -855,9 +855,7 @@ func applyPersistRule(o Opts, s *State) (*authorizationOutcome, error) {
 }
 
 // evaluatePlan judges entry's bytes for an autonomous kind from the
-// pre-transition stage: nil when eligible, else why the plan is held. The
-// attended value defaults to attended and the policy to the zero PlanPolicy,
-// which both hold.
+// pre-transition stage: nil when eligible, else why the plan is held.
 //
 // The plan's `status` must be `planned`, for every autonomous kind, also where
 // the rule set ignores escalation: `awaiting-input` adds `escalated`, so an
@@ -865,26 +863,9 @@ func applyPersistRule(o Opts, s *State) (*authorizationOutcome, error) {
 // draft, and a missing or any other value adds `inconclusive`.
 func evaluatePlan(o Opts, stage Stage, kind AuthorizationKind, entry *planfile.Entry) (HoldReason, error) {
 	status := entry.FrontMatter["status"]
-	in := EligibilityInput{
-		Plan:      []byte(entry.Content),
-		Kind:      kind,
-		Stage:     stage,
-		Attended:  o.Attended == nil || *o.Attended,
-		Escalated: status == "awaiting-input",
-	}
-	if rs, _ := selectRuleSet(kind, stage); rs.needsPolicy() {
-		policy, err := readPlanPolicy(o)
-		if err != nil {
-			return nil, err
-		}
-		in.Autonomy, in.Policy = policy.Autonomy, policy.Sensitive
-	}
-	verdict := EvaluateEligibility(in)
-	reason := verdict.Reason
-	if !verdict.Eligible && len(reason) == 0 {
-		// Default-deny. EvaluateEligibility names a code on every refusal today,
-		// so no test reaches this.
-		reason = HoldReason{{Code: HoldInconclusive}}
+	reason, err := judgePlan(o, []byte(entry.Content), kind, stage, status == "awaiting-input")
+	if err != nil {
+		return nil, err
 	}
 	switch status {
 	case "planned":
@@ -894,6 +875,34 @@ func evaluatePlan(o Opts, stage Stage, kind AuthorizationKind, entry *planfile.E
 		reason = withCode(reason, HoldInconclusive)
 	}
 	return reason, nil
+}
+
+// judgePlan is the core evaluatePlan and PreviewEligibility share, so the
+// preview cannot drift from the binding verdict: nil when plan is eligible for
+// kind from stage, else why it is held. The attended value defaults to attended
+// and the policy to the zero PlanPolicy, which both hold.
+func judgePlan(o Opts, plan []byte, kind AuthorizationKind, stage Stage, escalated bool) (HoldReason, error) {
+	in := EligibilityInput{
+		Plan:      plan,
+		Kind:      kind,
+		Stage:     stage,
+		Attended:  o.Attended == nil || *o.Attended,
+		Escalated: escalated,
+	}
+	if rs, _ := selectRuleSet(kind, stage); rs.needsPolicy() {
+		policy, err := readPlanPolicy(o)
+		if err != nil {
+			return nil, err
+		}
+		in.Autonomy, in.Policy = policy.Autonomy, policy.Sensitive
+	}
+	verdict := EvaluateEligibility(in)
+	if !verdict.Eligible && len(verdict.Reason) == 0 {
+		// Default-deny. EvaluateEligibility names a code on every refusal today,
+		// so no test reaches this.
+		return HoldReason{{Code: HoldInconclusive}}, nil
+	}
+	return verdict.Reason, nil
 }
 
 // readPlanPolicy reads the trusted policy of the plan repo. Without a Policy

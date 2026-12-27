@@ -2358,6 +2358,47 @@ read is a `status`, not a CLI failure), `1` when the JSON could not be written,
 argument). The glob semantics (`automerge.protectedPaths` rules) and how the
 globs change sizing are documented with the flow plugin, not here.
 
+### Plan eligibility preview (`cenci planning eligibility`)
+
+Reports the verdict [`cenci pipeline plan <id> --authorization <kind>`](#plan-authorization)
+would compute for one saved plan, before anything is recorded, so the flow planning
+phase can write its front matter first. It writes no state or plan file and takes no
+ticket lock. The later `plan --authorization` call still owns the verdict.
+
+```bash
+cenci planning eligibility <id> --authorization lean|trivial|lean-resumed|lean-decided --plan-file .plans/<name> --json [--repo <path>] [--state-dir <dir>]
+```
+
+The id comes first and `--json` is required. `--plan-file` is a path relative to the
+repository root: `.plans/<id>-<slug>.md`, or the resume candidate
+`.plans/.<id>-<slug>.candidate.md`, for that same id. It must be a regular file of at
+most 1 MiB directly inside a plain (not symlinked) `.plans` directory. An absolute
+path, any `..`, a nested path and a symlink are refused.
+
+The kinds, the checks per kind, the attended order and the confirmed-tip policy are
+those of [the computed verdict](#plan-authorization), judged from the ticket's
+persisted stage (nothing recorded reads as `new`). Two inputs differ: front matter is
+ignored, `status` included, and no escalation state applies.
+
+The output is one JSON object:
+
+```json
+{"decision":"held","reasons":[{"code":"sensitive-path","matches":[{"pattern":"*auth*","location":"src/auth/login.go"}]},{"code":"size"}],"summary":"sensitive-path (src/auth/login.go [*auth*]); size"}
+```
+
+| Field | Meaning |
+|---|---|
+| `decision` | The requested kind when eligible, else `held` |
+| `reasons` | Always an array, `[]` when eligible. Each entry has a `code`, in the stored hold-reason order, and optionally `matches` (`pattern`, `location`) and `omitted` |
+| `summary` | The reasons as one line, the text `cenci dispatch approve` prints; empty when eligible |
+
+Exit status: `0` whenever the verdict was written, `held` included (a failed policy or
+`planning.attended` read holds or counts as not attended, and is named on stderr). `1`
+on a path or read failure, an unreadable state file included, and `2` on a usage error,
+both with nothing on stdout. A binary without this command also exits `2`. A caller
+must treat anything but exit `0` with a decodable object and a known `decision` as a
+hold.
+
 ### Machine-local filters
 
 An optional `filters` object on a `dispatch.repos[]` entry narrows which tickets
@@ -2995,8 +3036,12 @@ error: the call exits `0`, `decision` is `held`, `warnings` carries the full rea
 `next_actions` names [`cenci dispatch approve <id>`](#approving-a-held-plan-cenci-dispatch-approve).
 Existing records for the same bytes are preserved: a `held` one is returned unchanged in either
 mode, a `human` one is kept with a warning, and one of the requested kind is a no-op. The planning
-skills do not read `decision: held` yet (#1847), so an attended `plan --approve` can still
-continue a plan held this way. An unattended one is refused.
+skills preview this verdict with
+[`cenci planning eligibility`](#plan-eligibility-preview-cenci-planning-eligibility) and
+stop on `decision: held` (#1847): they neither call `--approve` nor start implementing, in
+attended and unattended sessions alike. Because `security.sensitivePaths` is read from the
+confirmed default-branch tip, an entry present only in the working tree or on an unmerged
+branch holds nothing.
 
 **The re-check at use (ticket #2056).** The table above is what runs when the record is
 written. An unattended `plan --approve` that moves a ticket out of `waiting_for_plan_approval`
@@ -3074,7 +3119,8 @@ launch sets `CENCI_ATTENDED=1` or a third attended value.
 
 **Version skew.** Upgrade the binary and the flow plugin together. A new plugin calling an
 old binary fails `cenci pipeline plan --authorization` with exit `2`, and the pipeline
-stops. An old plugin calling a new binary records no authorization, so its plans are
+stops. A binary without `cenci planning eligibility` exits `2` on it, and the planning
+skills then hold the plan `inconclusive`. An old plugin calling a new binary records no authorization, so its plans are
 held visibly as `plan authorization unrecorded`. A sandbox started by an older launcher
 forwards no origin marker, so it counts as unattended until it is relaunched.
 

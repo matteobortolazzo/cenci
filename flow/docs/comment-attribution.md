@@ -185,13 +185,15 @@ included, before the blank line and the marker:
 banner shape the pane-mode escalation comment uses below. Each condition is one code of the
 plan's `holdReason` front-matter key (`sensitive-path`, `destructive-signal`,
 `open-question`, `size`, `attended`, `interactive`, `escalated`,
-`inconclusive`), in the order of the `--hold-reason` flags passed to
-`cenci pipeline plan <id> --authorization held`, and a pattern condition
-(`sensitive-path`, `destructive-signal`) lists its matches as
-`<location> [<pattern>]`, the same matches the `--hold-match` flags record in
-the authorization record. The line is written from the same values as the
-front matter, before the `cenci pipeline plan` call, so a hold retried without
-its reason (the CLI refused a reason flag, and the record then reads
+`inconclusive`). For a hold the verdict computed, the text is the `summary`
+field of `cenci planning eligibility`, copied verbatim (#1762): the codes in
+Go's order, with a pattern condition (`sensitive-path`, `destructive-signal`)
+listing its matches as `<location> [<pattern>]`. A hold the session records
+itself, including a failed preview, lists only the codes it passes as
+`--hold-reason` to `cenci pipeline plan <id> --authorization held`. The line is
+written with the front matter, before the `cenci pipeline plan` call, so it is
+the preview's reason even if the binding call records another, and a hold
+retried without its reason (the CLI refused a reason flag, and the record then reads
 `reason unrecorded`) still names its reason in the comment. It holds only condition
 codes, built-in pattern literals, the literal `security.sensitivePaths`, heading
 literals and repo-relative paths, never a configured glob, file contents or

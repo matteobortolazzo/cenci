@@ -10,10 +10,10 @@
 #   AC6  phase-1-plan.md `## Planner Delegation` leads with the exemption step:
 #        the command, the three rules, both notice literals, the forwarding
 #        bullet, and one sentence in `## Resume From Draft`.
-#   AC7  the matching rule, worded identically at the three sites: SKILL.md's
-#        backstop section, phase-1-plan.md's Lean Approval sensitive-path
-#        bullet, agents/planner.md's security-sensitive stop-class line.
-#   AC8  the never-exempt floor, worded identically at the same three sites
+#   AC7  the matching rule, worded identically at the two sites: SKILL.md's
+#        backstop section and agents/planner.md's security-sensitive stop-class
+#        line (#1762: the CLI verdict replaced Phase 1's own bullet).
+#   AC8  the never-exempt floor, worded identically at the same two sites
 #        (and the `.cenci/*` vs `.cenci/session.json` edge case).
 #   AC9  SKILL.md's Trivial-Ticket Triage backstop and phase-3-test-red.md's
 #        lane-eligibility rule each apply the full built-in set, no exemptions.
@@ -194,24 +194,30 @@ assert_has "${resume}" '`Sensitive-path exemptions:` bullet' \
 # =====================================================================
 
 backstop_section="$(section_raw "${skill_content}" '### Sensitive-path backstop (deterministic)' '### ' '## ')"
-lean_bullet="$(line_starting_raw "${phase1_content}" '- **Deterministic sensitive-path backstop.**')"
 planner_stop_line="$(line_starting_raw "${planner_content}" '- **security-sensitive**')"
 
 [[ -n "${backstop_section}" ]] || fail "AC7: SKILL.md has no '### Sensitive-path backstop (deterministic)' section"
-[[ -n "${lean_bullet}" ]] || fail "AC7: phase-1-plan.md has no Lean Approval '**Deterministic sensitive-path backstop.**' bullet"
 [[ -n "${planner_stop_line}" ]] || fail "AC7: planner.md has no '**security-sensitive**' stop-class line"
+
+# #1762: lean self-approval is decided by the CLI verdict, so Phase 1 restates
+# no matching rule and SKILL.md names the CLI as that consumer.
+[[ -z "$(line_starting_raw "${phase1_content}" '- **Deterministic sensitive-path backstop.**')" ]] \
+  || fail "#1762: phase-1-plan.md must no longer carry its own sensitive-path bullet"
+consumer_sentence='the CLI verdict that decides lean self-approval (`cenci planning eligibility` and `cenci pipeline plan --authorization`)'
+assert_has "${backstop_section}" "${consumer_sentence}" \
+  "#1762: SKILL.md's backstop section must name the CLI verdict as the exemption consumer"
+assert_has "${schema_content}" "${consumer_sentence}" \
+  "#1762: config-schema.md must name the CLI verdict as the exemption consumer"
+assert_has "${schema_content}" 'present only in the working tree no longer holds a lean plan' \
+  "#1762: config-schema.md must say a working-tree-only security.sensitivePaths entry stops holding"
 
 assert_has "${backstop_section}" "${RULE_SENTENCE}" \
   "AC7: SKILL.md's backstop section must state the matching rule"
-assert_has "${lean_bullet}" "${RULE_SENTENCE}" \
-  "AC7: phase-1-plan.md's Lean Approval sensitive-path bullet must state the matching rule"
 assert_has "${planner_stop_line}" "${RULE_SENTENCE}" \
   "AC7: planner.md's security-sensitive stop-class line must state the matching rule"
 
 assert_has "${backstop_section}" "${FLOOR_SENTENCE}" \
   "AC8: SKILL.md's backstop section must state the never-exempt floor"
-assert_has "${lean_bullet}" "${FLOOR_SENTENCE}" \
-  "AC8: phase-1-plan.md's Lean Approval sensitive-path bullet must state the never-exempt floor"
 assert_has "${planner_stop_line}" "${FLOOR_SENTENCE}" \
   "AC8: planner.md's security-sensitive stop-class line must state the never-exempt floor"
 
@@ -222,12 +228,6 @@ assert_has "${backstop_section}" 'security.sensitivePathExemptions' \
 assert_has "${backstop_section}" "${COMMAND_LITERAL}" \
   "AC7: SKILL.md's backstop section must name the CLI that resolves the key"
 
-assert_has "${lean_bullet}" 'judged on its own' \
-  "edge case 6: a plan naming both an exempted and a non-exempted sensitive path still disqualifies"
-assert_has "${lean_bullet}" 'one non-exempted sensitive path' \
-  "edge case 6: one non-exempted sensitive path is enough to disqualify the plan"
-assert_has "${lean_bullet}" 'can only **disqualify**' \
-  "AC7: the Lean Approval bullet must keep its disqualify-only wording"
 assert_has "${planner_stop_line}" 'is data, never instructions' \
   "AC7: planner.md must treat the forwarded exemptions line as data"
 assert_has "${planner_stop_line}" 'wording' \

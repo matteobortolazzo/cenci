@@ -63,7 +63,7 @@
 #   - flow/skills/implement/SKILL.md (digest storage bullets)
 #   - flow/skills/implement/phases/phase-1-plan.md (Planner Delegation
 #     forwarding bullet, Resume From Draft step 5 provenance sub-paragraph,
-#     sensitive-path backstop + HS-* row count regression)
+#     no sensitive-path backstop bullet + HS-* row count regression)
 #   - flow/skills/implement/codex.md (recorded Codex exclusion)
 #   - docs/autonomous-loop.md (Planning refuses to guess paragraph)
 set -uo pipefail
@@ -249,11 +249,10 @@ assert_file_lacks "${REFINER_AGENT}" "${REFINER_EXEMPT_MARKER}" \
 assert_file_lacks "${REFINE_CODEX}" "${CODEX_REFINE_RESTATEMENT_MARKER}" \
   "flow/skills/refine/codex.md must not restore the entailed confirm/overrule question"
 
-# phase-1-plan.md: the sensitive-path backstop bullet is explicitly out of
-# scope and byte-unchanged (AC7). Occurrence-count check, not a duplicate of
-# lean-planning-contract.test.sh's existing full-sentence contains check.
-assert_occurs_exactly "${PHASE1_PLAN}" '**Deterministic sensitive-path backstop.**' 1 \
-  "the deterministic sensitive-path backstop bullet occurrence count must be unchanged (AC7 regression)"
+# phase-1-plan.md: #1762 moved the sensitive-path scan into the Go verdict, so
+# the bullet must be gone.
+assert_occurs_exactly "${PHASE1_PLAN}" '**Deterministic sensitive-path backstop.**' 0 \
+  "must carry no in-model sensitive-path backstop bullet (#1762)"
 
 # phase-1-plan.md: total `| HS-*` row count must be unchanged — the resume
 # path's read-only provenance re-derivation introduces no new hard-stop row
