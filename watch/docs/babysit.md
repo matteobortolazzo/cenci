@@ -181,6 +181,8 @@ Limits of the batch report:
   `subtype`.
 - Codex exits right after its final event, so a Codex outcome is held only for the 500ms
   above.
+- A Codex turn that ends with a question, or with background work still running, reports
+  `done`: `turn.completed` is all the stream says about it.
 - Run by hand, `format-stream` does not check which client the command is: any command on
   a Core terminal is reported as the `--agent` client, `claude-code` by default.
 

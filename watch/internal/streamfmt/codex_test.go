@@ -329,6 +329,8 @@ func TestCodexRunReportsItsStates(t *testing.T) {
 		want   []string
 	}{
 		{"completed turn", emit(codexThread, codexTurn, codexMessage, codexDone), 0, []string{codexWorking, codexReportDone}},
+		// The final event decides, not the exit status that follows it.
+		{"completed turn then non-zero exit", emit(codexThread, codexTurn, codexDone) + "; exit 1", 0, []string{codexWorking, codexReportDone}},
 		{"failed turn", emit(codexThread, codexTurn, codexReconnect, codexFailed) + "; exit 1", 1, []string{codexWorking, codexReportError}},
 		// The reconnect error is not final: the turn that follows still succeeds.
 		{"reconnect then completed turn", emit(codexThread, codexTurn, codexReconnect, codexDone), 0, []string{codexWorking, codexReportDone}},

@@ -845,9 +845,13 @@ func (c *nativeCase) interrupt(t *testing.T) {
 		return
 	}
 	// Ctrl+C ends a batch client with its own code. Without a tty it is the
-	// attach that gets the signal, and Docker may exit on it.
+	// attach that gets the signal: Docker may exit 0 or on the signal. An
+	// interrupted turn is never a completed one, whatever the exit code.
 	want := map[string]int{"claude": 0, "codex": 1}[c.client.agent]
-	l.requireExit(func(exit int) bool { return exit == want || l.noTTY() && exit == 128+int(syscall.SIGINT) })
+	l.requireExit(func(exit int) bool { return exit == want || l.noTTY() && (exit == 0 || exit == 128+int(syscall.SIGINT)) })
+	if l.reported("done") {
+		t.Errorf("an interrupted batch turn reported done: %s", l.seen())
+	}
 }
 
 // heartbeat says whether the background command is still writing.
