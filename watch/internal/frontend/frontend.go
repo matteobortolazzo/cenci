@@ -16,9 +16,14 @@ import (
 
 // SessionState is the daemon core's view of one agent session.
 type SessionState struct {
-	SessionID       string
-	Agent           string // claude, codex, opencode, or empty when unknown
-	Status          detect.Status
+	SessionID string
+	Agent     string // claude, codex, opencode, or empty when unknown
+	Status    detect.Status
+	// StatusAt is when a hook event last set Status, and StatusOrder that
+	// event's place among what the daemon saw. Both order it against Core's
+	// reports on an owned run (#2099).
+	StatusAt        time.Time
+	StatusOrder     uint64
 	AttentionSource string // permission-request, input-tool, action-required-title, native-alert
 	TaskName        string
 	// PromptTaskName is true after the first non-empty prompt label is pinned.

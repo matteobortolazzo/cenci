@@ -819,6 +819,7 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 		working = "state=working:app=claude-code"
 		blocked = "state=blocked:kind=question:app=claude-code"
 		done    = "state=done:app=claude-code"
+		idle    = "state=idle:app=claude-code"
 	)
 
 	step("unattended worker", func(t *testing.T) {
@@ -1056,8 +1057,18 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 	})
 
 	step("lost connection", func(t *testing.T) {
+		// #43's client sends no report: no read may ever show it working or done.
+		silent := func(s ownedReport) {
+			t.Helper()
+			for _, row := range s.rows(second) {
+				if row.OwnedStatus != "unknown" || row.Status != "unknown" {
+					t.Fatalf("the silent run shows %q (%s)", row.OwnedStatus, row.Status)
+				}
+			}
+		}
 		f.relay.sever(true)
 		f.await(t, "a stale view with no owned row", func(s ownedReport) bool {
+			silent(s)
 			return s.Herdr != nil && s.Herdr.Stale && len(s.OwnedRuns) == 0
 		})
 		for _, run := range []ownedRunRef{first, second} {
@@ -1072,12 +1083,14 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 		f.relay.sever(false)
 		// The new epoch also verifies the silent run, which only now shows.
 		f.await(t, "both rows", func(s ownedReport) bool {
+			silent(s)
 			return s.is(first, "working", "running") && s.is(second, "unknown", "unknown")
 		})
 		t.Logf("lost connection recovered in %s", time.Since(at))
 		out = f.prune()
 		f.wantKept(t, out, 42)
 		f.wantKept(t, out, 43)
+		silent(f.status(t))
 	})
 
 	step("mixed clients", func(t *testing.T) {
@@ -1102,6 +1115,26 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 		f.notify(second, `{"hook_event_name":"SessionEnd","session_id":"old-client","reason":"other"}`)
 		shows("unknown", "unknown")
 		attention(0)
+		f.report(second, blocked)
+		shows("waiting for input", "need-input")
+		attention(1)
+
+		// Both sources at once: the client's question is answered but its
+		// follow-up event is lost, so Core's newer work clears the wait (#2099).
+		f.report(second, done)
+		shows("turn complete", "done")
+		f.notify(second, `{"hook_event_name":"Notification","session_id":"older-client","notification":{"type":"permission_prompt"}}`)
+		shows("waiting for input", "need-input")
+		attention(1)
+		f.report(second, working)
+		shows("working", "running")
+		attention(0)
+		f.report(second, idle)
+		shows("interrupted", "stopped")
+		attention(0)
+
+		// The later steps expect a waiting run and no hook session.
+		f.notify(second, `{"hook_event_name":"SessionEnd","session_id":"older-client","reason":"other"}`)
 		f.report(second, blocked)
 		shows("waiting for input", "need-input")
 		attention(1)

@@ -165,7 +165,7 @@ The status is the first row that applies:
 | Evidence | `owned_status` | `status` |
 |---|---|---|
 | not `bound`, or the start check failed | `unknown` | not published |
-| `lost` or `finished` after `turn complete` or `failed` | unchanged | `done` or `failed` |
+| `lost` or `finished` after `turn complete`, `failed` or `interrupted` | unchanged | `done`, `failed` or `stopped` |
 | `lost` or `finished` while working or waiting | `interrupted` | `stopped` |
 | `lost` or `finished` otherwise | `unknown` | `unknown` |
 | program `failed` | `failed` | `failed` |
@@ -173,8 +173,12 @@ The status is the first row that applies:
 | program or helper `working`, or active background tasks | `working` | `running` |
 | hook stopped | `interrupted` | `stopped` |
 | hook running, program `idle`, `none` or `unknown` | `working` | `running` |
-| program `done`, `idle` after a turn, or hook done | `turn complete` | `done` |
+| program `done`, hook done, or `idle` whose turn ended in `done` | `turn complete` | `done` |
+| `idle` straight after `working`, client `claude-code`, `claude` or `codex` | `interrupted` | `stopped` |
 | anything else, `cleared` included | `unknown` | `unknown` |
+
+In this table, a hook status is one that Core has not outdated (see
+[Order of hook and Core evidence](#order-of-hook-and-core-evidence)).
 
 The order is deliberate where two rows match: a Core `failed` report outranks an
 open hook question, so the run counts in `summary.failed` and not in
@@ -196,6 +200,62 @@ session without a current hint no longer affects the status. A hint never create
 or binds a run. With several linked sessions, a hint can add attention to a bound
 run but not clear another session's wait. An ended run keeps its row across
 resyncs, although it cannot be verified again.
+
+### Order of hook and Core evidence
+
+A client can send hook events while Core also reports on it (#2099). Events are
+never merged or dropped for this. Core's change times only decide whether a
+linked session's hook status still says something about the run.
+
+The observer keeps three facts for each local terminal: when the root state last
+changed (Core's `status_ms`), when work last started (the `status_ms` of the
+latest `working`) and how the last turn ended. It carries them across a `missed`
+snapshot and a new subscription for the same address, `created_ms` and pid, the
+turn ending only while `status_ms` is unchanged. A helper's report changes none
+of them.
+
+A change on Core is newer than a hook status only when both hold:
+
+- its `status_ms` is later than the time the daemon applied the hook event, on
+  the host clock that Core and the daemon share, and
+- the daemon first saw that time after it applied the event.
+
+Neither is enough alone, because the clock can step back and a report can arrive
+late. A tie or a missing time keeps the hook status.
+
+- Newer `working` outdates every hook status: a question, running, stopped and
+  done. A question whose follow-up event was lost therefore clears, and one asked
+  after the last `working` stays.
+- A newer interruption (`idle` straight after `working`) also outdates a running
+  hook status.
+- Active background tasks are not outdated. They still hold the run at `working`.
+
+**Interruption.** Claude Code and Codex report `done` after a completed turn, so
+`idle` straight after `working` is an interruption for `claude-code`, `claude`
+and `codex` only ([observed](status-hook-evidence.md#result-rows)). Any other
+client reads `unknown`. So does `blocked` then `idle`. A linked hook session
+that says done still reads `turn complete`.
+
+Limits:
+
+- Core's `done` does not clear an open hook question. Only newer `working` does.
+- A change already present when the daemon first sees the terminal never outdates
+  a hook status.
+- A turn ending the daemon did not see reads `unknown`: a first report of `idle`,
+  a state that changed while Watch was not subscribed, or a daemon restart. Core's
+  turn count does not prove completion, because it rises on every exit from
+  `working`.
+- An older Claude Code or Codex that reports `idle` after completed turns reads
+  `interrupted`, unless its `Stop` hook reports done.
+- The observer publishes after 50 ms of coalescing. What changed within that time
+  before a resync or a dropped connection is lost. The run can then read
+  `unknown`, or keep the hook status it had, an open question included.
+- A hook question can be cleared by a main-agent hook event, even when a
+  subagent raised it (this predates #2099). Any main-agent event that reports
+  activity or the end of a turn does so, except a `PostToolUse` of another tool
+  while the question came from an input tool. A subagent's activity and end
+  events do not clear it. Newer root `working` on Core clears it too. A Core
+  `blocked` report, of the root or a helper, still reads `waiting for input`.
 
 **Kept shell.** When the run's process has ended and Core reopened its tab,
 `Bind` reports `restarted`. The daemon marks the run `keptShell`, publishes no row
@@ -224,8 +284,9 @@ above) from these:
 | Core lifecycle (`Bind`) | whether the verified terminal is still the run's and its process is running | no |
 | Program status | `working`, `blocked`, `idle`, `done`, `failed`, cleared | `blocked` |
 | Helper records | a helper `blocked` or `working`; its `done` is ignored | `blocked` |
-| Turn count | `idle` after a turn reads `turn complete` | no |
-| Hook hint (optional) | a linked, current hook session: needs input, stopped, running, done, background tasks | needs input |
+| Turn ending | what came before `idle`: `done` reads `turn complete`, `working` reads `interrupted` for Claude Code and Codex. Core's turn count is not used | no |
+| Core change times (`status_ms`) | whether Core's work or interruption is newer than a hook status | no |
+| Hook hint (optional) | a linked, current hook session: needs input, stopped, running, done, background tasks | needs input, unless Core has newer work |
 | Babysit launch-target hold | `escalated` | no |
 | Ticket reader | `workflow complete` | no |
 

@@ -146,8 +146,12 @@ command or module. Check the original manifest before retrying.
 Mixed registrations and already delivered events are different problems.
 Current hook messages have no trusted cross-provider event ID. Deduplicating
 by session, event name or second-resolution timestamp could drop separate
-tool calls. Verification of live event deduplication remains pending with
-the Core feed. No additional event stream runs beside Watch here.
+tool calls, so events are never merged. Instead, an owned run shows one status by
+[ordering hook status against Core's change times](herdr-observation.md#order-of-hook-and-core-evidence).
+That rule shipped on **simulated** evidence
+([results](status-hook-evidence.md#mixed-version-result-per-client)). **Native
+mixed-version verification is still pending.** No additional event stream runs
+beside Watch here.
 
 ## Simulated hook workload
 

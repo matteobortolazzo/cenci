@@ -350,6 +350,7 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 	}
 	o.epoch++
 	pending := v.holdReturning(o.last)
+	v.carry(o.last.Terminals)
 	v.Updated = time.Now().UTC()
 	o.stats.Converge = time.Since(o.lostAt)
 	o.publish(v)

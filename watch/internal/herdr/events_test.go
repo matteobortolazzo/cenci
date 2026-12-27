@@ -268,6 +268,237 @@ func TestLabelsEventKeepsSuffixedWorkflowLabel(t *testing.T) {
 	}
 }
 
+// The facts the observer keeps about a local root program (#2099): when its
+// state last changed, when it last started working and how its turn ended. These
+// are unit tests because a daemon test cannot see the transitions the observer's
+// coalescing hides.
+type turnFacts struct {
+	Status, Working uint64
+	End             string
+}
+
+func factsOf(row ObservedTerminal) turnFacts {
+	return turnFacts{row.StatusMS, row.WorkingMS, row.TurnEnd}
+}
+
+// statusStamp is the status_ms member Core sends, none for 0.
+func statusStamp(ms uint64) string {
+	if ms == 0 {
+		return ""
+	}
+	return fmt.Sprintf(`,"status_ms":%d`, ms)
+}
+
+// reportRow is a live terminal whose program has been in state since ms.
+func reportRow(address string, created, pid int, state string, ms uint64) string {
+	return fmt.Sprintf(`{"address":%q,"state":"live","created_ms":%d,"pid":%d,"status":{"app":"claude-code","state":%q}%s}`,
+		address, created, pid, state, statusStamp(ms))
+}
+
+func applyNext(t *testing.T, v *Observation, kind, address, data string) {
+	t.Helper()
+	raw := fmt.Sprintf(`{"seq":%d,"type":%q,"terminal":%q,"data":%s}`, v.seq+1, kind, address, data)
+	if _, ok := v.apply("event", []byte(raw)); !ok {
+		t.Fatalf("rejected: %s", raw)
+	}
+}
+
+// sendStatus applies a status event in the form Core 0.1.23 sends it.
+func sendStatus(t *testing.T, v *Observation, address, state string, ms uint64) {
+	t.Helper()
+	applyNext(t, v, "status", address, fmt.Sprintf(`{"status":{"app":"claude-code","state":%q},"records":{},"reported":true%s}`, state, statusStamp(ms)))
+}
+
+type stateAt struct {
+	state string
+	ms    uint64
+}
+
+// reporting is a view whose terminal t1 went through the reports.
+func reporting(t *testing.T, reports ...stateAt) *Observation {
+	t.Helper()
+	v := &Observation{}
+	if !v.replace([]byte(`{"seq":1,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":77,"status":null}]}`)) {
+		t.Fatal("snapshot rejected")
+	}
+	for _, r := range reports {
+		sendStatus(t, v, "t1", r.state, r.ms)
+	}
+	return v
+}
+
+func missedRow(t *testing.T, v *Observation, row string) {
+	t.Helper()
+	if _, ok := v.apply("missed", fmt.Appendf(nil, `{"seq":%d,"terminals":[%s]}`, v.seq+10, row)); !ok {
+		t.Fatalf("missed rejected: %s", row)
+	}
+}
+
+func TestObservationKeepsHowTheLastTurnEnded(t *testing.T) {
+	working, idle, done := stateAt{"working", 100}, stateAt{"idle", 300}, stateAt{"done", 200}
+	for _, tt := range []struct {
+		name    string
+		reports []stateAt
+		want    turnFacts
+	}{
+		{"working", []stateAt{working}, turnFacts{100, 100, ""}},
+		{"working then idle", []stateAt{working, idle}, turnFacts{300, 100, "idle"}},
+		{"working then done", []stateAt{working, done}, turnFacts{200, 100, "done"}},
+		{"done then idle", []stateAt{working, done, idle}, turnFacts{300, 100, "done"}},
+		{"idle twice", []stateAt{working, {"idle", 200}, idle}, turnFacts{300, 100, "idle"}},
+		{"working again", []stateAt{working, {"idle", 200}, {"working", 300}}, turnFacts{300, 300, ""}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := factsOf(reporting(t, tt.reports...).Terminals["t1"]); got != tt.want {
+				t.Fatalf("facts = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Only working then idle was observed as an interruption (#2098).
+func TestObservationIdleAfterAQuestionIsNoInterruption(t *testing.T) {
+	for name, tt := range map[string]struct {
+		reports []stateAt
+		working uint64
+	}{
+		"blocked then idle":          {[]stateAt{{"blocked", 200}, {"idle", 300}}, 0},
+		"working, blocked then idle": {[]stateAt{{"working", 100}, {"blocked", 200}, {"idle", 300}}, 100},
+		"done, blocked then idle":    {[]stateAt{{"working", 100}, {"done", 150}, {"blocked", 200}, {"idle", 300}}, 100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := factsOf(reporting(t, tt.reports...).Terminals["t1"])
+			if got.Status != 300 || got.Working != tt.working {
+				t.Errorf("facts = %+v, want status 300 and working %d", got, tt.working)
+			}
+			if got.End == "idle" || got.End == "done" {
+				t.Errorf("turn end = %q, want neither an interruption nor a completed turn", got.End)
+			}
+		})
+	}
+}
+
+func TestObservationKeepsRootFactsAcrossOtherReports(t *testing.T) {
+	v := reporting(t, stateAt{"working", 100}, stateAt{"idle", 200})
+	want := turnFacts{200, 100, "idle"}
+	check := func(step string) {
+		t.Helper()
+		if got := factsOf(v.Terminals["t1"]); got != want {
+			t.Fatalf("%s: facts = %+v, want %+v", step, got, want)
+		}
+	}
+	check("interrupted")
+	// A child report repeats the root's word and its time.
+	applyNext(t, v, "status", "t1", `{"status":{"app":"claude-code","state":"idle"},"status_ms":200,"records":{"one":{"app":"claude-code","state":"done"}},"reported":true}`)
+	check("child report")
+	applyNext(t, v, "status", "t1", `{"records":{}}`)
+	check("records only")
+	applyNext(t, v, "status", "t1", `{"status":{"app":"claude-code","state":"idle"}}`)
+	check("no status_ms")
+	applyNext(t, v, "turn", "t1", `{"turn":4,"state":"idle"}`)
+	check("turn event")
+}
+
+func TestObservationFirstSnapshotFacts(t *testing.T) {
+	var v Observation
+	if !v.replace([]byte(`{"seq":1,"terminals":[` + reportRow("t1", 22, 77, "working", 100) + `,` + reportRow("t2", 23, 78, "idle", 100) + `]}`)) {
+		t.Fatal("snapshot rejected")
+	}
+	if got := factsOf(v.Terminals["t1"]); got != (turnFacts{100, 100, ""}) {
+		t.Errorf("working row = %+v, want its work since 100", got)
+	}
+	if got := factsOf(v.Terminals["t2"]); got != (turnFacts{100, 0, ""}) {
+		t.Errorf("idle row = %+v, want an unseen ending", got)
+	}
+}
+
+// A missed snapshot replaces the rows. What the observer saw of the same process
+// still holds only as far as the state has not changed.
+func TestObservationMissedSnapshotCarriesOnlyWhatStillHolds(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state string
+		ms    uint64
+		want  turnFacts
+	}{
+		{"unchanged", "idle", 200, turnFacts{200, 100, "idle"}},
+		{"idle changed meanwhile", "idle", 300, turnFacts{300, 100, ""}},
+		{"done meanwhile", "done", 300, turnFacts{300, 100, "done"}},
+		{"working meanwhile", "working", 300, turnFacts{300, 300, ""}},
+		{"no time any more", "idle", 0, turnFacts{0, 100, ""}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := reporting(t, stateAt{"working", 100}, stateAt{"idle", 200})
+			missedRow(t, v, reportRow("t1", 22, 77, tt.state, tt.ms))
+			if got := factsOf(v.Terminals["t1"]); got != tt.want {
+				t.Fatalf("facts = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Without a time, an equal status_ms is no proof that nothing happened.
+func TestObservationNeverCarriesATurnEndingWithoutATime(t *testing.T) {
+	v := reporting(t, stateAt{"working", 0}, stateAt{"idle", 0})
+	missedRow(t, v, reportRow("t1", 22, 77, "idle", 0))
+	if got := factsOf(v.Terminals["t1"]); got != (turnFacts{}) {
+		t.Fatalf("facts = %+v, want none", got)
+	}
+}
+
+func TestObservationAnotherProcessInheritsNoFacts(t *testing.T) {
+	for name, replace := range map[string]func(*testing.T, *Observation){
+		"restarted": func(t *testing.T, v *Observation) {
+			applyNext(t, v, "restarted", "t1", `{"address":"t1","state":"live","pid":33,"created_ms":22,"status":{"app":"claude-code","state":"idle"},"status_ms":200}`)
+		},
+		"missed with another pid": func(t *testing.T, v *Observation) {
+			missedRow(t, v, reportRow("t1", 22, 33, "idle", 200))
+		},
+		"missed with another terminal": func(t *testing.T, v *Observation) {
+			missedRow(t, v, reportRow("t1", 23, 77, "idle", 200))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := reporting(t, stateAt{"working", 100}, stateAt{"idle", 200})
+			if got := factsOf(v.Terminals["t1"]); got != (turnFacts{200, 100, "idle"}) {
+				t.Fatalf("facts before = %+v, nothing to inherit", got)
+			}
+			replace(t, v)
+			if got := factsOf(v.Terminals["t1"]); got != (turnFacts{200, 0, ""}) {
+				t.Fatalf("facts = %+v, want only the new process's time", got)
+			}
+		})
+	}
+}
+
+// confirmMirrors compares a peer's rows with reflect.DeepEqual, and only local
+// runs are owned.
+func TestObservationRemoteRowsCarryNoFacts(t *testing.T) {
+	var v Observation
+	rows := reportRow("t3", 22, 77, "working", 100) + `,` + reportRow("box/t3", 23, 78, "working", 100)
+	if !v.replace([]byte(`{"seq":1,"terminals":[` + rows + `]}`)) {
+		t.Fatal("snapshot rejected")
+	}
+	check := func(step string, local turnFacts) {
+		t.Helper()
+		if got := factsOf(v.Terminals["box/t3"]); got != (turnFacts{}) {
+			t.Fatalf("%s: remote facts = %+v, want none", step, got)
+		}
+		if got := factsOf(v.Terminals["t3"]); got != local {
+			t.Fatalf("%s: local facts = %+v, want %+v", step, got, local)
+		}
+	}
+	check("snapshot", turnFacts{100, 100, ""})
+	sendStatus(t, &v, "box/t3", "idle", 200)
+	sendStatus(t, &v, "t3", "idle", 200)
+	check("events", turnFacts{200, 100, "idle"})
+	rows = reportRow("t3", 22, 77, "idle", 200) + `,` + reportRow("box/t3", 23, 78, "idle", 200)
+	if _, ok := v.apply("missed", []byte(`{"seq":20,"terminals":[`+rows+`]}`)); !ok {
+		t.Fatal("missed rejected")
+	}
+	check("missed", turnFacts{200, 100, "idle"})
+}
+
 func TestOversizeHelperListRejected(t *testing.T) {
 	var v Observation
 	row := `{"address":"t1","state":"live","created_ms":22,"pid":1,"records":{`

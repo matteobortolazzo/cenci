@@ -234,6 +234,33 @@ exited or before stopping the attended terminal.
   and one run that also received `cenci notify` events. The agents, hook client
   and container runtime were fakes, so this is no native Claude Code or Codex
   coverage for [#1757](https://github.com/matteobortolazzo/cenci/issues/1757).
+- Record a client and mode as `simulated` only when a test in the repo drives
+  that exact client and mode through the path being claimed. A client or mode
+  no test exercised is `unavailable`, never `simulated` (a review found a
+  `simulated` row for a client that no test ran).
+
+### Mixed-version result per client
+
+A mixed version is a run that gets hook events while Watch also reads Core
+([#2099](https://github.com/matteobortolazzo/cenci/issues/2099),
+[the rule](herdr-observation.md#order-of-hook-and-core-evidence)). These results
+come from fake agents in the [daemon tests](../internal/daemon/herdrowned_test.go)
+and the `mixed clients` step of the [owned-run test](../herdr_observation_test.go),
+not from native clients. Native mixed-version verification is still pending.
+
+| Client | Mode | Status from | Result | Evidence |
+|---|---|---|---|---|
+| Claude Code | attended | hooks and Core | One row with one status. A question whose follow-up was lost clears on newer Core work, a later question still waits, and an interruption reads `interrupted` | simulated |
+| Claude Code | batch | hooks alone | The hook's status. Core gets no client report ([batch verdict](#batch-verdict)) | simulated |
+| Codex | attended | hooks and Core | As Claude Code attended. For `choice`, the question is known only from the hook, and Core's `done` does not clear it | simulated |
+| Codex | batch | hooks alone | The hook's status. Core gets no client report | simulated |
+
+Two Codex gaps remain. In `background` and `child`, Core's `done` can still read
+`turn complete` while work runs, unless a hook reports background tasks or a
+helper record says `working`. In `choice`, the daemon reads a question from a
+`request_user_input` or `PermissionRequest` hook, not from
+`request_user_input_async`, the only tool the native run offered. Whether any
+hook shows that wait natively is unverified.
 
 ## Unavailable or still unverified
 

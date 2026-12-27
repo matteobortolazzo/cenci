@@ -82,6 +82,46 @@ type ObservedTerminal struct {
 	Foreground *Process `json:"foreground"`
 	Status     *Report  `json:"status"`
 	Records    Records  `json:"records"`
+
+	// What is kept about the root program of a local terminal (#2099), all empty
+	// for a remote one. StatusMS is when its state last changed and WorkingMS the
+	// StatusMS of its latest work, both on Core's clock and 0 when Core sent no
+	// time. TurnEnd says how the last turn ended: "" while working or unseen,
+	// "idle" when working went straight to idle, else the state that ended it.
+	StatusMS  uint64 `json:"status_ms"`
+	WorkingMS uint64 `json:"-"`
+	TurnEnd   string `json:"-"`
+}
+
+func (t *ObservedTerminal) rootState() string {
+	if t.Status == nil {
+		return ""
+	}
+	return t.Status.State
+}
+
+// note updates the kept facts for the root's current report, which followed
+// prev. Core's turn count cannot replace them: it rises on every exit from
+// working.
+func (t *ObservedTerminal) note(prev string) {
+	if strings.Contains(t.Address, "/") {
+		// confirmMirrors compares a peer's rows whole, and no peer run is owned.
+		t.StatusMS, t.WorkingMS, t.TurnEnd = 0, 0, ""
+		return
+	}
+	switch state := t.rootState(); state {
+	case "working":
+		if t.StatusMS != 0 {
+			t.WorkingMS = t.StatusMS
+		}
+		t.TurnEnd = ""
+	case "idle":
+		if prev == "working" {
+			t.TurnEnd = "idle"
+		}
+	default:
+		t.TurnEnd = state
+	}
 }
 
 // Labels is the display-only subset of the terminal labels.
@@ -263,6 +303,7 @@ func (t *ObservedTerminal) normalize() bool {
 	if t.Status != nil {
 		t.Status.sanitize()
 	}
+	t.note("")
 	return true
 }
 
@@ -297,6 +338,25 @@ func (v *Observation) decodeTerminals(raw []byte) bool {
 	return true
 }
 
+// carry keeps, on each row of a new snapshot, what was seen of the same process
+// before it. A turn ending holds only while the state has not changed since,
+// which only an equal, known StatusMS shows.
+func (v *Observation) carry(previous map[string]ObservedTerminal) {
+	for address, row := range v.Terminals {
+		old, ok := previous[address]
+		if !ok || old.CreatedMS != row.CreatedMS || old.PID != row.PID {
+			continue
+		}
+		if row.WorkingMS == 0 {
+			row.WorkingMS = old.WorkingMS
+		}
+		if row.StatusMS != 0 && row.StatusMS == old.StatusMS {
+			row.TurnEnd = old.TurnEnd
+		}
+		v.Terminals[address] = row
+	}
+}
+
 // apply returns (visible change, stream still in sync). An unfiltered Core
 // subscription advances by one even for facts we intentionally discard.
 func (v *Observation) apply(method string, raw []byte) (bool, bool) {
@@ -315,7 +375,12 @@ func (v *Observation) apply(method string, raw []byte) (bool, bool) {
 		if *e.Seq < v.seq {
 			return false, true
 		}
-		return true, v.replace(raw)
+		previous := v.Terminals
+		if !v.replace(raw) {
+			return true, false
+		}
+		v.carry(previous)
+		return true, true
 	}
 	if method != "event" {
 		return false, false
@@ -371,9 +436,14 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 			Status   json.RawMessage
 			Records  Records
 			Reported *bool
+			StatusMS *uint64 `json:"status_ms"`
 		}
 		if json.Unmarshal(raw, &d) != nil || (d.Status == nil && d.Records == nil && d.Reported == nil) || t.State != "live" {
 			return false, false
+		}
+		prev := t.rootState()
+		if d.StatusMS != nil {
+			t.StatusMS = *d.StatusMS
 		}
 		if d.Status != nil {
 			t.Status = nil
@@ -390,6 +460,7 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 		if d.Reported != nil {
 			t.Reported = *d.Reported
 		}
+		t.note(prev)
 	case "labels":
 		var d struct{ Labels *Labels }
 		if json.Unmarshal(raw, &d) != nil || d.Labels == nil {
