@@ -1312,6 +1312,7 @@ doctor_watch_registrations() {
 	case "$report" in
 	"registrations: watch") say "    $label Watch registrations match the hook publisher. See hook health for delivery." ;;
 	"registrations: core") say "    $label Watch registrations select Herdr Core. Live status is unverified." ;;
+	"registrations: pilot") warn "$label Watch registrations are a pilot bundle without status hooks. Restore the released plugin when the pilot ends. If you did not set up a pilot, run cenci update." ;;
 	"registrations: drift") warn "$label Watch registrations differ from the installed reporter. Run cenci update and check again." ;;
 	*) warn "$label Watch registrations unknown. Check the installed plugin and cenci version." ;;
 	esac

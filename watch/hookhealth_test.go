@@ -21,6 +21,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hookhealth"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/statushooks"
 )
 
 // Hook-health diagnostics (#1239), end to end. The Go-writer categories
@@ -741,8 +742,13 @@ func TestHookHealthRegistrations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var pilot bytes.Buffer
+		if err := statushooks.GeneratePilot(client, bytes.NewReader(raw), &pilot); err != nil {
+			t.Fatal(err)
+		}
 		for _, tc := range []struct{ name, input, want string }{
 			{"installed", string(raw), "watch"},
+			{"pilot", pilot.String(), "pilot"},
 			{"missing stop", strings.Replace(string(raw), `"Stop"`, `"PRIVATE"`, 1), "drift"},
 			{"unreadable", "{PRIVATE", "unknown"},
 		} {

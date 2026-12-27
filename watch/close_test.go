@@ -2,16 +2,23 @@ package main_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc/windowproctest"
 )
 
@@ -52,6 +59,23 @@ func startCloseIPCServer(t *testing.T, snapshot ipc.StateSnapshot) string {
 	srv.Broadcast(snapshot)
 	time.Sleep(20 * time.Millisecond)
 	return socket
+}
+
+// installCloseFakes is windowproctest.Install with git, alone, appended to the
+// fakes' PATH: `close` asks it for the repository, and fails when it cannot run.
+func installCloseFakes(t *testing.T, spec windowproctest.Spec) *windowproctest.Fakes {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(dir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	fakes := windowproctest.Install(t, spec)
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+dir)
+	return fakes
 }
 
 // TestClose_UnreachableDaemon_ErrorsExit1_NoKill locks in the hard fail-safe:
@@ -189,7 +213,7 @@ func TestClose_BabysitSupervisedWindow_SkippedAndForceable(t *testing.T) {
 
 	// --force bypasses the guard and targets the selected pane throughout
 	// shutdown. Install only fake binaries so this cannot touch ambient tmux.
-	fakes := windowproctest.Install(t, windowproctest.Spec{ListGone: true})
+	fakes := installCloseFakes(t, windowproctest.Spec{ListGone: true})
 	cmd := exec.Command(binaryPath, "close", "77", "--force", "--socket", socket)
 	cmd.Env = append(os.Environ(), "XDG_STATE_HOME="+stateHome)
 	forced, err := cmd.CombinedOutput()
@@ -265,7 +289,7 @@ func TestClose_TargetsTheWindowsRecordedSocket(t *testing.T) {
 					{Session: "sess-a", WindowIndex: "0", WindowName: "77-implement", Status: "done", PaneID: "%77", Socket: tc.tmuxSocket},
 				},
 			})
-			fakes := windowproctest.Install(t, windowproctest.Spec{ListGone: true})
+			fakes := installCloseFakes(t, windowproctest.Spec{ListGone: true})
 			cmd := exec.Command(binaryPath, "close", "77", "--socket", socket)
 			cmd.Env = emptyStateHome(t)
 
@@ -297,7 +321,7 @@ func TestClose_ResolvesWindowsOnEachRecordedServer(t *testing.T) {
 			{Session: "cenci", WindowIndex: "3", WindowName: "400-implement", Status: "done", PaneID: "%42", Socket: cenciSocket},
 		},
 	})
-	fakes := windowproctest.Install(t, windowproctest.Spec{ListGone: true})
+	fakes := installCloseFakes(t, windowproctest.Spec{ListGone: true})
 	cmd := exec.Command(binaryPath, "close", "40", "--socket", socket)
 	cmd.Env = emptyStateHome(t)
 
@@ -401,6 +425,493 @@ func TestClose_NoMatches_EmptyStdoutExit0(t *testing.T) {
 	if len(output) != 0 {
 		t.Errorf("expected empty stdout for zero matches, got:\n%s", output)
 	}
+}
+
+// -- Herdr runs (#1744) --------------------------------------------------------
+
+const (
+	herdrKillCall = " kill " + runsAddress
+	stoppedLine   = "closed 42-refine (t1a): the run's terminal was stopped and its exit is proven; still listed, remove it with herdr-core rm t1a\n"
+	oneLeftOpen   = "cenci close: 1 Herdr run left open\n"
+)
+
+// herdrClose is a runsFixture whose seeded Herdr run (acme/widgets refine #42 at
+// t1a) can be closed: a checkout to run in and a Core stub whose kill ends the
+// terminal process and reports the terminal finished afterwards.
+// The file at report, when it exists, holds the state the terminal reports.
+type herdrClose struct {
+	*runsFixture
+	repo, ended, report, id string
+}
+
+func newHerdrClose(t *testing.T) *herdrClose {
+	t.Helper()
+	f := newRunsFixture(t, true)
+	c := &herdrClose{runsFixture: f, repo: initGitRemote(t, "https://github.com/acme/widgets.git"), ended: filepath.Join(t.TempDir(), "ended"), report: filepath.Join(t.TempDir(), "report"), id: f.handle()}
+	f.core(fmt.Sprintf(`case "$1" in
+get) state=live; [ -f %[1]s ] && state=finished
+	report=done; [ -f %[4]s ] && read -r report < %[4]s
+	printf '{"address":"t1a","name":"42-refine","pid":%[2]d,"created_ms":%[3]d,"state":"%%s","status":{"state":"%%s"}}' "$state" "$report";;
+kill) kill %[2]d; : > %[1]s;;
+*) exit 1;;
+esac`, exectest.ShellQuote(c.ended), f.helperPid, int64(runsCreatedMs), exectest.ShellQuote(c.report)))
+	return c
+}
+
+// herdrRow is the daemon's published row of the seeded run.
+func herdrRow(status string) ipc.WindowState {
+	return ipc.WindowState{WindowName: "42-refine", HerdrTerminal: runsAddress, Owned: "herdr", OwnedStatus: status, RepoKey: herdr.RepoKey("acme/widgets")}
+}
+
+// closeIn runs `cenci close` with args in dir against a daemon publishing rows.
+func (c *herdrClose) closeIn(dir string, rows []ipc.WindowState, args ...string) cliResult {
+	c.t.Helper()
+	return c.closeOn(dir, startCloseIPCServer(c.t, ipc.StateSnapshot{Windows: rows}), args...)
+}
+
+func (c *herdrClose) closeOn(dir, socket string, args ...string) cliResult {
+	c.t.Helper()
+	cmd := c.command(nil, append(append([]string{"close"}, args...), "--socket", socket)...)
+	cmd.Dir = dir
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(e string) bool { return strings.HasPrefix(e, "GIT_") })
+	cmd.Env = append(cmd.Env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir), "CENCI_SOCKET_DIR="+filepath.Join(c.state, "sock"))
+	return c.result(cmd)
+}
+
+// assertClose fails unless the result is exactly this, the Core got kills kill
+// calls, never an rm, and no record changed.
+func (c *herdrClose) assertClose(got, want cliResult, kills int, records map[string]string) {
+	c.t.Helper()
+	if got != want {
+		c.t.Errorf("close = %+v\nwant    %+v", got, want)
+	}
+	if calls := c.logLines(herdrKillCall); len(calls) != kills {
+		c.t.Errorf("kill calls = %q, want %d", calls, kills)
+	}
+	if calls := c.logLines(" rm "); len(calls) != 0 {
+		c.t.Errorf("a terminal was removed: %q", calls)
+	}
+	if after := c.records(); !reflect.DeepEqual(after, records) {
+		c.t.Errorf("the records changed:\n%v\nwant\n%v", after, records)
+	}
+}
+
+// endProcess kills the terminal process and waits until it reads as gone.
+func (c *herdrClose) endProcess() {
+	c.t.Helper()
+	if err := syscall.Kill(c.helperPid, syscall.SIGKILL); err != nil {
+		c.t.Fatal(err)
+	}
+	for range 200 {
+		if _, alive := capacity.ProbeProcess(c.helperPid); !alive {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.t.Fatal("the terminal process did not end")
+}
+
+func TestClose_HerdrClosed(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{herdrRow("turn complete")}, "42")
+
+	c.assertClose(got, cliResult{stdout: stoppedLine}, 1, before)
+}
+
+func TestClose_HerdrRetained(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+	rows := []ipc.WindowState{herdrRow("working")}
+
+	got := c.closeIn(c.repo, rows, "42")
+
+	c.assertClose(got, cliResult{
+		stdout: "retained 42-refine (t1a): the run is working or has background tasks running — cenci runs stop " + c.id + ", or use --force\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+	c.assertClose(c.closeIn(c.repo, rows, "42", "--force"), cliResult{stdout: stoppedLine}, 1, before)
+}
+
+// reportsAt sets the state the Core stub reports for the terminal.
+func (c *herdrClose) reportsAt(state string) {
+	c.t.Helper()
+	if err := os.WriteFile(c.report, []byte(state+"\n"), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// The published statuses that may be closed are turn complete, workflow
+// complete, interrupted and failed (Core reports error for that one). Every
+// other status, and no row at all, keeps the run, whatever Core reports.
+func TestClose_HerdrOwnedStatus(t *testing.T) {
+	// Short names: the fixture's socket path holds the test's name.
+	for _, tc := range []struct {
+		name, status, report string
+		noRow, closed        bool
+	}{
+		{name: "turn", status: "turn complete", report: "done", closed: true},
+		{name: "workflow", status: "workflow complete", report: "done", closed: true},
+		{name: "interrupted", status: "interrupted", report: "idle", closed: true},
+		{name: "failed", status: "failed", report: "error", closed: true},
+		{name: "working", status: "working", report: "done"},
+		{name: "waiting", status: "waiting for input", report: "done"},
+		{name: "escalated", status: "escalated", report: "done"},
+		{name: "unknown", status: "unknown", report: "done"},
+		{name: "empty", status: "", report: "done"},
+		{name: "resting", status: "resting", report: "done"},
+		{name: "no row", noRow: true, report: "done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newHerdrClose(t)
+			c.reportsAt(tc.report)
+			before := c.records()
+			var rows []ipc.WindowState
+			if !tc.noRow {
+				rows = []ipc.WindowState{herdrRow(tc.status)}
+			}
+
+			got := c.closeIn(c.repo, rows, "42")
+
+			if tc.closed {
+				c.assertClose(got, cliResult{stdout: stoppedLine}, 1, before)
+				return
+			}
+			if !strings.HasPrefix(got.stdout, "retained 42-refine (t1a): ") {
+				t.Errorf("stdout = %q, want the retained line", got.stdout)
+			}
+			c.assertClose(got, cliResult{stdout: got.stdout, stderr: oneLeftOpen, code: 1}, 0, before)
+		})
+	}
+}
+
+// The daemon still publishes a finished turn of a run that has resumed, while
+// Core does not report the terminal done, idle or error.
+func TestClose_HerdrNotIdle(t *testing.T) {
+	for _, report := range []string{"working", "blocked", ""} {
+		t.Run(report, func(t *testing.T) {
+			c := newHerdrClose(t)
+			c.reportsAt(report)
+			before := c.records()
+			rows := []ipc.WindowState{herdrRow("turn complete")}
+
+			got := c.closeIn(c.repo, rows, "42")
+
+			c.assertClose(got, cliResult{
+				stdout: "retained 42-refine (t1a): the run's Herdr terminal does not report done, idle or error, so nothing was stopped — cenci runs stop " + c.id + ", or use --force\n",
+				stderr: oneLeftOpen, code: 1,
+			}, 0, before)
+			c.assertClose(c.closeIn(c.repo, rows, "42", "--force"), cliResult{stdout: stoppedLine}, 1, before)
+		})
+	}
+}
+
+func TestClose_HerdrUnverified(t *testing.T) {
+	c := newHerdrClose(t)
+	c.core("exit 1")
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{herdrRow("turn complete")}, "42", "--force")
+
+	if !strings.HasPrefix(got.stdout, "unverified 42-refine (t1a): ") || !strings.HasSuffix(got.stdout, " — cenci runs stop "+c.id+"\n") {
+		t.Errorf("stdout = %q, want the unverified line naming the handle and no --force", got.stdout)
+	}
+	c.assertClose(got, cliResult{stdout: got.stdout, stderr: oneLeftOpen, code: 1}, 0, before)
+}
+
+// breakStore adds a record that cannot be read.
+func (c *herdrClose) breakStore() {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.dir, strings.Repeat("a", 64)+".json"), []byte("{not json"), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// `cenci runs stop` refuses every handle while any record is unreadable, so the
+// line of a run names it together with that condition.
+func TestClose_HerdrUnreadableStoreNamesStopWithItsCondition(t *testing.T) {
+	c := newHerdrClose(t)
+	c.breakStore()
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{herdrRow("turn complete")}, "42", "--force")
+
+	c.assertClose(got, cliResult{
+		stdout: "unverified 42-refine (t1a): a record in the store cannot be read, so no run can be stopped — cenci runs stop " + c.id + " once the unreadable record is repaired or removed\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+	// An unreadable record of another key is not a run of this repository.
+	c.assertClose(c.closeIn(c.repo, nil, "99"), cliResult{}, 0, before)
+}
+
+// A run still starting has a handle and no confirmed terminal, which `cenci runs
+// stop` needs.
+func TestClose_HerdrStillStarting(t *testing.T) {
+	c := newHerdrClose(t)
+	start, _ := capacity.ProbeProcess(os.Getpid())
+	res, err := refinerun.New(c.dir, refinerun.Options{}).Reserve(context.Background(),
+		refinerun.Key{Repo: "acme/widgets", Issue: 44, Workflow: "refine"},
+		refinerun.Launch{Backend: refinerun.BackendHerdr, LaunchID: strings.Repeat("4", 32), LauncherPID: os.Getpid(), LauncherStart: start})
+	if err != nil || res.State != refinerun.Fresh {
+		t.Fatalf("Reserve: %v %v", res.State, err)
+	}
+	var handle string
+	for _, row := range decodeRows(t, c.runs("ls", "--json").stdout) {
+		if row.Number == 44 && row.Handle != nil {
+			handle = *row.Handle
+		}
+	}
+	if handle == "" {
+		t.Fatal("the reservation has no handle")
+	}
+	before := c.records()
+	stop := " — cenci runs stop " + handle + " once the run has a confirmed terminal\n"
+
+	c.assertClose(c.closeIn(c.repo, nil, "44", "--force"), cliResult{
+		stdout: "retained 44-refine: the reserving launcher is still running" + stop,
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+	c.assertClose(c.closeIn(t.TempDir(), nil, "44"), cliResult{
+		stdout: "retained 44-refine: not run inside a GitHub repository, so the run is not stopped" + stop,
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+
+	c.breakStore()
+	c.assertClose(c.closeIn(c.repo, nil, "44"), cliResult{
+		stdout: "retained 44-refine: the reserving launcher is still running — cenci runs stop " + handle + " once the unreadable record is repaired or removed and the run has a confirmed terminal\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, c.records())
+}
+
+// Outside a repository an unreadable record may be the run asked for, so it is
+// reported even when no run matches.
+func TestClose_HerdrUnreadableStoreOutsideARepository(t *testing.T) {
+	c := newHerdrClose(t)
+	c.breakStore()
+	before := c.records()
+	dir := t.TempDir()
+	const unknown = "unverified unknown run: not run inside a GitHub repository and a record in the store cannot be read, so a run may be open — cenci runs ls\n"
+
+	c.assertClose(c.closeIn(dir, nil, "99"), cliResult{stdout: unknown, stderr: oneLeftOpen, code: 1}, 0, before)
+	c.assertClose(c.closeIn(dir, nil, "99", "--dry-run"), cliResult{stdout: "would be " + unknown}, 0, before)
+	c.assertClose(c.closeIn(dir, nil, "42"), cliResult{
+		stdout: "retained 42-refine (t1a): not run inside a GitHub repository, so the run is not stopped — cenci runs stop " + c.id + " once the unreadable record is repaired or removed\n" + unknown,
+		stderr: "cenci close: 2 Herdr runs left open\n", code: 1,
+	}, 0, before)
+}
+
+func TestClose_HerdrDryRun(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{herdrRow("turn complete")}, "42", "--dry-run")
+	c.assertClose(got, cliResult{stdout: "would be closed 42-refine (t1a): the run's terminal is verified and can be stopped\n"}, 0, before)
+
+	got = c.closeIn(c.repo, []ipc.WindowState{herdrRow("waiting for input")}, "42", "--dry-run")
+	c.assertClose(got, cliResult{stdout: "would be retained 42-refine (t1a): the run is waiting for input — cenci runs stop " + c.id + ", or use --force\n"}, 0, before)
+}
+
+func TestClose_HerdrEndedStillListed(t *testing.T) {
+	c := newHerdrClose(t)
+	c.endProcess()
+	if err := os.WriteFile(c.ended, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := c.records()
+
+	got := c.closeIn(c.repo, nil, "42")
+
+	c.assertClose(got, cliResult{stdout: "closed 42-refine (t1a): the run had already ended; still listed, remove it with herdr-core rm t1a\n"}, 0, before)
+}
+
+// No matching window or run, an ended run whose terminal is gone and another
+// repository's run of the same number are all silent no-ops.
+func TestClose_HerdrNothingToClose(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+
+	c.assertClose(c.closeIn(c.repo, nil, "99"), cliResult{}, 0, before)
+	other := initGitRemote(t, "https://github.com/acme/gadgets.git")
+	c.assertClose(c.closeIn(other, []ipc.WindowState{herdrRow("turn complete")}, "42", "--force"), cliResult{}, 0, before)
+
+	c.endProcess()
+	c.core("exit 3")
+	c.assertClose(c.closeIn(c.repo, nil, "42"), cliResult{}, 0, before)
+}
+
+func TestClose_HerdrOutsideARepository(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+
+	got := c.closeIn(t.TempDir(), []ipc.WindowState{herdrRow("turn complete")}, "42", "--force")
+
+	c.assertClose(got, cliResult{
+		stdout: "retained 42-refine (t1a): not run inside a GitHub repository, so the run is not stopped — cenci runs stop " + c.id + "\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+
+	// A kept shell (another process at the run's address) still names the handle,
+	// but not `cenci runs stop`, which refuses it.
+	c.core(fmt.Sprintf(`printf '{"address":"t1a","name":"42-refine","pid":%d,"created_ms":%d,"state":"live"}'`, c.helperPid+1, int64(runsCreatedMs)))
+	c.assertClose(c.closeIn(t.TempDir(), nil, "42", "--force"), cliResult{
+		stdout: "retained 42-refine (t1a): not run inside a GitHub repository, so the run is not stopped — it is not the recorded run, so end it by hand (handle " + c.id + ")\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+}
+
+// A sandboxed run with no launch process may still be starting, so its line does
+// not say it is another run to kill.
+func TestClose_HerdrNoAgentProcessFound(t *testing.T) {
+	c := newHerdrClose(t)
+	c.script("docker", "exit 0")
+	for name, body := range c.records() {
+		if !strings.Contains(body, runsAddress) {
+			continue
+		}
+		var rec map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &rec); err != nil {
+			t.Fatal(err)
+		}
+		rec["container"], rec["runtime"] = json.RawMessage(`"`+runsContainer+`"`), json.RawMessage(`"docker"`)
+		data, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(c.dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{herdrRow("turn complete")}, "42", "--force")
+
+	c.assertClose(got, cliResult{
+		stdout: "retained 42-refine (t1a): the run's Herdr terminal matches but no process carries its launch ID" +
+			" — no agent process was found and it may still be starting, so run this again; end it by hand only if it stays this way (handle " + c.id + ")\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+}
+
+// unreadableCheckout is a directory whose origin git cannot read.
+func unreadableCheckout(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".git"), []byte("gitdir: "+filepath.Join(dir, "missing")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A checkout git cannot read stops nothing: each matching run is listed with its
+// handle, beside git's failure.
+func TestClose_HerdrUnreadableOrigin(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+	dir := unreadableCheckout(t)
+	rows := []ipc.WindowState{herdrRow("turn complete")}
+	const failure = "cenci close: the GitHub origin of this checkout cannot be read, so no Herdr run is stopped: "
+	line := "retained 42-refine (t1a): not run inside a GitHub repository, so the run is not stopped — cenci runs stop " + c.id + "\n"
+
+	got := c.closeIn(dir, rows, "42", "--force")
+	if got.code != 1 || got.stdout != line || !strings.HasPrefix(got.stderr, failure) || !strings.HasSuffix(got.stderr, oneLeftOpen) {
+		t.Errorf("close = %+v, want exit 1 with the run's line and the origin failure", got)
+	}
+	c.assertClose(got, got, 0, before)
+
+	got = c.closeIn(dir, rows, "42", "--dry-run")
+	if got.code != 0 || got.stdout != "would be "+line || !strings.HasPrefix(got.stderr, failure) || strings.Contains(got.stderr, "left open") {
+		t.Errorf("close --dry-run = %+v, want exit 0 with the planned line and the origin failure", got)
+	}
+	c.assertClose(got, got, 0, before)
+
+	// An ended run leaves nothing open, so it exits 0; git's failure still comes
+	// with its line.
+	c.endProcess()
+	if err := os.WriteFile(c.ended, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = c.closeIn(dir, nil, "42")
+	if got.code != 0 || !strings.HasPrefix(got.stdout, "closed 42-refine (t1a): the run had already ended; ") || !strings.HasPrefix(got.stderr, failure) || strings.Contains(got.stderr, "left open") {
+		t.Errorf("close of an ended run = %+v, want exit 0 with its line and the origin failure", got)
+	}
+	c.assertClose(got, got, 0, before)
+}
+
+// With no matching window or run, an unreadable origin is silent too.
+func TestClose_HerdrUnreadableOriginNothingToClose(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+
+	c.assertClose(c.closeIn(unreadableCheckout(t), []ipc.WindowState{herdrRow("turn complete")}, "99"), cliResult{}, 0, before)
+}
+
+// A pipeline state file is the repository's to write, so it proves nothing (P146).
+func TestClose_HerdrPipelineStateNeverAllowsAClose(t *testing.T) {
+	c := newHerdrClose(t)
+	dir := filepath.Join(c.repo, ".cenci", "pipeline")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "42.json"), []byte(`{"schemaVersion":2,"ticketId":"42","stage":"finalize"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := c.records()
+
+	got := c.closeIn(c.repo, nil, "42")
+
+	c.assertClose(got, cliResult{
+		stdout: "retained 42-refine (t1a): the daemon publishes no status for the run — cenci runs stop " + c.id + ", or use --force\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+}
+
+func TestClose_HerdrBabysitSupervised(t *testing.T) {
+	c := newHerdrClose(t)
+	dir := filepath.Join(c.state, "cenci", "babysit")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state := `{"schemaVersion":1,"pr":"790","repo":"o/r","agent":"claude","closingIssues":[42],"ciStatus":"pending","status":"needs-input"}`
+	if err := os.WriteFile(filepath.Join(dir, "abc123-790.json"), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{herdrRow("turn complete")}, "42")
+
+	c.assertClose(got, cliResult{
+		stdout: "retained 42-refine (t1a): babysit supervising PR #790, CI not green — cenci runs stop " + c.id + ", or use --force\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+}
+
+// A published run of this repository with no record is named, not refused with
+// advice to restart the daemon.
+func TestClose_HerdrPublishedRunWithoutRecord(t *testing.T) {
+	c := newHerdrClose(t)
+	row := herdrRow("turn complete")
+	row.WindowName, row.HerdrTerminal = "99-refine", "t7"
+	before := c.records()
+
+	got := c.closeIn(c.repo, []ipc.WindowState{row}, "99")
+
+	c.assertClose(got, cliResult{
+		stdout: "unverified 99-refine (t7): the daemon publishes this run but no readable record holds it — cenci runs ls\n",
+		stderr: oneLeftOpen, code: 1,
+	}, 0, before)
+}
+
+func TestClose_HerdrUnreachableDaemonStopsNothing(t *testing.T) {
+	c := newHerdrClose(t)
+	before := c.records()
+
+	got := c.closeOn(c.repo, filepath.Join(t.TempDir(), "nope.sock"), "42", "--force")
+
+	if got.code != 1 || got.stdout != "" || !strings.HasPrefix(got.stderr, "cenci close: reading cenci snapshot: ") {
+		t.Errorf("close = %+v, want exit 1 with the snapshot error alone", got)
+	}
+	c.assertClose(got, got, 0, before)
 }
 
 func TestClose_LegacySnapshotWithoutPaneIdentity_RejectsBeforeTmux(t *testing.T) {

@@ -2914,7 +2914,7 @@ fan-out, not by this cap.
   capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise `cenci sandbox reap-orphans`
   ```
 
-  No other terminal is closed: not a run you started, not a babysit worker. See
+  Dispatch closes no other terminal: not a run you started, not a babysit worker. See
   [`docs/dispatch-reconcile.md`](docs/dispatch-reconcile.md).
 - **Branch writer.** Inside the same locked section, a dispatch launch is refused with
   `branch writer active` when a babysit repair holds the ticket's recorded pipeline branch,
@@ -4199,7 +4199,8 @@ not lost. `cenci dispatch --reconcile` exits nonzero the entire time the hold is
 
 ## Closing agent windows (`cenci close`)
 
-External tools that clean up finished agent windows (for example a kanban board's
+`cenci close` closes the tmux windows of a ticket, described first, and stops its
+finished [Herdr runs](#herdr-runs). External tools that clean up finished agent windows (for example a kanban board's
 "column cleanup" hook) need to kill the *exact* tmux window an agent is running in —
 not just a same-named window in whatever session the caller happens to be in. A
 bare `tmux kill-window -t =<window-name>` only resolves within the caller's own
@@ -4221,7 +4222,8 @@ cenci close add-dark-mode-toggle
 # Preview what would happen without killing anything
 cenci close 42 --dry-run
 
-# Close even running/need-input windows
+# Close running/need-input windows and Herdr runs that are not idle too.
+# This ends agents that are still working, and their unsent work is lost.
 cenci close 42 --force
 ```
 
@@ -4264,10 +4266,10 @@ Behavior:
   running. The daemon applies the same guard to a deferred pending-close,
   re-checking it on its sweep instead of killing at session end, and closes
   the window on its own once the guard clears.
-- No matching windows is not an error — it exits 0 with no output, so it's safe
-  to run unconditionally after a window may already be gone.
+- No matching window or Herdr run is not an error — it exits 0 with no output, so
+  it's safe to run unconditionally after a window may already be gone.
 
-Caveats on the babysit guard:
+Caveats on the babysit guard for tmux windows:
 - The guard is default-deny: a close is allowed only once CI reads fully
   green. Any other verdict — failing, pending, unknown, or "never polled" —
   blocks, subject to the settle-grace escape below.
@@ -4317,11 +4319,99 @@ Caveats on the babysit guard:
   supervisor's first tick.
 
 This is the recommended cleanup command for any tool driving cenci-managed
-tmux windows, e.g. a kanban board's column-cleanup hook:
+agents, e.g. a kanban board's column-cleanup hook:
 
 ```yaml
 cleanup: 'cenci close {number}'
 ```
+
+### Herdr runs
+
+After the tmux windows, `cenci close` handles the Herdr runs recorded by
+[`cenci run`](#tracked-launches-on-herdr-core). It reads the launch records, so a
+run is found even when the daemon publishes no row for it.
+
+- **Which runs.** Only those of the repository that contains the working
+  directory, found from its GitHub `origin`: issue numbers repeat across
+  repositories. A number matches every workflow recorded under it (for a pull
+  request workflow, the pull request number), **including runs you started
+  yourself with `cenci run`**; any other target matches the exact
+  terminal name. Outside a repository nothing is stopped, and the matching runs
+  of every repository are reported with their handles. A record from an older
+  release has no handle, because `cenci runs stop` refuses it, so its line names
+  `cenci runs ls`. A record that cannot be read there may be the run asked for,
+  so a target that starts with a number also gets one `unverified unknown run`
+  line. Outside a repository means git confirms there is none, or no GitHub
+  `origin`. When git cannot read it, no Herdr run is stopped either, and the
+  matching runs are listed the same way, with git's failure on stderr. That
+  failure alone does not make the command exit 1: the exit codes below apply.
+  With no matching run, nothing is printed about it.
+- **What is stopped.** A verified run whose published status is `turn complete`,
+  `workflow complete`, `interrupted` or `failed`, with no babysit supervisor on
+  it. The stop is the one `cenci runs stop` makes, which re-reads the terminal's
+  identity right before the kill. The status and babysit checks run before the
+  stop and, without `--force`, again after the stop's slower probes, just before
+  that last identity read. The published status can be up to 60 seconds old, so
+  without `--force` that read must also find the terminal reporting `done`,
+  `idle` or `error` to Herdr Core, with its helper records readable and none
+  busy. A run whose last turn ended in an error (published as `failed`) is
+  therefore closed. Anything else keeps the run: `working`, `blocked`, an unknown
+  or unreadable status, or no status at all, so a run whose program never reports
+  to Core is kept without `--force`. `closed` is printed only once the exit is
+  proven, after a wait of at most 10 seconds.
+- **Babysit.** A pull request run is held by any live supervisor of that pull
+  request. An issue run is held by a supervisor, of any checkout, whose pull
+  request closes the issue and is not green. A babysit state that cannot be read
+  makes the run `unverified`; `cenci babysit list` shows the state.
+- **`--force` ends an agent that is still working, and its unsent work is
+  lost.** It skips the status guard, the babysit guard and the `done`, `idle` or
+  `error` check, for every matching run, the ones you started yourself included. It
+  never overrides an identity check.
+- **`--dry-run`** prints the same lines with `would be` before the outcome, stops
+  nothing and exits 0. It applies the published status and babysit guards but not
+  the `done`, `idle` or `error` check, so a run can preview as `would be closed`
+  and still be `retained` by a real run: one that resumed work or reports nothing.
+- **Pipeline state files** are never read as proof that a run may be closed.
+
+Each matching run gets one line:
+
+```
+closed 42-implement-1a2b3c4d (t7): the run's terminal was stopped and its exit is proven; still listed, remove it with herdr-core rm t7
+retained 42-refine-1a2b3c4d (t9): the run is waiting for input — cenci runs stop 0123456789abcdef, or use --force
+unverified 42-ci-repair: <reason> — cenci runs ls
+```
+
+| Outcome | Meaning | What the line names |
+|---|---|---|
+| `closed` | the exit is proven, by this command or before it | `herdr-core rm <address>` while the terminal is still listed |
+| `retained` | left open on purpose: busy, not reporting `done`, `idle` or `error` to Core, of unknown status or with no published status, under babysit, still starting, a kept shell, or run from outside a repository | `cenci runs stop <handle>`, with `--force` when it would help. A kept shell's line names its handle without that command: end one running another process by hand; one with no agent process may still be starting, so run `cenci close` again and end it by hand only if it stays that way |
+| `unverified` | the run's identity or exit is not proven, for example Core is unreachable, a record cannot be read or an older release wrote it | `cenci runs stop <handle>`, or `cenci runs ls` when there is no handle: an older release's record, a record that cannot be read or changed during the check, or a published row with no readable record (also outside a repository) |
+
+`cenci runs stop` refuses a run with no confirmed terminal, and every run while
+any record cannot be read. The line then names the command with what it waits
+for: `once the run has a confirmed terminal`, `once the unreadable record is
+repaired or removed`, or both.
+
+**Exit codes.** A real run that leaves a matching Herdr run `retained` or
+`unverified` exits 1 and ends with `cenci close: <n> Herdr runs left open` on
+stderr. An unreachable daemon exits 1 and stops nothing, tmux or Herdr, with or
+without `--force`. A record store that cannot be read at all exits 1 too.
+Nothing retries a busy Herdr run yet, unlike a busy tmux window: run
+`cenci close` again once it has finished. A run that will not report `done` or
+`idle` stays `retained` until you end it yourself, for example with
+`cenci runs stop <handle>`, which does not make that check.
+
+**What stays listed.** cenci never removes a terminal from Herdr's list: a
+stopped or ended run's terminal stays there, on the phone too, until you run
+`herdr-core rm <address>`. An ended run whose terminal is gone prints nothing.
+An older release's ended run prints nothing only when Core says its terminal is
+absent; otherwise it is `closed` with its address and no `rm` command, because
+the address may now name another terminal.
+The launch record is kept until a later launch or lookup replaces or deletes it.
+
+The records live on the host, so run this from a host shell: inside a sandbox a
+published run is reported `unverified`, with no record. Checking a matching run
+can start a stopped Core, as `cenci runs ls` does.
 
 ### Automatic cleanup of finished tickets
 
@@ -7202,7 +7292,9 @@ cenci daemon hook-health --registrations codex < plugin/codex/hooks.json
 ```
 
 This mode prints `registrations: watch` for the current publisher or
-`registrations: core` for a release with verified Core coverage. A bundle
+`registrations: core` for a release with verified Core coverage. A
+[pilot bundle](docs/status-hook-cutover.md#pilot-without-status-hooks)
+without status hooks gives `registrations: pilot`. A bundle
 that needs reconciliation gives `registrations: drift`. Missing, malformed,
 ambiguous or oversized input gives `registrations: unknown`. Each rendered
 state exits 0. Check the state itself. An invalid client is a usage error
