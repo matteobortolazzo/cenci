@@ -1,6 +1,7 @@
 package refinerun
 
 import (
+	"context"
 	"cmp"
 	"errors"
 	"fmt"
@@ -774,7 +775,7 @@ func TestHostScan(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeHostTable(t, tc.table)
-			if got := scanHost(hostTestID, tc.launcher); got != tc.want {
+			if got := scanHost(context.Background(), hostTestID, tc.launcher); got != tc.want {
 				t.Fatalf("scanHost = %d, want %d", got, tc.want)
 			}
 		})
@@ -797,10 +798,31 @@ func TestHostScanUnprovenListing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeScanSeams(t, func() ([]int, error) { return tc.pids, tc.err })
 			procOwner = func(int) (int, error) { return os.Getuid() + 1, nil }
-			if got := scanHost(tc.id, "4242"); got != tc.want {
+			if got := scanHost(context.Background(), tc.id, "4242"); got != tc.want {
 				t.Fatalf("scanHost = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// The time bound stops the scan: a context that ended proves nothing, and no
+// further process is read.
+func TestHostScanStopsWhenTheContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fakeScanSeams(t, func() ([]int, error) { return []int{1, 10, 11}, nil })
+	reads := 0
+	procOwner = func(int) (int, error) {
+		reads++
+		cancel()
+		return os.Getuid() + 1, nil
+	}
+
+	if got := scanHost(ctx, hostTestID, "4242"); got != HostUnproven {
+		t.Errorf("scanHost = %d, want HostUnproven", got)
+	}
+	if reads != 1 {
+		t.Errorf("owner reads = %d, want 1: the scan stops with the context", reads)
 	}
 }
 
@@ -808,7 +830,7 @@ func TestHostScanUnprovenListing(t *testing.T) {
 // packages run in parallel and reuse the fixed ones.
 func TestHostScanRealProcess(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		if got := scanHost(hostTestID, ""); got != HostUnproven {
+		if got := scanHost(context.Background(), hostTestID, ""); got != HostUnproven {
 			t.Fatalf("scanHost = %d, want HostUnproven where no environment is readable", got)
 		}
 		return
@@ -826,10 +848,10 @@ func TestHostScanRealProcess(t *testing.T) {
 
 	// A process just after Start can show an empty environment (waitLaunchEnv).
 	deadline := time.Now().Add(2 * time.Second)
-	got := scanHost(id, "")
+	got := scanHost(context.Background(), id, "")
 	for got != HostCarries && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
-		got = scanHost(id, "")
+		got = scanHost(context.Background(), id, "")
 	}
 	if got != HostCarries {
 		t.Fatalf("scanHost = %d, want the live child found", got)
@@ -839,7 +861,7 @@ func TestHostScanRealProcess(t *testing.T) {
 	}
 	_ = cmd.Wait()
 	// Not HostClear: an unrelated unreadable process may make the answer unproven.
-	if got := scanHost(id, ""); got == HostCarries {
+	if got := scanHost(context.Background(), id, ""); got == HostCarries {
 		t.Fatal("scanHost still finds the exited child")
 	}
 }

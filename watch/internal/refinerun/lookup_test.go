@@ -141,7 +141,7 @@ func (w world) seams() Seams {
 			return w.envCarries, w.envGone
 		},
 		Now: func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) },
-		HostLaunch: func(launchID, launcherStart string) HostScan {
+		HostLaunch: func(_ context.Context, launchID, launcherStart string) HostScan {
 			switch {
 			case launchID != testLaunchID || launcherStart != testStart:
 				return HostUnproven
@@ -1312,9 +1312,9 @@ func (l *probeLog) wrap(s Seams) Seams {
 		}
 	}
 	if p := s.HostLaunch; p != nil {
-		s.HostLaunch = func(launchID, launcherStart string) HostScan {
+		s.HostLaunch = func(ctx context.Context, launchID, launcherStart string) HostScan {
 			l.note("HostLaunch")
-			return p(launchID, launcherStart)
+			return p(ctx, launchID, launcherStart)
 		}
 	}
 	if p := s.Runtimes; p != nil {
@@ -1462,7 +1462,7 @@ func TestLookup_DeadHerdrReservationOutOfTimeIsHeld(t *testing.T) {
 		during func(s *Seams, cancel context.CancelFunc)
 	}{
 		{"in the host scan", func(s *Seams, cancel context.CancelFunc) {
-			s.HostLaunch = func(string, string) HostScan { cancel(); return HostClear }
+			s.HostLaunch = func(context.Context, string, string) HostScan { cancel(); return HostClear }
 		}},
 		{"in a container probe that fails", func(s *Seams, cancel context.CancelFunc) {
 			s.LaunchProcesses = func(context.Context, string, string, string) ([]sandbox.ProcTarget, error) {

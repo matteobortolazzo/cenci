@@ -268,7 +268,10 @@ The three checks can miss a program that is still running:
 
 ## Recovering a held reservation
 
-1. `cenci runs ls` shows the run's repository, number, workflow and reason.
+1. `cenci runs ls` shows the run's repository, number, workflow and reason. When
+   the reason says the checks ran out of time, or that containers cannot be
+   listed or read, first run the command again, after starting a runtime that
+   does not answer. Continue only if the run is still held.
 2. Confirm that nothing of the run remains: no terminal named
    `<number>-<workflow>` or `<number>-<workflow>-<8 hex>` in `herdr-core ls` (set
    `HC_SOCKET` for a run on another Core), and no process of it on the host or in
@@ -281,7 +284,8 @@ The three checks can miss a program that is still running:
 4. Otherwise compute the record's file name. Type the repository in lower case:
 
    ```bash
-   printf '%s\0%s\0%s' acme/widgets 42 refine | shasum -a 256
+   printf '%s\0%s\0%s' acme/widgets 42 refine | sha256sum      # Linux
+   printf '%s\0%s\0%s' acme/widgets 42 refine | shasum -a 256  # macOS
    ```
 
 5. Delete that one file from `$XDG_STATE_HOME/cenci/refine-runs/` (default

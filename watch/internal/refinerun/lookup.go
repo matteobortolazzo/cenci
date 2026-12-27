@@ -77,7 +77,7 @@ type Seams struct {
 	KillLaunch func(ctx context.Context, runtime, container, launchID string) error
 	// HostLaunch scans this user's host processes for the launch ID of a
 	// reservation whose launcher is gone. Only HostClear proves no carrier.
-	HostLaunch func(launchID, launcherStart string) HostScan
+	HostLaunch func(ctx context.Context, launchID, launcherStart string) HostScan
 	// Runtimes lists the installed container runtimes; with none there is no
 	// container to probe.
 	Runtimes func() []string
@@ -509,12 +509,22 @@ func (r Result) HeldReservation() bool {
 	return false
 }
 
+// HeldRetryable reports a held reservation that a later run may clear by
+// itself: the checks ran out of time, or a container runtime did not answer.
+func (r Result) HeldRetryable() bool {
+	switch r.Reason {
+	case reasonHeldUnlisted, reasonHeldSandboxUnreadable, reasonHeldTimeout:
+		return r.State == Unknown
+	}
+	return false
+}
+
 // reservationHeld returns why the program of a dead Herdr reservation cannot be
 // proven gone, or "" when the host scan and every running sandbox container
 // prove it. A reserved record names no container, so each one is probed. It
 // stops at the first answer that keeps the slot.
 func (s *Store) reservationHeld(ctx context.Context, rec Record) string {
-	switch s.seams.HostLaunch(rec.LaunchID, rec.LauncherStart) {
+	switch s.seams.HostLaunch(ctx, rec.LaunchID, rec.LauncherStart) {
 	case HostClear:
 	case HostCarries:
 		return reasonHeldCarrier

@@ -2393,7 +2393,7 @@ func newCoreHost(t *testing.T) *coreHost {
 		},
 		LaunchEnv: func(int, string, string) (bool, bool) { return !h.finished, h.finished },
 		// A dead reservation finds no process on the host or in a sandbox.
-		HostLaunch: func(string, string) refinerun.HostScan { return refinerun.HostClear },
+		HostLaunch: func(context.Context, string, string) refinerun.HostScan { return refinerun.HostClear },
 		Runtimes:   func() []string { return nil },
 		// P90: launching and observing never ends a terminal.
 		Kill: func(context.Context, string, string) error { t.Error("a terminal was killed"); return nil },

@@ -170,7 +170,7 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 		},
 		RunningContainers: func(context.Context, string) ([]string, error) { return nil, nil },
 		// A dead reservation never reads the real process table or runtimes.
-		HostLaunch: func(string, string) refinerun.HostScan { return refinerun.HostClear },
+		HostLaunch: func(context.Context, string, string) refinerun.HostScan { return refinerun.HostClear },
 		Runtimes:   func() []string { return nil },
 		Herdr: func(context.Context, string) herdr.Result {
 			if w.live || w.paneOnly {
@@ -2661,40 +2661,60 @@ func TestRemoteUnknownWithoutAFinishedTerminalOfTheRunNeverNamesTheRemoveCommand
 }
 
 // A reservation held because its program may still run cannot be cleared by
-// closing a terminal: the recovery line names the manual step instead.
+// closing a terminal: the recovery line names the manual step instead. A hold a
+// later run may clear by itself says to retry before it says to delete.
 func TestRemoteHeldReservationNamesTheManualRecovery(t *testing.T) {
-	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
-	h.store = refinerun.New(h.storeDir, refinerun.Options{Seams: refinerun.Seams{
-		Process:    func(int) (string, bool) { return "", false },
-		HerdrAt:    func(context.Context, string, string) herdr.Result { return herdr.Absent },
-		HostLaunch: func(string, string) refinerun.HostScan { return refinerun.HostCarries },
-		Runtimes:   func() []string { return nil },
-	}})
-	key := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "refine"}
-	if _, err := h.store.Reserve(context.Background(), key, refinerun.Launch{
-		LauncherPID: 4242, LauncherStart: "1000", Backend: refinerun.BackendHerdr, Socket: rcCoreSocket, LaunchID: rcLaunchID1,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name      string
+		scan      refinerun.HostScan
+		listing   error
+		retryable bool
+	}{
+		{"a host carrier", refinerun.HostCarries, nil, false},
+		{"a runtime that does not answer", refinerun.HostClear, errors.New("no answer"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.store = refinerun.New(h.storeDir, refinerun.Options{Seams: refinerun.Seams{
+				Process:    func(int) (string, bool) { return "", false },
+				HerdrAt:    func(context.Context, string, string) herdr.Result { return herdr.Absent },
+				HostLaunch: func(context.Context, string, string) refinerun.HostScan { return tc.scan },
+				Runtimes:   func() []string { return []string{"docker"} },
+				RunningContainers: func(context.Context, string) ([]string, error) {
+					return nil, tc.listing
+				},
+			}})
+			key := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "refine"}
+			if _, err := h.store.Reserve(context.Background(), key, refinerun.Launch{
+				LauncherPID: 4242, LauncherStart: "1000", Backend: refinerun.BackendHerdr, Socket: rcCoreSocket, LaunchID: rcLaunchID1,
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	res := h.mustRun()
+			res := h.mustRun()
 
-	requireState(t, res, StateUnknown)
-	if res.Recovery == nil {
-		t.Fatalf("no recovery line (reason %q)", res.Reason)
-	}
-	for _, want := range []string{"confirm that no terminal or process", "sandbox", "delete its record file", "watch/docs/herdr-run-identity.md", "run this command again"} {
-		if !strings.Contains(*res.Recovery, want) {
-			t.Errorf("recovery = %q, want it to say %q", *res.Recovery, want)
-		}
-	}
-	for _, never := range []string{"close the terminal named", rcLaunchID1, h.storeDir} {
-		if strings.Contains(*res.Recovery, never) {
-			t.Errorf("recovery = %q, must not say %q", *res.Recovery, never)
-		}
-	}
-	if calls := h.calls(); len(calls) != 0 {
-		t.Errorf("herdr-core calls = %v, want none: nothing launches", calls)
+			requireState(t, res, StateUnknown)
+			if res.Recovery == nil {
+				t.Fatalf("no recovery line (reason %q)", res.Reason)
+			}
+			for _, want := range []string{"confirm that no terminal or process", "sandbox", "delete its record file", "sha256sum on Linux", "shasum -a 256 on macOS", "watch/docs/herdr-run-identity.md", "run this command again"} {
+				if !strings.Contains(*res.Recovery, want) {
+					t.Errorf("recovery = %q, want it to say %q", *res.Recovery, want)
+				}
+			}
+			for _, never := range []string{"close the terminal named", rcLaunchID1, h.storeDir} {
+				if strings.Contains(*res.Recovery, never) {
+					t.Errorf("recovery = %q, must not say %q", *res.Recovery, never)
+				}
+			}
+			before, _, _ := strings.Cut(*res.Recovery, "delete its record file")
+			if got := strings.Contains(before, "start the container runtime"); got != tc.retryable {
+				t.Errorf("recovery = %q, retry before delete = %v, want %v", *res.Recovery, got, tc.retryable)
+			}
+			if calls := h.calls(); len(calls) != 0 {
+				t.Errorf("herdr-core calls = %v, want none: nothing launches", calls)
+			}
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package refinerun
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -96,8 +97,9 @@ const (
 // match is HostUnreadable unless the process is then missing, a zombie, a kernel
 // thread or started before the launcher, whose start in bare clock ticks is
 // launcherStart. A malformed launch ID or a failed listing (always on Darwin) is
-// HostUnproven, and a listing without pid 1 is HostHidden.
-func scanHost(launchID, launcherStart string) HostScan {
+// HostUnproven, and a listing without pid 1 is HostHidden. A context that ends
+// stops the scan as HostUnproven.
+func scanHost(ctx context.Context, launchID, launcherStart string) HostScan {
 	if !sandbox.ValidLaunchID(launchID) {
 		return HostUnproven
 	}
@@ -113,6 +115,9 @@ func scanHost(launchID, launcherStart string) HostScan {
 	own := os.Getuid()
 	answer := HostClear
 	for _, pid := range pids {
+		if ctx.Err() != nil {
+			return HostUnproven
+		}
 		uid, err := procOwner(pid)
 		if errors.Is(err, errNoProcess) || (err == nil && uid != own) {
 			continue
