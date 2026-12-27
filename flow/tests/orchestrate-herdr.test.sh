@@ -34,6 +34,7 @@ class Herdr(unittest.TestCase):
         for binary in ("claude", "codex"):
             self.stub(binary, "touch forbidden; exit 1")
         self.stub("herdr-core", """
+printf '%s %s %s\\n' "$1" "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" >> "$HOME/pins"
 case "$1" in
   run)
     shift
@@ -519,6 +520,25 @@ cat issue""")
                 self.assertTrue((self.root / "sent").read_text().startswith(
                     "/plan $cenci:refine 42 Apply orchestrate L stories."))
         self.assertEqual(steps, ["bind", "open", "inspect", "read", "delivery", "send", "delivery", "read"])
+
+    def test_core_calls_drop_the_inherited_repository_pin(self):
+        cases = (
+            ("matching pin", dict(CENCI_RUN_REPO="acme/widgets", GH_REPO="acme/widgets"), "unset unset"),
+            ("other repository", dict(CENCI_RUN_REPO="acme/widgets", GH_REPO="team/other"), "unset team/other"),
+            ("only GH_REPO", dict(GH_REPO="acme/widgets"), "unset acme/widgets"),
+            ("empty pin", dict(CENCI_RUN_REPO="", GH_REPO="acme/widgets"), "unset acme/widgets"),
+        )
+        pins = self.root / "pins"
+        for i, (name, extra, seen) in enumerate(cases):
+            with self.subTest(name), patch.dict(self.env, extra):
+                self.save(created_ms=2000 + i)
+                pins.unlink(missing_ok=True)
+                handle = self.open()
+                self.cli("read", "42", handle)
+                self.cli("send", "42", handle, data="Use the project gate.")
+                calls = [line.split(" ", 1) for line in pins.read_text().splitlines()]
+                self.assertEqual({call for call, _ in calls}, {"run", "get", "read", "send"})
+                self.assertEqual([(call, got) for call, got in calls if got != seen], [])
 
     def test_no_guessed_space_outside_the_app(self):
         self.open()

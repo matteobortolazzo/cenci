@@ -7,6 +7,10 @@ import { command, createRecord, plans, readRecord, requireValid } from '../../..
 
 export function core(...args) {
   const env = { ...process.env };
+  // A herdr-core call can start Core, which must not keep this run's repository
+  // pin. Same rule as WithoutRepoPin in watch/internal/herdr/terminal.go.
+  if (env.CENCI_RUN_REPO && env.GH_REPO === env.CENCI_RUN_REPO) delete env.GH_REPO;
+  delete env.CENCI_RUN_REPO;
   if (env.HC_TERMINAL_ID) {
     const socket = env.HC_TERMINAL_SOCKET;
     requireValid(/^t[a-z0-9]+$/.test(env.HC_TERMINAL_ID) && socket && path.isAbsolute(socket)
