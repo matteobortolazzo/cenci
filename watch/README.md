@@ -7160,7 +7160,8 @@ record, and `cenci daemon hook-health` reads them back. The first line is always
 
 The categories are a closed set: `missing-binary` (no `cenci` binary resolved by the
 `notify.sh` wrapper), `bootstrap-failure` (installing the binary failed),
-`malformed-input` (`cenci notify` could not read or parse the hook JSON),
+`malformed-input` (`cenci notify` could not read or parse the hook JSON, or a
+`Notification` had no string `notification_type`; that event is still delivered),
 `socket-unavailable` (nothing is listening on the event socket, after the default
 socket's one on-demand retry) and `delivery-failure` (the socket exists but the
 send failed, for example a permission error). Only the Claude and Codex wrappers
@@ -7891,7 +7892,7 @@ clears and what else it does not cover.
 |------------|--------|-------|
 | `SessionStart` | Idle | Fresh session, no task yet |
 | `UserPromptSubmit` | Running | User just submitted a prompt |
-| `Notification` | NeedInput or Done | `permission_prompt`, `agent_needs_input` and `elicitation_dialog` request attention. A main-agent `agent_completed` finishes the turn. Other types leave status alone. |
+| `Notification` | NeedInput or Done | The kind is the top-level `notification_type`. `permission_prompt`, `agent_needs_input`, `elicitation_dialog`, `elicitation_url_dialog` and `quota_auto_resume_stale` request attention. A main-agent `agent_completed` finishes the turn. `idle_prompt` and every other kind leave status alone. During an input-tool wait, the `input-tool:<name>` attention source is kept. |
 | `PreToolUse` | NeedInput or Running | `AskUserQuestion`, `request_user_input`, `EnterPlanMode` and `ExitPlanMode` wait for input. Other tools indicate work. |
 | `PermissionRequest` | NeedInput | Approval prompt shown |
 | `PermissionDenied` | Running | The classifier denied the call and the agent can continue |

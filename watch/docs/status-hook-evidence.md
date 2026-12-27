@@ -199,6 +199,33 @@ permission checks off, so use the versions and checksums that
 [Watch CI](../../.github/workflows/watch-ci.yml) pins. From `watch/`, run
 `go test -tags cenci_testhooks . -run '^TestNative' -v -count=1 -timeout 20m`.
 
+## Notification payload capture
+
+[`claude-notification.json`](../testdata/claude-notification.json) is a real
+`Notification` hook payload from Claude Code 2.1.358 (the
+`claude-code-linux-x64` npm archive, matching the SHA-512 that
+[Watch CI](../../.github/workflows/watch-ci.yml) pins) on Linux x86-64
+([#2127](https://github.com/matteobortolazzo/cenci/issues/2127)).
+
+A temporary test, not committed, ran the client interactively in a
+pseudo-terminal with an isolated home and XDG directories, a scripted loopback
+model and a dummy API key, with `--model sonnet --permission-mode default`.
+Temporary `Notification` and `PermissionRequest` command hooks saved their
+stdin to files. The model asked for a background Bash command, `touch probe`,
+and the permission dialog was left unanswered.
+
+The fixture keeps all seven keys in the order the client sent them, reformatted
+from one line to several. `session_id`, `transcript_path`, `cwd`, `prompt_id`
+and `message` hold placeholders. `hook_event_name` and `notification_type` are
+unchanged. No other kind was captured.
+
+A second run, where the model called `AskUserQuestion`, sent a
+`PermissionRequest` hook with `tool_name` `AskUserQuestion` and also a
+`Notification` of kind `permission_prompt`. The daemon records
+`permission-request` as the source for a `PermissionRequest`, so the kept
+`input-tool:` source may not protect a Claude `AskUserQuestion`. The order of
+that hook relative to `PreToolUse` was not observed.
+
 ## Earlier versions
 
 Claude Code 2.1.346 and Codex 0.177.3 were probed by a different method, so do

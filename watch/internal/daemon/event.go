@@ -262,6 +262,11 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 		}
 		return
 	}
+	// A Notification during an open input-tool wait (the late permission_prompt)
+	// keeps that tool's source, which suppressNeedInputClear reads. The status
+	// check excludes a source left behind by a wait that already ended.
+	keepSource := event.EventType == "Notification" && sess.Status == detect.StatusNeedInput &&
+		strings.HasPrefix(sess.AttentionSource, "input-tool:")
 	// Sticky while the session waits: the main agent's Notification about a
 	// subagent's prompt names no agent.
 	sess.SubagentQuestion = status == detect.StatusNeedInput &&
@@ -288,7 +293,9 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 	}
 	switch status {
 	case detect.StatusNeedInput:
-		sess.AttentionSource = attentionSource(event)
+		if !keepSource {
+			sess.AttentionSource = attentionSource(event)
+		}
 		if d.cfg.Verbose {
 			log.Printf("attention: session=%s source=%s event=%s tool=%s", key, sess.AttentionSource, event.EventType, event.ToolName)
 		}
@@ -594,12 +601,17 @@ func (d *Daemon) mapEventToStatusRaw(event ipc.HookEvent) detect.Status {
 		return detect.StatusRunning
 	case "Notification":
 		switch event.NotificationType {
-		case "permission_prompt", "agent_needs_input", "elicitation_dialog":
+		case "permission_prompt", "agent_needs_input", "elicitation_dialog",
+			"elicitation_url_dialog", "quota_auto_resume_stale":
 			return detect.StatusNeedInput
 		case "agent_completed":
 			return detect.StatusDone
 		}
-		// Unmapped notification subtypes are dropped.
+		// Unmapped notification subtypes are dropped. Both values are quoted:
+		// containers can write to the event socket.
+		if d.cfg.Verbose {
+			log.Printf("event: dropping Notification on session %q with unmapped kind %q", sessionKeyForEvent(event), event.NotificationType)
+		}
 		return detect.StatusUnknown
 	case "PreToolUse":
 		// Tools that pause for user input, same as permission prompts.
