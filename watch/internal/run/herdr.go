@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,9 +36,10 @@ var (
 // stale attended posture inherited from the long-running Core.
 const herdrLaunchScript = herdrLaunchEnvSetup + `shift 2; exec "$@"`
 
-// herdrLaunchEnvSetup clears the inherited pane and question-policy variables and
-// exports the first two positional arguments; both launch scripts start with it.
-const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN ` + StopQuestionsEnv + `; ` +
+// herdrLaunchEnvSetup clears the inherited pane, question-policy and repository
+// variables and exports the first two positional arguments; both launch scripts
+// start with it. An inherited GH_REPO is the host's own and is left alone.
+const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN ` + StopQuestionsEnv + ` ` + RunRepoEnvName + `; ` +
 	`if [ -n "$1" ]; then export CENCI_ATTENDED="$1" CENCI_ATTENDED_ORIGIN=pinned; fi; ` +
 	`if [ -n "$2" ]; then export CODEX_HOME="$2"; fi; `
 
@@ -178,6 +181,15 @@ func (h *heldStderr) flush() {
 	h.buf.Reset()
 }
 
+// probeName probes name on the Core at endpoint, or on the ambient Core when the
+// endpoint did not resolve.
+func probeName(endpoint, name string) herdr.Result {
+	if endpoint == "" {
+		return herdr.Probe(context.Background(), name)
+	}
+	return herdr.ProbeAt(context.Background(), endpoint, name)
+}
+
 // Herdr Core owns the new PTY and its environment. Specify the cwd and clear
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
@@ -194,6 +206,12 @@ func (h *heldStderr) flush() {
 // A launch started in a Herdr app terminal carries that terminal's herdr.space
 // label (callerSpace, #1778), in a reserved launch as in a plain one, so the app
 // opens it as a new tab of the same space.
+//
+// A tracked launch resolves the Core endpoint once (#2124): the record stores it,
+// and herdr-core and the duplicate-name probe run with HC_SOCKET pinned to it. An
+// endpoint that does not resolve is stored empty, nothing is pinned and one
+// warning line says so. An untracked launch writes no record, is never pinned
+// and prints no such line.
 //
 // A reserved launch that Core refuses while a live terminal already holds the
 // terminal name (Core keeps --name unique among live terminals) fails with one
@@ -215,10 +233,23 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	if remoteControl != "" && opts.Workflow == refinerun.WorkflowImplement {
 		pin = "1"
 	}
-	// The script cleared any inherited question policy; only an unattended
-	// pane-mode launch sets it again, on the agent argv (#2053).
+	// The script cleared any inherited question policy and repository; only an
+	// unattended pane-mode launch (#2053) and a launch that was given a repository
+	// (#2124) set them again, on the agent argv.
+	var env []string
 	if opts.Unattended && opts.StopQuestionsPane {
-		argv = append([]string{"env", StopQuestionsEnv + "=" + StopQuestionsPaneValue}, argv...)
+		env = append(env, StopQuestionsEnv+"="+StopQuestionsPaneValue)
+	}
+	if opts.Repo != "" {
+		env = append(env, RunRepoEnvName+"="+opts.Repo, GHRepoEnvName+"="+opts.Repo)
+	}
+	if len(env) > 0 {
+		// env reads a word holding '=' as an assignment, so a launcher path with one
+		// is run through the shell instead.
+		if strings.Contains(argv[0], "=") {
+			argv = append([]string{"/bin/sh", "-c", `exec "$0" "$@"`}, argv...)
+		}
+		argv = slices.Concat([]string{"env"}, env, argv)
 	}
 	// Compute labels once for the dry run, plain launch or reserved launch.
 	labels := herdrBoardLabels(dir, ticket, agent, opts.Workflow, request)
@@ -240,8 +271,13 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		return fmt.Errorf("locating Herdr Core launcher: %w", err)
 	}
 	var rr *remoteRun
+	var endpoint string
 	if request.tracking() {
-		if rr, err = newRemoteRun(opts, request.tracked, refinerun.BackendHerdr, "", "", name); err != nil {
+		// Reserve refuses a path that is not clean, since it could never be read back.
+		if endpoint = herdr.Endpoint(); endpoint != "" {
+			endpoint = filepath.Clean(endpoint)
+		}
+		if rr, err = newRemoteRun(opts, request.tracked, refinerun.BackendHerdr, endpoint, "", name); err != nil {
 			return err
 		}
 		res, launch, err := rr.admit()
@@ -253,6 +289,9 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 			return nil
 		}
 		args = herdrArgs(dir, name, pin, hostProfile, rr.launchID, labels, argv)
+		if endpoint == "" {
+			_, _ = fmt.Fprintln(opts.warnWriter(), "warning: the Herdr Core endpoint did not resolve; this run is read through each reader's own Core")
+		}
 	}
 	ensureDaemon()
 	// run --bg only waits for Core to create the terminal. The agent remains
@@ -261,6 +300,9 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.WaitDelay = herdrLaunchWaitDelay
+	if endpoint != "" {
+		cmd.Env = append(os.Environ(), "HC_SOCKET="+endpoint)
+	}
 	cmd.Stderr = opts.warnWriter()
 	// A reserved launch holds Core's stderr until it knows whether the
 	// refusal is a proven duplicate name (#1669), which prints one line of its own.
@@ -287,7 +329,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 			// all: no terminal was created. Only a refusal while a live terminal
 			// holds the name is worth a better message, and only a probe proves it:
 			// Core's error text is not a stable contract.
-			if refused && herdr.Probe(context.Background(), name) == herdr.Present {
+			if refused && probeName(endpoint, name) == herdr.Present {
 				return rr.release(fmt.Errorf("the Herdr terminal name %q is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux", name))
 			}
 			held.flush()

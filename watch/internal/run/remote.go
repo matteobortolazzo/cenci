@@ -86,7 +86,8 @@ func (v Verdict) String() string { return refinerun.Verdict(v).String() }
 func (v Verdict) MarshalText() ([]byte, error) { return []byte(v.String()), nil }
 
 // RemoteTerminal is the handle of the run's terminal. Every key is always
-// present; a part that does not apply is the empty string.
+// present; a part that does not apply is the empty string. Socket is the tmux
+// server's: it is empty for a Herdr run (terminalSocket).
 type RemoteTerminal struct {
 	Backend  string `json:"backend"`
 	Name     string `json:"name"`
@@ -173,8 +174,8 @@ type RefineSeams struct {
 const remoteAdmitTimeout = 30 * time.Second
 
 // remoteIdentity names the run a tracked launch starts: the Remote Control session
-// name (empty for an ordinary launch, #1800), the GitHub repository the origin
-// resolved to, the issue number, the launch directory, the workflow (one of the five
+// name (empty for an ordinary launch, #1800), the GitHub repository (Opts.Repo,
+// else the one the origin resolved to), the issue number, the launch directory, the workflow (one of the five
 // refinerun workflows; Remote Control is refine or implement only), the agent, whether
 // it runs on the host with no sandbox container, and who requested Remote Control
 // (RequestedByFlag or RequestedByConfig, empty without one).
@@ -213,7 +214,8 @@ type remoteRun struct {
 	// it: runName for tmux, refinerun.Key.TerminalName for Herdr.
 	name string
 	// socket and session are the tmux server and the bare session name the window
-	// is created in; both empty for Herdr.
+	// is created in. For Herdr, session is empty and socket is the endpoint of the
+	// Core the terminal is created on, empty when it did not resolve (#2124).
 	socket, session string
 	// container and runtime are the sandbox the agent lives in; both empty for a host
 	// launch.
@@ -533,7 +535,7 @@ func (r *remoteRun) launched(p refinerun.Placement) RemoteResult {
 	res := r.base(StateLaunched)
 	res.LaunchID, res.Verdict = r.launchID, Verdict(r.verdict)
 	res.Terminal = RemoteTerminal{
-		Backend: r.backend, Name: r.name, Socket: r.socket, Session: r.session,
+		Backend: r.backend, Name: r.name, Socket: terminalSocket(r.backend, r.socket), Session: r.session,
 		WindowID: p.WindowID, PaneID: p.PaneID, Address: p.Address,
 	}
 	res.Reopen = r.reopen(res.Terminal)
@@ -593,11 +595,17 @@ func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
 
 // unknownFrom is unknown for a store result. When the run's own terminal has
 // finished but its exit is not proven, the recovery line names the command that
-// removes that terminal; cenci never removes it itself.
+// removes that terminal; cenci never removes it itself. The command runs against
+// the caller's ambient Core and an address is unique per Core only, so a record
+// that stores its endpoint (#2124) adds that caveat, never the path.
 func (r *remoteRun) unknownFrom(found refinerun.Result) RemoteResult {
 	res := r.unknown(found.Reason, found.Record)
 	if found.FinishedUnproven() && res.Terminal.Address != "" {
-		recovery := fmt.Sprintf("the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s, then run this command again", res.Terminal.Name, res.Terminal.Address)
+		onCore := ""
+		if found.Record.Socket != "" {
+			onCore = " against the Core the run was launched on (set HC_SOCKET to it first)"
+		}
+		recovery := fmt.Sprintf("the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s%s, then run this command again", res.Terminal.Name, res.Terminal.Address, onCore)
 		res.Recovery = &recovery
 	}
 	return res
@@ -664,9 +672,18 @@ func recordTerminal(rec refinerun.Record, backend, name string) RemoteTerminal {
 		return RemoteTerminal{Backend: backend, Name: name}
 	}
 	return RemoteTerminal{
-		Backend: rec.Backend, Name: rec.Name, Socket: rec.Socket, Session: rec.Session,
+		Backend: rec.Backend, Name: rec.Name, Socket: terminalSocket(rec.Backend, rec.Socket), Session: rec.Session,
 		WindowID: rec.WindowID, PaneID: rec.PaneID, Address: rec.Address,
 	}
+}
+
+// terminalSocket is the socket a result shows: the tmux server's. A Core run's
+// endpoint is host state the record keeps and no result prints.
+func terminalSocket(backend, socket string) string {
+	if backend == refinerun.BackendHerdr {
+		return ""
+	}
+	return socket
 }
 
 // reopen is the line that tells a developer how to get back into the run: the

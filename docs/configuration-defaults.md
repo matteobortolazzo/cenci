@@ -134,13 +134,13 @@ Reproduce the counts from this file, run from the repository root:
 awk -F'|' '/^## /{s=""} /^### /{s=$0} s ~ /^### (Repository keys|Host keys|Environment overrides|Installer choices|Run and setup flags|Client templates)/ && /^\| `/ {d=$5; gsub(/ /,"",d); if (d!="deprecated" && d!="internal") b++; if (d=="keep" || d=="advanced") a++} s ~ /^### Prompts/ && /^\| `/ && $2 ~ /\(required\)/ {pb++} s ~ /^### Target required prompts/ && /^\| `/ {pa++} END{if (b=="" || a=="" || pb=="" || pa=="") {print "error: a counter is empty" > "/dev/stderr"; exit 1} print "public-before=" b, "public-after=" a, "prompts-before=" pb, "prompts-after=" pa}' docs/configuration-defaults.md
 ```
 
-The command prints `public-before=198 public-after=152 prompts-before=24 prompts-after=2`,
+The command prints `public-before=199 public-after=153 prompts-before=24 prompts-after=2`,
 which are the numbers in this table. Change a disposition or add a row and update both.
 
 | Measure | Before | After |
 |---|---|---|
 | Required prompts | 24 | 2 |
-| Public options | 198 | 152 |
+| Public options | 199 | 153 |
 
 The after values are the design target that #1807 to #1816 implement against. They are not
 measured values.
@@ -348,7 +348,7 @@ group.
 | `CODEX_HOME` | `watch/internal/run/adapter_probe.go` | unset, `~/.codex` | advanced | None |
 | `XDG_CONFIG_HOME` | `watch/dispatch_cmd.go` | `~/.config` | advanced | None |
 | `XDG_STATE_HOME` | `watch/babysit_cmd.go` | `~/.local/state` | advanced | None |
-| `CENCI_*` set by cenci | `watch/internal/sandbox/launchid.go` | set per launch: attended pins, launch ids, stop-question mode, the tmux socket, the in-container gate, the supervisor marker and the original installer arguments | internal | Not a setup control: cenci sets them for itself, and a hand-set value is overridden or ignored |
+| `CENCI_*` set by cenci | `watch/internal/sandbox/launchid.go` | set per launch: attended pins, launch ids, stop-question mode, the run's repository (`CENCI_RUN_REPO`), the tmux socket, the in-container gate, the supervisor marker and the original installer arguments | internal | Not a setup control: cenci sets them for itself, and a hand-set value is overridden or ignored, except that `cenci open` accepts a valid hand-set `CENCI_RUN_REPO` and sets the container's `GH_REPO` from it |
 | `CENCI_SANDBOX_*` set by the launcher | `watch/internal/sandbox/launcher/engine.go` | set at container creation from `sandbox.dind` and `sandbox.plugins`, plus the agent contract | internal | Not a setup control: the repository keys above are the inputs |
 | `CENCI_TEST_*` and capture directories | `watch/docs/test-isolation.md` | unset | internal | Not a setup control: test hooks only |
 
@@ -391,6 +391,7 @@ The `cenci run` flags in `watch/run_cmd.go`, the autonomy setup flags in
 | `--model` (run) | `watch/run_cmd.go` | none | advanced | None |
 | `--session` (run) | `watch/run_cmd.go` | the current session | advanced | None |
 | `--dir` (run) | `watch/run_cmd.go` | the current directory | advanced | None |
+| `--repo` (run) | `watch/run_cmd.go` | none, read from the checkout's `origin` remote | advanced | None: `cenci babysit` sets it to the repository the supervisor was armed for |
 | `--slug` (run) | `watch/run_cmd.go` | none | advanced | None |
 | `--config` (run) | `watch/run_cmd.go` | `$XDG_CONFIG_HOME/cenci/config.json` | advanced | None |
 | `--dry-run` (run) | `watch/run_cmd.go` | `false` | advanced | None |

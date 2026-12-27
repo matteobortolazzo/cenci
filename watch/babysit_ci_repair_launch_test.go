@@ -844,3 +844,38 @@ func TestCIRepairEndedWorkersRetryToCapAttention(t *testing.T) {
 		t.Errorf("FixAttempts at the cap = %d, want 3", got)
 	}
 }
+
+// #2124 (P177): a tmux worker started from a checkout whose origin names another
+// repository receives the supervisor's repository, not the checkout's and not an
+// ambient one.
+func TestCIRepairWorkerReceivesTheSupervisorsRepository(t *testing.T) {
+	w := newCIRepairWorld(t, ciRepairCell{"claude", false}, ciRepairWorldOpts{})
+	for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "https://github.com/other/wrong.git"}} {
+		cmd := exec.Command("git", append([]string{"-C", w.workDir}, args...)...)
+		cmd.Env = w.env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+	}
+	seen := filepath.Join(w.fixtures, "worker-env")
+	exectest.WriteExecutable(t, filepath.Join(w.binDir, "claude"), "#!/bin/sh\n"+
+		`printf '%s %s' "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" > `+exectest.ShellQuote(seen)+"\n"+
+		`echo '{"type":"result","subtype":"success","is_error":false}'`+"\n")
+	w.seedState(t)
+	w.setPanes(t, ciRepairOtherRow)
+
+	if out, code := w.babysitOnce(t, ciRepairSession); code != 0 {
+		t.Fatalf("cenci babysit --once exit = %d; output:\n%s", code, out)
+	}
+	code, out := w.runWorker(t, w.onlyWindowCommand(t), "CENCI_RUN_REPO=ambient/other", "GH_REPO=ambient/other")
+	if code != 0 {
+		t.Fatalf("worker exit = %d; output:\n%s", code, out)
+	}
+	got, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatalf("the worker recorded no environment: %v; output:\n%s", err, out)
+	}
+	if want := ciRepairRepo + " " + ciRepairRepo; string(got) != want {
+		t.Errorf("worker CENCI_RUN_REPO and GH_REPO = %q, want %q", got, want)
+	}
+}

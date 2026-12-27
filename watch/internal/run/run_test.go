@@ -1714,7 +1714,7 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"refine herdr", "", func(o *Opts) {
 			o.Workflow, o.Ticket, o.Backend, o.Dir = "refine", "42", "herdr", "/work/repo"
-		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN CENCI_STOP_QUESTIONS; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN CENCI_STOP_QUESTIONS CENCI_RUN_REPO; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"implement tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "implement", "42" },
 			"session: work\nwindow:  42-implement\ncommand: cenci open -- '/cenci:implement 42'\ntemplate: built-in\n"},
 		{"refine codex", "", func(o *Opts) { o.Workflow, o.Ticket, o.Agent = "refine", "42", "codex" },
@@ -3108,6 +3108,210 @@ func TestLoadRemoteControlConfig(t *testing.T) {
 
 			if err == nil || !strings.Contains(err.Error(), "parsing config "+path) {
 				t.Errorf("Load err = %v, want `parsing config %s`", err, path)
+			}
+		})
+	}
+}
+
+// --- #2124: the launcher names the repository ---------------------------------
+
+// logOriginReads puts a git on PATH that records every origin lookup and then
+// runs the real one, and returns the recorded lookups.
+func logOriginReads(t *testing.T) func() string {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	log := filepath.Join(bin, "origin-reads")
+	script := "#!/bin/sh\ncase \"$*\" in *'remote get-url'*) echo \"$*\" >> " + shellQuote(log) + " ;; esac\nexec " + shellQuote(git) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() string {
+		data, err := os.ReadFile(log)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+}
+
+func TestRunParseRepo(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("a", n) }
+	for _, value := range []string{"acme/widgets", "Acme/WIDGETS.go", "a_b-c.d/.github", long(39) + "/" + long(100)} {
+		repo, ok := ParseRepo(value)
+		if !ok || repo.Owner+"/"+repo.Name != value {
+			t.Errorf("ParseRepo(%q) = %+v, %v; want it accepted as written", value, repo, ok)
+		}
+	}
+	for _, value := range []string{
+		"", "acme", "acme/", "/widgets", "acme/widgets/extra", "-acme/widgets", "acme/-widgets",
+		"./widgets", "acme/..", "acme/.", "../widgets", "acme/wid gets", "acme/widgets\n", "acme/w;id", "acme/$x",
+		long(40) + "/widgets", "acme/" + long(101), "https://github.com/acme/widgets",
+	} {
+		if repo, ok := ParseRepo(value); ok {
+			t.Errorf("ParseRepo(%q) = %+v, want it refused", value, repo)
+		}
+	}
+}
+
+func TestRunMalformedRepoSpawnsNothing(t *testing.T) {
+	o := runCase(t, "", false, func(opts *Opts) { opts.Session, opts.Repo = "work", "zz secret/widgets" })
+
+	if o.err == nil || strings.Contains(o.err.Error(), "secret") {
+		t.Errorf("Run err = %v, want a refusal that does not echo the value", o.err)
+	}
+	assertNothingSpawned(t, o)
+}
+
+// The repository follows the attended pin, which stays directly after the cd.
+func TestRunWithRepoHandsTheTmuxWorkerTheRepository(t *testing.T) {
+	const assignments = "CENCI_RUN_REPO=Acme/Gadgets GH_REPO=Acme/Gadgets "
+	for _, tc := range []struct {
+		name string
+		set  func(*Opts)
+		want string
+	}{
+		{"plain", nil, assignments},
+		{"unattended", func(o *Opts) { o.Unattended = true }, "CENCI_ATTENDED=0 " + assignments},
+		{"unattended pane", func(o *Opts) { o.Unattended, o.StopQuestionsPane = true, true },
+			"CENCI_ATTENDED=0 CENCI_STOP_QUESTIONS=pane " + assignments},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				o := runCase(t, "", mode.dryRun, func(opts *Opts) {
+					opts.Session, opts.Dir, opts.Repo = "work", "/work/repo", "Acme/Gadgets"
+					if tc.set != nil {
+						tc.set(opts)
+					}
+				})
+
+				if o.err != nil {
+					t.Fatalf("Run: %v", o.err)
+				}
+				want := "cd /work/repo && " + tc.want + "cenci open -- '/cenci:implement 40'"
+				got := o.out
+				if !mode.dryRun {
+					if len(o.ctrl.windows) != 1 {
+						t.Fatalf("windows = %+v, want one", o.ctrl.windows)
+					}
+					got = o.ctrl.windows[0].cmd
+				}
+				if !strings.Contains(got, want) {
+					t.Errorf("command = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A Remote Control launch names its session from the given repository on tmux
+// and on Herdr Core, and never reads origin, which may name anything.
+func TestRunWithRepoRemoteControlReadsNoOrigin(t *testing.T) {
+	for _, backend := range []string{"tmux", "herdr"} {
+		for name, origin := range map[string]string{"another repository": "https://github.com/team/other.git", "no origin": ""} {
+			t.Run(backend+"/"+name, func(t *testing.T) {
+				unpinAttended(t)
+				dir := rcRepo(t, "repo", origin)
+				reads := logOriginReads(t)
+
+				o, warn := rcCase(t, dir, "", backend == "herdr", func(opts *Opts) {
+					opts.Backend, opts.Repo = backend, "acme/widgets"
+				})
+
+				if o.err != nil {
+					t.Fatalf("Run: %v", o.err)
+				}
+				if got := reads(); got != "" {
+					t.Errorf("origin reads = %q, want none", got)
+				}
+				if backend == "herdr" {
+					for _, want := range []string{rcHerdrRefineTerminal, rcWidgetsNote, "CENCI_RUN_REPO=acme/widgets GH_REPO=acme/widgets cenci open --"} {
+						if !strings.Contains(o.out, want) {
+							t.Errorf("dry run = %q, want it to contain %q", o.out, want)
+						}
+					}
+					return
+				}
+				want := "cd " + shellQuote(dir) + " && CENCI_RUN_LAUNCH_ID=" + rcLaunchID1 +
+					" CENCI_RUN_REPO=acme/widgets GH_REPO=acme/widgets cenci open -- " + rcWidgetsPrompt
+				if len(o.ctrl.windows) != 1 || o.ctrl.windows[0].cmd != want {
+					t.Errorf("windows = %+v, want one running %q", o.ctrl.windows, want)
+				}
+				if warn.String() != rcWidgetsNote+"\n" {
+					t.Errorf("stderr = %q, want the requested note", warn.String())
+				}
+			})
+		}
+	}
+
+	t.Run("without a repository origin is read", func(t *testing.T) {
+		unpinAttended(t)
+		dir := rcRepo(t, "repo", rcWidgetsOrigin)
+		reads := logOriginReads(t)
+
+		if o, _ := rcCase(t, dir, "", false, nil); o.err != nil {
+			t.Fatalf("Run: %v", o.err)
+		}
+		if reads() == "" {
+			t.Error("no origin read was recorded, so this test cannot prove there is none")
+		}
+	})
+}
+
+// The program Core starts receives the named repository. Without one, an
+// inherited CENCI_RUN_REPO is cleared and an inherited GH_REPO is left alone.
+func TestRunHerdrHandsTheAgentTheRepository(t *testing.T) {
+	for _, tc := range []struct {
+		name, repo, launcherDir, ticket string
+		set                             func(*Opts)
+		want                            string
+	}{
+		{"named", "acme/widgets", "", "42", nil, "acme/widgets acme/widgets unset"},
+		{"named, untracked", "acme/widgets", "", "tidy", nil, "acme/widgets acme/widgets unset"},
+		{"named, pane mode", "acme/widgets", "", "42", func(o *Opts) { o.Unattended, o.StopQuestionsPane = true, true },
+			"acme/widgets acme/widgets pane"},
+		// env would read a launcher path holding '=' as one more assignment.
+		{"named, launcher path with =", "acme/widgets", "toolchain=stable", "42", nil, "acme/widgets acme/widgets unset"},
+		{"not named", "", "", "42", nil, "unset stale/gh unset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorldScript(t, "while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\n"+
+				"CENCI_RUN_REPO=stale/run GH_REPO=stale/gh \"$@\" || exit 1\nprintf '%s' '{\"address\":\"t1a2\"}'\n")
+			h.ordinary = true
+			seen := filepath.Join(t.TempDir(), "agent-env")
+			t.Setenv("AGENT_ENV", seen)
+			bin := filepath.Join(h.bin, tc.launcherDir)
+			if tc.launcherDir != "" {
+				if err := os.Mkdir(bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
+			const record = "#!/bin/sh\nprintf '%s %s %s' \"${CENCI_RUN_REPO-unset}\" \"${GH_REPO-unset}\" \"${CENCI_STOP_QUESTIONS-unset}\" > \"$AGENT_ENV\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "cenci"), []byte(record), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := h.run(func(o *Opts) {
+				o.Repo, o.Ticket = tc.repo, tc.ticket
+				if tc.set != nil {
+					tc.set(o)
+				}
+			})
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			got, err := os.ReadFile(seen)
+			if err != nil {
+				t.Fatalf("the agent never ran: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("the agent saw CENCI_RUN_REPO, GH_REPO and CENCI_STOP_QUESTIONS as %q, want %q", got, tc.want)
 			}
 		})
 	}

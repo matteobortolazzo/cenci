@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 )
 
@@ -146,6 +147,148 @@ func TestCapacityInventory_AJustConfirmedSlotOutlivesTheLaunchGrace(t *testing.T
 			}
 			if tc.rows == 1 && (si.Windows[0].LaunchID != testLaunchID || si.Windows[0].AllDead != tc.dead) {
 				t.Errorf("row %+v, want dead %v", si.Windows[0], tc.dead)
+			}
+		})
+	}
+}
+
+// A marked reservation whose launcher is gone may have left a herdr-core child
+// still spawning, so it outlives the launch grace too. While the launcher lives,
+// or without a mark, there is no grace.
+func TestCapacityInventory_AMarkedReservationOfAGoneLauncherKeepsItsSlotForTheGrace(t *testing.T) {
+	young := CoreLaunchGrace - time.Second
+	absent := map[string]herdr.Result{slotKey.TerminalName(): herdr.Absent}
+	cases := []struct {
+		name     string
+		marked   bool
+		launcher string // the launcher pid's current start time; "" = gone
+		age      time.Duration
+		record   string // "", "reserved" or "confirmed"
+		rows     int
+		dead     bool
+	}{
+		{"launcher lives", true, testStart, young, "", 0, false},
+		{"launcher gone", true, "", young, "", 1, false},
+		{"launcher pid reused", true, "2000", young, "", 1, false},
+		{"launcher gone, past the grace", true, "", CoreLaunchGrace, "", 0, false},
+		{"unmarked, launcher gone", false, "", young, "", 0, false},
+		{"launcher gone, record still reserved", true, "", young, "reserved", 1, false},
+		{"launcher gone, record still reserved, past the grace", true, "", CoreLaunchGrace, "reserved", 1, true},
+		{"launcher gone, confirmed run exited", true, "", young, "confirmed", 1, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := world{reserverStart: tc.launcher, core: herdr.Absent, herdr: absent}
+			s, dir := newTestStore(t, w.seams())
+			if tc.record != "" {
+				recordRun(t, dir, tc.record == "confirmed")
+			}
+			e := coreSlot(testLaunchID)
+			e.State, e.LaunchMarked = capacity.StateReserved, tc.marked
+			e.LauncherPID, e.LauncherStart = testPID, testStart
+			e.UpdatedAt = w.seams().Now().Add(-tc.age)
+
+			si, err := s.CapacityInventory(context.Background(), []capacity.Entry{e})
+
+			if err != nil || len(si.Windows) != tc.rows {
+				t.Fatalf("CapacityInventory = %+v, %v; want %d rows", si, err, tc.rows)
+			}
+			if tc.rows == 1 && (si.Windows[0].LaunchID != testLaunchID || si.Windows[0].AllDead != tc.dead) {
+				t.Errorf("row %+v, want dead %v", si.Windows[0], tc.dead)
+			}
+		})
+	}
+}
+
+// A run's record is read through the endpoint it stores, and an entry with no
+// record through the endpoint the reader is given. A stored Core that does not
+// answer keeps the slot, whatever the ambient Core says.
+func TestCapacityInventory_AnUnreachableStoredCoreKeepsTheSlot(t *testing.T) {
+	name := slotKey.TerminalName()
+	cases := []struct {
+		name   string
+		record string // "", "reserved" or "confirmed"
+		stored herdr.Result
+		want   string // "kept", "dead" or "gone"
+	}{
+		{"confirmed run, stored Core unreachable", "confirmed", herdr.Unreachable, "kept"},
+		{"confirmed run, stored Core says gone", "confirmed", herdr.Absent, "dead"},
+		{"dead reserver, stored Core unreachable", "reserved", herdr.Unreachable, "kept"},
+		{"dead reserver, stored Core says absent", "reserved", herdr.Absent, "dead"},
+		{"no record, stored Core unreachable", "", herdr.Unreachable, "kept"},
+		{"no record, stored Core says absent", "", herdr.Absent, "gone"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := world{core: tc.stored, herdr: map[string]herdr.Result{name: tc.stored}}
+			ambient := world{core: herdr.Absent, herdr: map[string]herdr.Result{name: herdr.Absent}}
+			seams, calls := twoCores(stored, ambient)
+			dir := filepath.Join(t.TempDir(), "cenci", "refine-runs")
+			if tc.record != "" {
+				setup, _ := twoCores(slotWorld(), slotWorld())
+				s := New(dir, Options{Seams: setup})
+				gen := mustReserve(t, s, slotKey, coreLaunch(storedSocket)).Record.Generation
+				if tc.record == "confirmed" {
+					if err := s.Confirm(slotKey, testLaunchID, gen, containerPlacement); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			s := New(dir, Options{Seams: seams})
+			entries := []capacity.Entry{coreSlot(testLaunchID)}
+			var (
+				si  capacity.SocketInventory
+				err error
+			)
+			if tc.record == "" {
+				si, err = s.CapacityInventoryAt(context.Background(), storedSocket, entries)
+			} else {
+				// A recorded endpoint holds for the ambient reader too.
+				si, err = s.CapacityInventory(context.Background(), entries)
+			}
+
+			if err != nil || !si.Complete {
+				t.Fatalf("inventory = %+v, %v", si, err)
+			}
+			got := "gone"
+			for _, w := range si.Windows {
+				got = "kept"
+				if w.AllDead {
+					got = "dead"
+				}
+			}
+			if got != tc.want {
+				t.Errorf("slot = %s, want %s (rows %+v)", got, tc.want, si.Windows)
+			}
+			assertReadCore(t, calls, storedSocket)
+		})
+	}
+}
+
+// The real name probe of the exported reader reaches the endpoint it is given,
+// while HC_SOCKET names another Core.
+func TestReadCapacityInventoryAt_ProbesAnEntryWithNoRecordOnTheGivenEndpoint(t *testing.T) {
+	for _, tc := range []struct{ name, socket, want string }{
+		{"given endpoint", storedSocket, storedSocket},
+		{"no endpoint is the ambient Core", "", ambientSocket},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			probed := filepath.Join(bin, "socket.log")
+			exectest.WriteExecutable(t, filepath.Join(bin, "herdr-core"),
+				"#!/bin/sh\nprintf '%s\\n' \"$HC_SOCKET\" >> "+exectest.ShellQuote(probed)+"\nexit 3\n")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("HC_SOCKET", ambientSocket)
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+			si, err := ReadCapacityInventoryAt(tc.socket, []capacity.Entry{coreSlot(testLaunchID)})
+
+			if err != nil || !si.Complete || len(si.Windows) != 0 {
+				t.Fatalf("ReadCapacityInventoryAt = %+v, %v; want the slot freed", si, err)
+			}
+			got, err := os.ReadFile(probed)
+			if err != nil || string(got) != tc.want+"\n" {
+				t.Errorf("probed endpoints = %q, %v; want %q once", got, err, tc.want)
 			}
 		})
 	}

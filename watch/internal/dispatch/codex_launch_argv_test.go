@@ -99,9 +99,11 @@ func TestBabysitCodexLaunchResolvesToSandboxAgentArgv(t *testing.T) {
 			}
 			// argv[2] is the ticket argument, checked by shape below.
 			wantHead := []string{"run", tc.workflow, argv[2], "--agent", "codex", "--session", chainFakeTmuxSession, "--dir"}
-			// #1497: babysit appends `--unattended` after the launch dir.
-			if len(argv) != len(wantHead)+2 || !slices.Equal(argv[:len(wantHead)], wantHead) || argv[len(wantHead)] == "" || argv[len(wantHead)+1] != "--unattended" {
-				t.Fatalf("recorded self-exec argv = %q, want %q followed by the launch dir and --unattended", argv, wantHead)
+			// #1497: babysit appends `--unattended` last. #2124: the supervisor's
+			// repository follows the launch dir as `--repo`.
+			wantTail := []string{"--repo", "o/r", "--unattended"}
+			if len(argv) != len(wantHead)+1+len(wantTail) || !slices.Equal(argv[:len(wantHead)], wantHead) || argv[len(wantHead)] == "" || !slices.Equal(argv[len(wantHead)+1:], wantTail) {
+				t.Fatalf("recorded self-exec argv = %q, want %q followed by the launch dir and %q", argv, wantHead, wantTail)
 			}
 			if !tc.ticketRe.MatchString(argv[2]) {
 				t.Fatalf("recorded ticket argument = %q, want it to match %s", argv[2], tc.ticketRe)
@@ -111,7 +113,7 @@ func TestBabysitCodexLaunchResolvesToSandboxAgentArgv(t *testing.T) {
 			ctrl := &sessionProbeController{t: t}
 			err = run.Run(run.Opts{
 				Workflow: argv[1], Ticket: argv[2], Agent: flagValue(argv, "--agent"), Session: flagValue(argv, "--session"),
-				Dir: flagValue(argv, "--dir"), ConfigPath: filepath.Join(t.TempDir(), "none.json"), DryRun: true, Out: &out,
+				Dir: flagValue(argv, "--dir"), Repo: flagValue(argv, "--repo"), ConfigPath: filepath.Join(t.TempDir(), "none.json"), DryRun: true, Out: &out,
 			}, ctrl)
 			if err != nil {
 				t.Fatalf("run.Run dry-run of the recorded launch: %v", err)

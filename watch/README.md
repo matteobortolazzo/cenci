@@ -420,14 +420,23 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--session <name>` | Target tmux session (default: the current session). Without `--backend` it selects the tmux backend |
 | `--tmux-socket <path>` | tmux server socket to launch on, an absolute path with no tab or newline (default: the first field of `$TMUX`, else the `cenci` socket). Without `--backend` it selects the tmux backend. Without the flag every tmux call goes to that one resolved socket, so a headless or outside-tmux run, and `cenci dispatch`, use the `cenci` socket rather than the default server. A shape-invalid value, or an explicit socket that is not `$TMUX`'s first field while `--session` is empty, exits `2` (see the exit statuses below) |
 | `--dir <path>` | Working directory for the new terminal (default: current). Herdr receives an absolute directory and tmux uses a `cd` prefix. |
+| `--repo <owner/name>` | The GitHub repository this run belongs to; `cenci babysit` passes the one it was armed for on every worker launch. With it, no launch step reads the checkout's `origin` remote, not even to compare: the run record, the session and terminal names and the board label use this value, and the worker receives it as `CENCI_RUN_REPO` and `GH_REPO`. Without it the repository is read from `origin` where one is needed, and a Herdr Core launch clears an inherited `CENCI_RUN_REPO` and leaves `GH_REPO` alone. A malformed or empty value exits `2` with `cenci run: --repo needs a GitHub repository written <owner>/<name>`, which never repeats the value |
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
-| `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
+| `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. Without `--repo`, a repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
 | `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Prints no `remote-control:` line and writes no Remote Control record; on Herdr Core a numbered launch is still tracked like any other (see [Tracked launches](#tracked-launches-on-herdr-core)). Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
 | `--reservation <holder-id>` | Set by cenci, not by hand: the 24-hex holder ID of the [admission ledger](#shared-worker-limit-and-the-admission-ledger) entry a babysit supervisor reserved for this repair. That one entry then does not block the launch, and the run takes its launch ID. The entry must be a `reserved` Herdr Core entry of the same repository, number and workflow, or the result is `unknown` (exit `1`) and nothing launches; it is read again just before the spawn. Any other entry for the number still blocks. A malformed value, the tmux backend or an untracked launch exits `2`. The value is never echoed or passed to the launched terminal |
-| `--json` | For a tracked run: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, `verdict`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. On Herdr Core that is every tracked `refine`, `implement`, `ci-repair`, `merge-repair` and `babysit-review` launch (see [Tracked launches](#tracked-launches-on-herdr-core)), with or without Remote Control: `requestedBy` is `none` when nothing requested it, including `--no-remote-control` and a config request the launch declines (`--agent codex`, `--unattended`), which prints its `remote-control: off: <reason>` line on stderr and still launches. On tmux only `refine` and `implement` qualify, with Remote Control requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`. Exit `2` before anything spawns, with nothing on stdout, together with `--dry-run` (a dry run has no run state), for an untracked Herdr launch, and for a tmux launch with no Remote Control request or whose config request is ineligible. The stderr line starts `cenci run: --json needs a tracked run:` and then says why (`--json reports refine, implement, ci-repair, merge-repair and babysit-review runs only`; `this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, a GitHub origin remote, and the host or the built-in sandboxCommand)`; or on tmux what to pass or set) |
+| `--json` | For a tracked run: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, `verdict`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. On Herdr Core that is every tracked `refine`, `implement`, `ci-repair`, `merge-repair` and `babysit-review` launch (see [Tracked launches](#tracked-launches-on-herdr-core)), with or without Remote Control: `requestedBy` is `none` when nothing requested it, including `--no-remote-control` and a config request the launch declines (`--agent codex`, `--unattended`), which prints its `remote-control: off: <reason>` line on stderr and still launches. On tmux only `refine` and `implement` qualify, with Remote Control requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`. Exit `2` before anything spawns, with nothing on stdout, together with `--dry-run` (a dry run has no run state), for an untracked Herdr launch, and for a tmux launch with no Remote Control request or whose config request is ineligible. The stderr line starts `cenci run: --json needs a tracked run:` and then says why (`--json reports refine, implement, ci-repair, merge-repair and babysit-review runs only`; `this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, --repo or a GitHub origin remote, and the host or the built-in sandboxCommand)`; or on tmux what to pass or set) |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
 | `--dry-run` | Print the resolved session, window name, command, and template provenance without spawning; refusals (missing template, unsatisfied sandbox, disabled agent) still fail, but the host Codex adapter check does not run (the installed plugin is not inspected) |
+
+**After updating to the release that added `--repo`.** A babysit supervisor armed
+before the update is still the old process. It passes no `--repo`, so its workers'
+repository is still left to the checkout, until you re-arm it (`cenci babysit stop
+<pr>`, then arm again). The reverse skew fails instead: a supervisor runs `cenci
+run` from the path or name it was started as, so if that now holds an older
+release (a downgrade, or an older `cenci` found first on `PATH`), every launch
+exits `2` on the unknown flag and starts nothing.
 
 A board column action shrinks to a single line:
 
@@ -570,9 +579,9 @@ a claim. Keep the controller ledger intact while investigating.
 
 A Herdr Core launch is tracked (reserved, then confirmed or released) when its
 workflow is `refine`, `implement`, `ci-repair`, `merge-repair` or `babysit-review`,
-the first word of the ticket is a positive integer, the repository's `origin`
-remote is on GitHub, and it is a host launch or a sandbox launch of `claude` or
-`codex` with the built-in `sandboxCommand`. A tracked terminal, its `cenci=` label,
+the first word of the ticket is a positive integer, it has a repository (from
+`--repo`, else a GitHub `origin` remote), and it is a host launch or a sandbox
+launch of `claude` or `codex` with the built-in `sandboxCommand`. A tracked terminal, its `cenci=` label,
 its `--name` and its record share one repo-scoped name,
 `<number>-<workflow>-<first 8 hex of the SHA-256 of the lowercased owner/repo>`
 such as `42-refine-d782c874`, because Core keeps `--name` unique among live
@@ -593,7 +602,7 @@ every tracked launch (`refine`, `implement`, `ci-repair`, `merge-repair` and
 
 Every other Herdr launch stays untracked and keeps today's launch: free-text
 tickets, `review`, `address-review`, `configure` and other workflows, a repository
-with no GitHub `origin`, and a custom `sandboxCommand`. They pass no `--name`, write
+with no GitHub `origin` and no `--repo`, and a custom `sandboxCommand`. They pass no `--name`, write
 no record and print only the terminal address, so repeating one launches again. An
 origin that is not confirmed absent is not an absent origin: only git saying there is
 no repository here or above, or that it has no `origin` remote, or an origin that is
@@ -763,7 +772,9 @@ these keys, always all present: `handle` (null for a run with no handle or an
 unreadable record), `repository`, `subject` (`issue` or `pr`), `number`, `workflow`,
 `state`, `reason`, `terminal` (the recorded terminal name), `address` (null unless
 recorded) and `attach` (null unless the run is a Herdr run with an address:
-`herdr-core attach <address>`, the same command `reopen` prints). `probe --json` has
+`herdr-core attach <address>`, the same command `reopen` prints; it names no Core,
+so for a run on another Core than your environment's, set `HC_SOCKET` yourself; the same
+goes for the `herdr-core rm <address>` a `cenci run` recovery line names). `probe --json` has
 the keys `handle`, `state` and `reason`; `stop --json` has the keys `handle`,
 `outcome` and `reason`.
 
@@ -776,7 +787,8 @@ never probed; a record file that cannot be read is still one `unknown` row with 
 fields and no handle.
 
 `cenci runs stop <handle>` ends one run, and only a verified one. It resolves the
-handle, resolves the Core endpoint once and re-verifies the run before the
+handle, takes the Core endpoint the run's record stores (for a record with none,
+it resolves your own environment's Core once) and re-verifies the run before the
 kill, in this order: the classifier's Core read pinned to that endpoint must match
 the recorded terminal, the terminal process must still have its recorded start and a
 process must carry the launch; then a final Core read, pinned to the same endpoint,
@@ -1809,7 +1821,8 @@ stops the in-container agent, with `sandbox.KillLaunch`, before signaling the ho
   `@cenci-runtime` options of the formatter's own `$TMUX_PANE`.
 - With neither set (a Herdr Core terminal), from the run record of
   `CENCI_RUN_LAUNCH_ID`. Only a verified Herdr Core run is stopped, verified on the Core
-  at `$HC_TERMINAL_SOCKET`. With that variable unset, the default Core is asked; the
+  in the record's `socket`. A record without one is verified on the Core at
+  `$HC_TERMINAL_SOCKET`, or on the default Core when that variable is unset; the
   record's identity check still applies.
 
 A missing or invalid tag, a missing or malformed launch ID, or a run that cannot be
@@ -2863,12 +2876,14 @@ fan-out, not by this cap.
   silent Core keeps it, and a restarted supervisor never adopts it. A `cenci run` that ended
   without an exit code (killed or timed out) keeps the slot: a confirmed entry with no
   confirmed run record is kept for a 2-minute grace from its confirmation, whatever Core
-  answers. The grace is a heuristic: an orphaned `herdr-core` child slower than that can
+  answers; so is a launch-marked reservation whose launcher has died, from its last
+  change. The grace is a heuristic: an orphaned `herdr-core` child slower than that can
   still create a terminal that is not counted. One entry absorbs at most one
   joined daemon session, so the agent's own session is not counted twice. The
   finished-worker release below never frees a Core entry; the handoff below does. Reading the
-  run evidence takes no lock, but probing an entry can start Core (`herdr-core get`), from
-  `cenci dispatch status` too.
+  run evidence takes no lock. A run is read through the Core its record stores; an entry with
+  no record is asked of the reader's own Core. Either probe (`herdr-core get`) can start
+  Core, from `cenci dispatch status` too.
 - **Finished Herdr Core workers (#2053).** Inert until dispatch launches on Core (#1681): no
   production path creates a dispatch Core entry yet. Once a worker's run is verified `done`
   and its ticket carries `In Review`, `Input Needed` or `Planned` without `Working` (or the run
@@ -6391,6 +6406,14 @@ boolean (`cenci run`'s default), which is unchanged.
   `cenci open` and `cenci open --dry-run`, and the launch proceeds without it:
   `Warning: <NAME> is listed in sandboxEnv.forward but is unset or empty in this environment; not forwarding it`.
   `cenci audit` lists only what would actually be forwarded, so it stays silent.
+- **`GH_REPO` is not forwarded.** A configured `GH_REPO` is skipped with one
+  stderr line on `cenci open` and `cenci open --dry-run`
+  (`Warning: GH_REPO is listed in sandboxEnv.forward but is never forwarded; ...`),
+  and your shell's `GH_REPO` never reaches the container. The container's `GH_REPO`
+  comes only from `CENCI_RUN_REPO` (set by [`cenci run --repo`](#dispatching-workflows-cenci-run)):
+  both are forwarded per exec with that one value. A `CENCI_RUN_REPO` that is not
+  `<owner>/<name>` exits 1 before any container-runtime call. `cenci audit` lists
+  neither.
 - **Fail-closed config errors.** A malformed list never launches without it.
   `cenci open`, `cenci open --dry-run` and `cenci audit` exit 1 before any
   container-runtime call, with an error naming the config path, for an

@@ -18,10 +18,12 @@ import (
 // CapacityInventory call together. A probe the bound cuts off keeps its slot.
 const CapacityProbeTimeout = 20 * time.Second
 
-// CoreLaunchGrace is how long a confirmed entry with no confirmed run record
-// keeps its slot without a probe: a killed `cenci run` may leave a herdr-core
-// child that has not created the terminal yet. It is a heuristic, and a child
-// slower than this can still create an uncounted terminal.
+// CoreLaunchGrace is how long an entry with no confirmed run record keeps its
+// slot without a probe, once a launch may be under way: a confirmed entry, or a
+// reserved one that is launch-marked and whose launcher is gone. A killed `cenci
+// run` may leave a herdr-core child that has not created the terminal yet. It is
+// a heuristic, and a child slower than this can still create an uncounted
+// terminal.
 const CoreLaunchGrace = 2 * time.Minute
 
 // ReadCapacityInventory is CapacityInventory of the per-user store, the reader
@@ -30,17 +32,29 @@ func ReadCapacityInventory(entries []capacity.Entry) (capacity.SocketInventory, 
 	return New(Dir(), Options{}).CapacityInventory(context.Background(), entries)
 }
 
-// CapacityInventory reads the capacity.CoreSocket inventory for the Core entries
+// ReadCapacityInventoryAt is CapacityInventoryAt of the per-user store.
+func ReadCapacityInventoryAt(socket string, entries []capacity.Entry) (capacity.SocketInventory, error) {
+	return New(Dir(), Options{}).CapacityInventoryAt(context.Background(), socket, entries)
+}
+
+// CapacityInventory is CapacityInventoryAt with the ambient Core.
+func (s *Store) CapacityInventory(ctx context.Context, entries []capacity.Entry) (capacity.SocketInventory, error) {
+	return s.CapacityInventoryAt(ctx, "", entries)
+}
+
+// CapacityInventoryAt reads the capacity.CoreSocket inventory for the Core entries
 // among entries. A row, matched by launch ID, keeps the entry's slot unless it
 // is AllDead (a proven exit); an entry with no row is free:
 //
-//   - a confirmed entry changed less than CoreLaunchGrace ago, with no confirmed
-//     run record, is kept without a probe; otherwise:
+//   - an entry in its launch grace (inLaunchGrace) with no confirmed run record
+//     is kept without a probe; otherwise:
 //   - a run record that is active, starting or unknown gives a live row, and one
-//     that is exited a dead row;
+//     that is exited a dead row; it is read through the endpoint the record
+//     stores, or the ambient Core when it stores none;
 //   - with no record, the entry has no row only when another launch's confirmed
-//     record holds its terminal name, or Core says no terminal has that name;
-//     while a record file cannot be read, or Core does not answer, it is kept.
+//     record holds its terminal name, or the Core at socket (empty: the ambient
+//     one) says no terminal has that name; while a record file cannot be read, or
+//     Core does not answer, it is kept.
 //
 // A store that cannot be listed or trusted is an incomplete inventory, which
 // frees nothing, with its error. An unreadable record that held an entry back
@@ -49,7 +63,7 @@ func ReadCapacityInventory(entries []capacity.Entry) (capacity.SocketInventory, 
 // It takes no lock and creates, rewrites and deletes nothing: records are
 // replaced by rename, so a lock-free read sees the old or the new file, which is
 // what `cenci dispatch status` needs.
-func (s *Store) CapacityInventory(ctx context.Context, entries []capacity.Entry) (capacity.SocketInventory, error) {
+func (s *Store) CapacityInventoryAt(ctx context.Context, socket string, entries []capacity.Entry) (capacity.SocketInventory, error) {
 	inv := capacity.SocketInventory{ReadAt: s.seams.Now()}
 	recs, unreadable, err := s.scanUnlocked()
 	if err != nil {
@@ -63,8 +77,8 @@ func (s *Store) CapacityInventory(ctx context.Context, entries []capacity.Entry)
 			continue
 		}
 		found := withLaunchID(recs, e.LaunchID)
-		if e.State == capacity.StateConfirmed && inv.ReadAt.Sub(e.UpdatedAt) < CoreLaunchGrace &&
-			!slices.ContainsFunc(found, func(nr namedRecord) bool { return nr.rec.Status == StatusConfirmed }) {
+		if !slices.ContainsFunc(found, func(nr namedRecord) bool { return nr.rec.Status == StatusConfirmed }) &&
+			s.inLaunchGrace(e, inv.ReadAt) {
 			inv.Windows = append(inv.Windows, capacity.Window{LaunchID: e.LaunchID})
 			continue
 		}
@@ -76,13 +90,30 @@ func (s *Store) CapacityInventory(ctx context.Context, entries []capacity.Entry)
 			continue
 		case len(unreadable) > 0:
 			keptBy = mapErr(unreadable[0])
-		case nameTakenByAnother(recs, e) || (ctx.Err() == nil && s.seams.Herdr(ctx, e.Window) == herdr.Absent):
+		case nameTakenByAnother(recs, e) || (ctx.Err() == nil && s.probeHerdr(ctx, socket, e.Window) == herdr.Absent):
 			continue
 		}
 		inv.Windows = append(inv.Windows, capacity.Window{LaunchID: e.LaunchID})
 	}
 	inv.Complete = true
 	return inv, keptBy
+}
+
+// inLaunchGrace reports whether a launch of e may still be creating its terminal
+// at now: e changed less than CoreLaunchGrace ago and is confirmed, or is a
+// launch-marked reservation whose launcher is gone. A marked reservation whose
+// launcher lives gets no grace: it may have launched nothing.
+func (s *Store) inLaunchGrace(e capacity.Entry, now time.Time) bool {
+	if now.Sub(e.UpdatedAt) >= CoreLaunchGrace {
+		return false
+	}
+	switch e.State {
+	case capacity.StateConfirmed:
+		return true
+	case capacity.StateReserved:
+		return e.LaunchMarked && capacity.ProcessGone(s.seams.Process, e.LauncherPID, e.LauncherStart)
+	}
+	return false
 }
 
 // scanUnlocked is scanStore without the lock, so it creates nothing at all. An

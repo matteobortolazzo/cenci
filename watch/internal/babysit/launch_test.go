@@ -245,6 +245,8 @@ func TestLaunchPassesRecordedSessionAndDir(t *testing.T) {
 			}
 			assertFlagValue(t, args, "--session", "work")
 			assertFlagValue(t, args, "--dir", "/repo/root")
+			// #2124: every site passes the repository the supervisor was armed for.
+			assertFlagValue(t, args, "--repo", "o/r")
 			if arg, _ := launchArg(calls, tc.workflow); tc.wantArg != "" && arg != tc.wantArg {
 				t.Errorf("launch argument = %q, want %q (the wrong attention site was driven)", arg, tc.wantArg)
 			}
@@ -1189,7 +1191,7 @@ func TestLaunchCIRepairArgumentIsNumericFirst(t *testing.T) {
 	}
 	want := []string{os.Args[0], "run", "ci-repair",
 		"42 PR #42 (" + branch + ") has failing CI checks: lint, test (3.11), e2e #2. Diagnose, fix, test, commit, and push without force-pushing.",
-		"--agent", "codex", "--session", "work", "--dir", "/repo/root", "--unattended"}
+		"--agent", "codex", "--session", "work", "--dir", "/repo/root", "--repo", "o/r", "--unattended"}
 	if !slices.Equal(got, want) {
 		t.Errorf("cenci run argv =\n %q\nwant\n %q", got, want)
 	}
@@ -1197,9 +1199,10 @@ func TestLaunchCIRepairArgumentIsNumericFirst(t *testing.T) {
 
 // #1497: launch() pins every worker it starts as unattended. Called directly,
 // one row per workflow (both babysit-attention sites included), the argv is the
-// exact `cenci run` line ending in `--dir <d> --unattended`; merge-repair keeps
-// its forced `--agent claude --model opus`. The empty-LaunchDir row proves the
-// pin does not ride on the optional `--dir`.
+// exact `cenci run` line ending in `--dir <d> --repo <o/r> --unattended` (#2124:
+// the state's repository, before the pin); merge-repair keeps its forced
+// `--agent claude --model opus`. The empty-LaunchDir row proves neither rides on
+// the optional `--dir`.
 func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 	const (
 		session = "work"
@@ -1208,7 +1211,7 @@ func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 	for _, tc := range []struct {
 		name, workflow, arg, agent, launchDir string
 		enrollment                            string   // dispatch.repos[] entries for o/r; empty means none
-		wantTail                              []string // everything after `run <workflow> <arg>`
+		wantTail                              []string // after `run <workflow> <arg>`, without the --repo pair
 	}{
 		{"babysit-review", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "codex", dir, "",
 			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
@@ -1258,12 +1261,30 @@ func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 			if !found {
 				t.Fatalf("no %s launch recorded: %#v", tc.workflow, calls)
 			}
-			want := append([]string{os.Args[0], "run", tc.workflow, tc.arg}, tc.wantTail...)
+			tail := slices.Insert(slices.Clone(tc.wantTail), len(tc.wantTail)-1, "--repo", "o/r")
+			want := append([]string{os.Args[0], "run", tc.workflow, tc.arg}, tail...)
 			if !slices.Equal(got, want) {
 				t.Errorf("cenci run argv =\n %q\nwant\n %q", got, want)
 			}
 		})
 	}
+}
+
+// #2124: a state that names no repository still passes the flag, so `cenci run`
+// refuses the empty value instead of reading the checkout's origin.
+func TestLaunchPassesAnEmptyRepositoryRatherThanOmittingIt(t *testing.T) {
+	var calls [][]string
+	withCommands(t, nil, &calls)
+	s := State{PR: "42", Agent: "codex", LaunchSession: "work"}
+
+	if err := launch(&s, "babysit-attention", "42 CI retry cap reached", nil); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	args, found := launchCallArgs(calls, "babysit-attention")
+	if !found {
+		t.Fatalf("no launch recorded: %#v", calls)
+	}
+	assertFlagValue(t, args, "--repo", "")
 }
 
 // #1455: `cenci run` exit status 3 (window spawned, post-spawn setup failed)
