@@ -61,7 +61,8 @@ func writeArmTestGhShim(t *testing.T) string {
 // and a fixed TMUX_PANE, CENCI_TMUX_SOCKET and CENCI_LAUNCH_ID so the identity
 // triple every forwarded request carries is deterministic. They come after
 // os.Environ() so an ambient launch (a cenci-launched agent session exports all
-// three) never leaks into a request.
+// three) never leaks into a request. XDG_CONFIG_HOME is an empty directory so a
+// host-mode child never reads the developer's enrollment (#2112).
 func armChildEnv(t *testing.T, ghShimDir string) []string {
 	t.Helper()
 	return append(os.Environ(),
@@ -69,6 +70,7 @@ func armChildEnv(t *testing.T, ghShimDir string) []string {
 		"GH_TOKEN=",
 		"GITHUB_TOKEN=",
 		"GH_CONFIG_DIR="+t.TempDir(),
+		"XDG_CONFIG_HOME="+t.TempDir(),
 		"GH_ENTERPRISE_TOKEN=",
 		"GITHUB_ENTERPRISE_TOKEN=",
 		"GH_HOST=",

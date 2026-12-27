@@ -17,6 +17,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/selfexe"
 )
@@ -734,8 +735,54 @@ func ghJSON(dst any, args ...string) error {
 	}
 	return nil
 }
+
+// PlaceCheckout places checkout in the host enrollment (#2112), read from the
+// config that host babysit commands and the daemon share. Its error names that
+// config, so it must never reach a sandbox.
+func PlaceCheckout(checkout string) (localmode.Placement, error) {
+	path := localPolicyPath()
+	placement, err := localmode.PlaceCheckout(path, checkout)
+	if err != nil {
+		return localmode.Placement{}, fmt.Errorf("host enrollment in config %s: %w", path, err)
+	}
+	return placement, nil
+}
+
+// repository names the repository a babysit command acts on, in GitHub's
+// spelling. Inside a sandbox that is the checkout's own answer, which the host
+// daemon checks. On the host a sandbox can redirect that answer (#2112), so the
+// repository enrolled for the working directory wins, and an unenrolled checkout
+// is refused for a repository enrolled elsewhere.
 func repository() (string, error) {
-	stdout, stderr, err := execGh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+	if os.Getenv("CENCI_SANDBOX") == "1" {
+		return viewRepository()
+	}
+	checkout, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve repository: %w", err)
+	}
+	placement, err := PlaceCheckout(checkout)
+	if err != nil {
+		return "", fmt.Errorf("resolve repository: %w", err)
+	}
+	if placement.Repo != "" {
+		return viewRepository(placement.Repo)
+	}
+	repo, err := viewRepository()
+	if err != nil {
+		return "", err
+	}
+	if dirs := placement.DirsOf(repo); len(dirs) > 0 {
+		return "", fmt.Errorf("resolve repository: %s is enrolled at %s, not at %s; run the command there", repo, strings.Join(dirs, ", "), checkout)
+	}
+	return repo, nil
+}
+
+// viewRepository asks gh for the named repository, or with no name for the one
+// gh picks for the working directory.
+func viewRepository(name ...string) (string, error) {
+	args := append([]string{"repo", "view"}, name...)
+	stdout, stderr, err := execGh(append(args, "--json", "nameWithOwner", "--jq", ".nameWithOwner")...)
 	if err != nil {
 		return "", fmt.Errorf("resolve repository: %s: %w", strings.TrimSpace(stderr), err)
 	}

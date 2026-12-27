@@ -73,7 +73,9 @@ const (
 	// ReasonArmHostRepoNotFound is returned when the host repo cannot be
 	// matched (hostrepo.ErrNoMatch): the verified launch's own container is not
 	// running, has no /workspace mount, or its origin does not name the
-	// request's repo (hostrepo.ResolveContainer). Arm, stop and status verify
+	// request's repo (hostrepo.ResolveContainer), or the host enrollment holds
+	// that checkout to another repository or places the request's repo elsewhere
+	// (#2112). Arm, stop and status verify
 	// the launch through the pane binding (#1135) or an Active refine-run record
 	// (#1835, #1682), where a record whose own repo is not the requested one is
 	// refused with it too, before any inspect.
@@ -87,7 +89,9 @@ const (
 	// ReasonArmHostRepoProbeFailed is returned when the host-repo resolution
 	// fails for any reason other than ErrNoMatch/ErrAmbiguous (a failed or
 	// unparsable container-runtime inspect, wrapped ErrMalformedInspect
-	// included) -- fail closed, never guessed (#1095 Decisions).
+	// included, or a host config that cannot be read or parsed, or that enrolls
+	// two repositories at the checkout, #2112) -- fail closed, never guessed
+	// (#1095 Decisions).
 	ReasonArmHostRepoProbeFailed = "host repo resolution failed"
 	// ReasonArmResolutionTimedOut is returned when the pane or host-repo
 	// resolution work does not complete inside hostArmSpawn's own bounded

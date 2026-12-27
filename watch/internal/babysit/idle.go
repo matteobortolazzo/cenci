@@ -21,7 +21,7 @@ func RequireIdle(pr string) error {
 	}
 	repo, err := repository()
 	if err != nil {
-		return errors.New("cannot verify the host repository for --require-idle")
+		return fmt.Errorf("cannot verify the host repository for --require-idle: %w", err)
 	}
 	pr = strings.TrimPrefix(pr, "#")
 	name, n, err := supervisionKey(repo, pr)

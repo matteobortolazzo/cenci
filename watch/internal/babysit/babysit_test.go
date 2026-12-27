@@ -5652,6 +5652,437 @@ func TestTickConflictLaunchFailureRecordsWorkflowLaunchFailedAndRetries(t *testi
 	}
 }
 
+// -- #2112: host commands are held to the enrolled repository ----------------
+
+// hostRun is one host babysit command over a seeded o/r fixture. stateRoot is
+// every file the command may read or write; acted asserts it worked on o/r.
+type hostRun struct {
+	run       func() error
+	stateRoot string
+	acted     func(t *testing.T, stdout string)
+	untouched func(t *testing.T)
+}
+
+// hostVerb seeds the fixture for one host command.
+type hostVerb struct {
+	name string
+	seed func(t *testing.T) hostRun
+}
+
+// envRun is the hostRun of a verb over a resetEnv: nothing may be started.
+func envRun(e *resetEnv, run func() error, acted func(t *testing.T, stdout string)) hostRun {
+	return hostRun{run: run, stateRoot: e.dir, acted: acted, untouched: func(t *testing.T) {
+		t.Helper()
+		e.requireNoStart(t)
+	}}
+}
+
+func resolveRun(t *testing.T, s State, key string, acted func(t *testing.T, s State)) hostRun {
+	t.Helper()
+	e := newResolveEnv(t)
+	writeStateFile(t, e.path, s)
+	return envRun(e, func() error { return Resolve("42", key, e.dir, nil) }, func(t *testing.T, _ string) {
+		t.Helper()
+		acted(t, mustReadState(t, e.path))
+	})
+}
+
+func hostVerbs() []hostVerb {
+	head := strings.Repeat("a", 40)
+	return []hostVerb{
+		{"arm", func(t *testing.T) hostRun {
+			e := newArmEnv(t)
+			var res ArmResult
+			return hostRun{
+				run:       func() (err error) { res, err = e.arm(); return err },
+				stateRoot: e.dir,
+				acted: func(t *testing.T, _ string) {
+					t.Helper()
+					if res.Repo != "o/r" || res.Outcome != OutcomeConfirmed {
+						t.Errorf("Arm = %+v, want a confirmed arm of o/r", res)
+					}
+					e.requireRecord(supConfirmed, 1)
+				},
+				untouched: func(t *testing.T) {
+					t.Helper()
+					if n := e.started.Load(); n != 0 {
+						t.Errorf("supervisor starts = %d, want 0", n)
+					}
+				},
+			}
+		}},
+		{"status", func(t *testing.T) hostRun {
+			e := newResetEnv(t)
+			writeStateFile(t, e.path, State{SchemaVersion: stateSchemaVersion, PR: "42", Repo: "o/r", Status: "running"})
+			return envRun(e, func() error { return StatusWith("42", e.dir, true) }, func(t *testing.T, stdout string) {
+				t.Helper()
+				if !strings.Contains(stdout, `"o/r"`) {
+					t.Errorf("status = %q, want the o/r state", stdout)
+				}
+			})
+		}},
+		{"status --require-idle", func(t *testing.T) hostRun {
+			e := newArmEnv(t)
+			root := os.Getenv("XDG_STATE_HOME")
+			return hostRun{
+				run:       func() error { return RequireIdle("42") },
+				stateRoot: root,
+				acted: func(t *testing.T, stdout string) {
+					t.Helper()
+					if !strings.Contains(stdout, `"repo":"o/r"`) {
+						t.Errorf("status = %q, want o/r", stdout)
+					}
+				},
+				untouched: func(t *testing.T) {
+					t.Helper()
+					if n := e.started.Load(); n != 0 {
+						t.Errorf("supervisor starts = %d, want 0", n)
+					}
+				},
+			}
+		}},
+		{"stop", func(t *testing.T) hostRun {
+			e := newResetEnv(t)
+			owner := startOwnedFixture(t, false)
+			writeStateFile(t, e.path, State{SchemaVersion: stateSchemaVersion, PR: "42", Repo: "o/r", Status: "running", PID: owner.pid})
+			h := envRun(e, func() error { return Stop("42", e.dir) }, func(t *testing.T, _ string) {
+				t.Helper()
+				if got := mustReadState(t, e.path); got.Status != "stopped" || owner.alive() {
+					t.Errorf("status = %q, supervisor alive = %v; want stopped", got.Status, owner.alive())
+				}
+			})
+			h.untouched = func(t *testing.T) {
+				t.Helper()
+				if !owner.alive() {
+					t.Error("the o/r supervisor was signalled")
+				}
+				e.requireNoStart(t)
+			}
+			return h
+		}},
+		{"reset", func(t *testing.T) hostRun {
+			e := newResetEnv(t)
+			writeStateFile(t, e.path, pausedState())
+			return envRun(e, func() error { return ResetTo("42", e.dir, ResetTarget{}, nil) }, func(t *testing.T, _ string) {
+				t.Helper()
+				if got := mustReadState(t, e.path); got.FixAttempts != 0 || len(e.started) != 1 {
+					t.Errorf("fix attempts = %d, starts = %d; want a reset and one re-arm", got.FixAttempts, len(e.started))
+				}
+			})
+		}},
+		{"resolve discussion", func(t *testing.T) hostRun {
+			return resolveRun(t, resolveState(0), "discussion:11", func(t *testing.T, s State) {
+				t.Helper()
+				if slices.Contains(s.PendingKeys, "discussion:11") {
+					t.Errorf("pending = %v, want discussion:11 resolved", s.PendingKeys)
+				}
+			})
+		}},
+		{"resolve head", func(t *testing.T) hostRun {
+			s := resolveState(0)
+			s.HeadMoveHold = &headMoveHold{HeadSHA: head, Nonce: testReviewNonce, RaisedAt: testLaunchAt}
+			return resolveRun(t, s, "head:"+head, func(t *testing.T, s State) {
+				t.Helper()
+				if s.HeadMoveHold != nil {
+					t.Errorf("head-move hold = %+v, want cleared", s.HeadMoveHold)
+				}
+			})
+		}},
+		{"resolve actor-held comment", func(t *testing.T) hostRun {
+			s := resolveState(0)
+			s.ActorHeldKeys = map[string]string{"comment:2": defaultAutomationLogin}
+			return resolveRun(t, s, "comment:2", func(t *testing.T, s State) {
+				t.Helper()
+				if _, ok := s.ActorAttestations["comment:2"]; !ok {
+					t.Errorf("attestations = %v, want comment:2 attested", s.ActorAttestations)
+				}
+			})
+		}},
+		{"wake", func(t *testing.T) hostRun {
+			e := newResetEnv(t)
+			original := processOwned
+			processOwned = func(pid int, _ string) bool { return pid == 4242 }
+			t.Cleanup(func() { processOwned = original })
+			writeStateFile(t, e.path, State{SchemaVersion: stateSchemaVersion, PR: "42", Repo: "o/r", Status: "running", PID: 4242, WakeSupport: true})
+			return envRun(e, func() error { return Wake("42", e.dir) }, func(t *testing.T, _ string) {
+				t.Helper()
+				if _, err := os.Stat(wakeMarkerPath(e.path)); err != nil {
+					t.Errorf("wake marker: %v", err)
+				}
+			})
+		}},
+	}
+}
+
+var bareRepoView = []string{"repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"}
+
+// namedRepoView is the lookup that names the enrolled spelling "O/R".
+var namedRepoView = []string{"repo", "view", "O/R", "--json", "nameWithOwner", "--jq", ".nameWithOwner"}
+
+// gitHubSays answers the two repository lookups (bare for the checkout's own,
+// "o/r" for the named one), records every gh call and passes the rest to the
+// fixture's fake. Call it after the fixture installed execGh.
+func gitHubSays(t *testing.T, bare string) *[][]string {
+	t.Helper()
+	next := execGh
+	calls := &[][]string{}
+	execGh = func(args ...string) (string, string, error) {
+		*calls = append(*calls, slices.Clone(args))
+		switch {
+		case slices.Equal(args, bareRepoView):
+			return bare + "\n", "", nil
+		case slices.Equal(args, namedRepoView):
+			return "o/r\n", "", nil
+		}
+		return next(args...)
+	}
+	t.Cleanup(func() { execGh = next })
+	return calls
+}
+
+func repoViews(calls [][]string) [][]string {
+	var out [][]string
+	for _, c := range calls {
+		if len(c) > 0 && c[0] == "repo" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func requireRepoViews(t *testing.T, calls [][]string, want []string) {
+	t.Helper()
+	if got := repoViews(calls); !reflect.DeepEqual(got, [][]string{want}) {
+		t.Errorf("repository lookups = %q, want exactly %q", got, want)
+	}
+}
+
+// realTempDir is a temp directory with no symlink in its path.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// chdirWorktree makes a linked-worktree style directory under dir the working one.
+func chdirWorktree(t *testing.T, dir string) {
+	t.Helper()
+	worktree := filepath.Join(dir, ".worktrees", "slug")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(worktree)
+}
+
+func enrollment(repo, dir string) string {
+	return fmt.Sprintf(`{"repo":%q,"dir":%q}`, repo, dir)
+}
+
+// stateSnapshot is snapshotTree, reading a root nothing has created yet (an
+// unarmed `arm`) as empty.
+func stateSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
+		return map[string]string{}
+	}
+	return snapshotTree(t, root)
+}
+
+// refuse runs h and requires an error containing every want, with no state
+// write, signal or start.
+func (h hostRun) refuse(t *testing.T, wants ...string) {
+	t.Helper()
+	before := stateSnapshot(t, h.stateRoot)
+	done := captureStdout(t)
+	err := h.run()
+	out := done()
+	if err == nil {
+		t.Fatalf("err = nil (stdout %q), want a refusal", out)
+	}
+	for _, want := range wants {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to contain %q", err, want)
+		}
+	}
+	if out != "" {
+		t.Errorf("stdout = %q, want none", out)
+	}
+	if after := stateSnapshot(t, h.stateRoot); !maps.Equal(before, after) {
+		t.Errorf("state changed: before %q, after %q", before, after)
+	}
+	h.untouched(t)
+}
+
+func (h hostRun) succeed(t *testing.T) {
+	t.Helper()
+	done := captureStdout(t)
+	err := h.run()
+	out := done()
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	h.acted(t, out)
+}
+
+func TestHostCommandsInAnEnrolledCheckoutUseTheEnrolledRepository(t *testing.T) {
+	for _, verb := range hostVerbs() {
+		t.Run(verb.name, func(t *testing.T) {
+			h := verb.seed(t)
+			dir := realTempDir(t)
+			withEnrollment(t, enrollment("O/R", dir))
+			chdirWorktree(t, dir)
+			calls := gitHubSays(t, "x/other")
+
+			h.succeed(t)
+
+			// GitHub's answer, not the enrolled "O/R", names the state files.
+			requireRepoViews(t, *calls, namedRepoView)
+		})
+	}
+}
+
+// blockState replaces the state root with a regular file, so that reading or
+// listing any state fails with an error of its own.
+func (h hostRun) blockState(t *testing.T) {
+	t.Helper()
+	if err := os.RemoveAll(h.stateRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.stateRoot, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The refusal writes no state (seeded) and does not fail on a state read
+// (blocked: a read whose error is returned would surface first). A read whose
+// error is ignored, as in wake, is not caught.
+func TestHostCommandsInAnUnenrolledCheckoutRefuseARepositoryEnrolledElsewhere(t *testing.T) {
+	for _, verb := range hostVerbs() {
+		for state, blocked := range map[string]bool{"seeded state": false, "blocked state": true} {
+			t.Run(verb.name+"/"+state, func(t *testing.T) {
+				h := verb.seed(t)
+				enrolled := realTempDir(t)
+				withEnrollment(t, enrollment("O/R", enrolled))
+				t.Chdir(realTempDir(t))
+				calls := gitHubSays(t, "o/r")
+				if blocked {
+					h.blockState(t)
+				}
+
+				h.refuse(t, "o/r", enrolled, "run the command there")
+
+				requireRepoViews(t, *calls, bareRepoView)
+			})
+		}
+	}
+}
+
+func TestHostCommandsInAnUnenrolledCheckoutActOnAnUnenrolledRepository(t *testing.T) {
+	for _, verb := range hostVerbs() {
+		t.Run(verb.name, func(t *testing.T) {
+			h := verb.seed(t)
+			withEnrollment(t, enrollment("x/other", realTempDir(t)))
+			t.Chdir(realTempDir(t))
+			calls := gitHubSays(t, "o/r")
+
+			h.succeed(t)
+
+			requireRepoViews(t, *calls, bareRepoView)
+		})
+	}
+}
+
+// withUnreadableEnrollment makes the host config a directory: it exists and
+// cannot be read.
+func withUnreadableEnrollment(t *testing.T) {
+	t.Helper()
+	path := t.TempDir()
+	original := localPolicyPath
+	localPolicyPath = func() string { return path }
+	t.Cleanup(func() { localPolicyPath = original })
+}
+
+func TestHostCommandsFailOnAnUnusableEnrollmentBeforeAnyGhCall(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		enroll func(t *testing.T, dir string)
+		wants  []string
+	}{
+		{"unparseable config", func(t *testing.T, _ string) { withEnrollment(t, `{`) }, []string{"not valid JSON"}},
+		{"config that cannot be read", func(t *testing.T, _ string) { withUnreadableEnrollment(t) }, []string{"host enrollment in config"}},
+		{"relative dir", func(t *testing.T, _ string) { withEnrollment(t, `{"repo":"o/r","dir":"rel"}`) }, []string{"dir"}},
+		{"two repositories at one directory", func(t *testing.T, dir string) {
+			withEnrollment(t, enrollment("o/r", dir)+","+enrollment("x/other", dir))
+		}, []string{"o/r", "x/other"}},
+	} {
+		for _, verb := range hostVerbs() {
+			t.Run(tc.name+"/"+verb.name, func(t *testing.T) {
+				h := verb.seed(t)
+				dir := realTempDir(t)
+				tc.enroll(t, dir)
+				chdirWorktree(t, dir)
+				calls := gitHubSays(t, "o/r")
+
+				h.refuse(t, append(tc.wants, localPolicyPath())...)
+
+				if len(*calls) != 0 {
+					t.Errorf("gh calls = %q, want none", *calls)
+				}
+			})
+		}
+	}
+}
+
+// A sandbox has no host enrollment to read: it asks gh in the checkout and
+// forwards, and the daemon applies the rule.
+func TestASandboxReadsNoHostEnrollment(t *testing.T) {
+	var stopped, asked string
+	socket := startControlReceiver(t,
+		func(req ipc.BabysitStopRequest) ipc.BabysitStopResponse {
+			stopped = req.Repo
+			return ipc.BabysitStopResponse{}
+		},
+		func(req ipc.BabysitStatusRequest) ipc.BabysitStatusResponse {
+			asked = req.Repo
+			return ipc.BabysitStatusResponse{}
+		})
+	for name, run := range map[string]func() error{
+		"arm": func() error {
+			_, err := Arm(Options{PR: "42", Agent: "claude", Interval: time.Minute})
+			return err
+		},
+		"status": func() error { return StatusWith("42", "", true) },
+		"stop":   func() error { return Stop("42", "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			stopped, asked = "", ""
+			sandboxControlFixture(t, socket)
+			original := localPolicyPath
+			reads := 0
+			localPolicyPath = func() string { reads++; return original() }
+			t.Cleanup(func() { localPolicyPath = original })
+			calls := gitHubSays(t, "o/r")
+			done := captureStdout(t)
+
+			// The receiver has no arm handler and answers no result: only what
+			// happens before the forward is asserted.
+			_ = run()
+			done()
+
+			if reads != 0 {
+				t.Errorf("host enrollment reads = %d, want 0", reads)
+			}
+			requireRepoViews(t, *calls, bareRepoView)
+			if name == "stop" && stopped != "o/r" || name == "status" && asked != "o/r" {
+				t.Errorf("forwarded stop = %q, status = %q; want o/r", stopped, asked)
+			}
+		})
+	}
+}
+
 // -- #1390: host `Stop` output pin (P34) ------------------------------------
 
 // hostStopFixture isolates a host-side `Stop`/`Status` call: CENCI_SANDBOX
