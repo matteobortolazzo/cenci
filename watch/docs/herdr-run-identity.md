@@ -200,7 +200,7 @@ the address for reuse is not detected. Dispatch adds these bounds:
 
 - A `done` row can be up to 60s old when read (daemon resync plus a queued start check), and
   the fresh snapshot read does not remove that. So dispatch calls `StopIdle`: the final Core
-  read must also report `status.state` `done` or `idle` with no working or blocked record,
+  read must also report `status.state` `done` or `idle` with no record in any other state,
   and **a terminal that resumed is not killed**. The program writes that report, so it can
   only refuse a kill. `cenci runs stop` does not check it, and neither does the slot handoff,
   which can still free the slot of a worker that resumed.

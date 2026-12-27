@@ -1371,6 +1371,7 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
 
     ```
     capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise see the logged cause
+    capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop <handle>`
     capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise `cenci sandbox reap-orphans`
     ```
 

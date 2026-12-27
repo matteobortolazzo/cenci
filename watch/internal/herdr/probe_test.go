@@ -339,6 +339,10 @@ func TestInspect_OnlyADoneOrIdleReportIsIdle(t *testing.T) {
 		`"status":{"state":"working"}`:                                  false,
 		`"status":{"state":"blocked"}`:                                  false,
 		`"status":null`:                                                 false,
+		`"title":"no status"`:                                           false,
+		`"status":"done"`:                                               false,
+		`"status":{"state":"bogus"}`:                                    false,
+		`"status":{"state":"done"},"records":{"a":{"state":"bogus"}}`:   false,
 		`"status":{"state":"done"},"records":{"a":{"state":"working"}}`: false,
 		`"status":{"state":"done"},"records":"unreadable"`:              false,
 	} {

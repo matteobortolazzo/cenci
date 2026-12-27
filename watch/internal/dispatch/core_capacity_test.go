@@ -32,6 +32,7 @@ const (
 	corePid      = 5150
 
 	notFinishedReason = "capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise see the logged cause"
+	resumedReason     = "capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop %s`"
 	notGoneReason     = "capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise `cenci sandbox reap-orphans`"
 	heldLog           = "dispatch: #42 held for the earlier worker's terminal: "
 )
@@ -386,7 +387,7 @@ func TestCoreClose_ATerminalTypedIntoBeforeTheCloseIsNotStopped(t *testing.T) {
 	if len(r.kills) != 0 {
 		t.Errorf("kills = %v, want none", r.kills)
 	}
-	r.assertHeld(log, fmt.Sprintf(notFinishedReason, handle))
+	r.assertHeld(log, fmt.Sprintf(resumedReason, handle))
 }
 
 // freshIssue answers the pre-launch re-read with the collected ticket and every
@@ -454,7 +455,11 @@ func TestCoreClose_NothingIsStoppedWhenAnyConditionFails(t *testing.T) {
 			if len(r.kills) != 0 {
 				t.Errorf("kills = %v, want none", r.kills)
 			}
-			r.assertHeld(log, fmt.Sprintf(notFinishedReason, handle))
+			want := notFinishedReason
+			if name == "not done" || name == "a working terminal" || name == "a blocked terminal" {
+				want = resumedReason
+			}
+			r.assertHeld(log, fmt.Sprintf(want, handle))
 			if !strings.Contains(log, heldLog) {
 				t.Errorf("log lacks the failed condition:\n%s", log)
 			}

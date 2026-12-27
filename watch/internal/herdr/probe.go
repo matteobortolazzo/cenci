@@ -132,7 +132,7 @@ type Terminal struct {
 	// State is Core's terminal state; only "live" can verify.
 	State string
 	// Status is the program's reported state ("" for none) and HelperBusy says a
-	// helper reports working or blocked. The program writes both, so they are
+	// helper reports anything but done or idle. The program writes both, so they are
 	// never evidence of identity: they are read only to refuse a stop (Idle).
 	Status     string
 	HelperBusy bool
@@ -254,7 +254,7 @@ func inspect(ctx context.Context, socket, target string, timeout time.Duration) 
 	var helpers map[string]struct{ State string }
 	term.HelperBusy = len(reply.Records) > 0 && json.Unmarshal(reply.Records, &helpers) != nil
 	for _, h := range helpers {
-		term.HelperBusy = term.HelperBusy || h.State == "working" || h.State == "blocked"
+		term.HelperBusy = term.HelperBusy || h.State != "done" && h.State != "idle"
 	}
 	return term, Present
 }

@@ -31,6 +31,7 @@ import (
 // Hold reasons. They name the run handle, never a path, launch ID or generation.
 const (
 	reasonCoreNotProvenFinishedFmt = "capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise see the logged cause"
+	reasonCoreResumedFmt           = "capacity held: the earlier worker resumed and is working, or does not report done; held until that run finishes; see `cenci runs ls`, and only to end it on purpose, `cenci runs stop %s`"
 	reasonCoreNotProvenGoneFmt     = "capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop %s`, otherwise `cenci sandbox reap-orphans`"
 )
 
@@ -300,7 +301,8 @@ func (a *admitter) closeMark(d Decision, mark capacity.Handoff, stopped *bool) s
 	case row.HerdrTerminal != entry.Result.Record.Address:
 		return hold("the daemon's row is at another terminal")
 	case row.Status != "done":
-		return hold("the terminal's status is " + row.Status)
+		hold("the terminal's status is " + row.Status)
+		return fmt.Sprintf(reasonCoreResumedFmt, mark.RunHandle)
 	}
 
 	stopCtx, cancelStop := context.WithDeadline(context.Background(), readAt.Add(coreStopBudget))
@@ -310,7 +312,11 @@ func (a *admitter) closeMark(d Decision, mark capacity.Handoff, stopped *bool) s
 		return hold("the stop of the earlier worker's terminal did not complete: " + err.Error())
 	}
 	if res.Outcome != refinerun.OutcomeStopped {
-		return hold("the stop of the earlier worker's terminal did not complete: " + res.Reason)
+		why := hold("the stop of the earlier worker's terminal did not complete: " + res.Reason)
+		if res.Reason == refinerun.ReasonStopNotIdle {
+			return fmt.Sprintf(reasonCoreResumedFmt, mark.RunHandle)
+		}
+		return why
 	}
 	*stopped = true
 	logf(a.out, "dispatch: #%d stopped the earlier worker's finished terminal\n", d.Ticket.Number)
