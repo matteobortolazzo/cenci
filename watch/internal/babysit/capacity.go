@@ -208,9 +208,11 @@ func unreadableLedger(ledger ledgerHandle, err error) string {
 // failed, or dropped a row, is incomplete: it proves nothing and its entries are
 // kept. The notes say which socket could not be read and why. The ledger's Herdr
 // Core entries are judged by their run evidence, under capacity.CoreSocket,
-// stamped with the time before the Peek that returned them, and read through the
-// endpoint recorded at arm time. A Core-armed supervisor with none reads no
-// evidence, so it never asks the ambient Core and every Core entry is kept.
+// stamped with the time before the Peek that returned them. An entry is read
+// through its run record's endpoint, or with no record through the one the entry
+// names, and only an entry naming none through the endpoint recorded at arm time.
+// A Core-armed supervisor with none reads no evidence, so it never asks the
+// ambient Core and every Core entry is kept.
 func readCapacityInventory(ledger ledgerHandle, s *State) (capacity.Inventory, []string) {
 	var sockets []string
 	if s.LaunchSession != "" {
@@ -408,9 +410,10 @@ func launchDirectory(s *State) (dir string, err error) {
 
 // workerIdentity fills req with where the repair worker will be found. A tmux one
 // is the window `cenci run` names, which this supervisor may adopt from a killed
-// predecessor. A Core one (#2046) is its repository-scoped terminal name and a
-// launch ID minted here, which `cenci run --reservation` launches under; it is
-// never adopted, and a repair takes no daily quota unit.
+// predecessor. A Core one (#2046) is its repository-scoped terminal name, a
+// launch ID minted here, which `cenci run --reservation` launches under, and the
+// recorded endpoint its terminal will be on (#2130); it is never adopted, and a
+// repair takes no daily quota unit.
 func workerIdentity(s *State, req *capacity.Request) error {
 	if !coreArmed(s) {
 		socket, dir, err := launchIdentity(s)
@@ -430,6 +433,10 @@ func workerIdentity(s *State, req *capacity.Request) error {
 	}
 	req.Socket, req.Dir, req.LaunchID = capacity.CoreSocket, dir, id
 	req.Window = refinerun.Key{Repo: s.Repo, Issue: req.Ticket, Workflow: string(req.Kind)}.TerminalName()
+	// filepath.Clean("") is ".", which the ledger refuses.
+	if s.LaunchEndpoint != "" {
+		req.CoreEndpoint = filepath.Clean(s.LaunchEndpoint)
+	}
 	return nil
 }
 

@@ -1307,7 +1307,7 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   review-stage stop) keeps its slot, and its `worker already reserved` entry refuses the
   resume of an answered `Input Needed` ticket, until a human closes the window. A pass
   releases that tmux entry, never the window: nothing is closed or killed, `windowcleanup.go`
-  stays the only closer, and the release leaves the ledger at schema 3. `releaseFinishedWorkers`
+  stays the only closer, and the release leaves the ledger at schema 4. `releaseFinishedWorkers`
   (`capacity.go`) runs at two call sites, both outside a dry run: in `applyDispatch`'s
   non-dry-run branch after `settleOwnReservations` and before `admitDecisions`, and in
   `RunReconcileOnce` after `ReadSnapshot`, past the held-state check (a held reconcile state
@@ -1387,9 +1387,11 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
     sandbox launch kill then fails holds with the "not proven finished" reason.
   - **Mark drop.** A mark is dropped once its run is proven gone: `Inspect` says `exited`, or,
     only when no record holds the handle, the no-record rule finds no run behind the terminal
-    name. This runs in **Reconcile housekeeping** above and before a launch, and logs
+    name. A mark with no record is judged by the Core the mark names (`coreEndpoint`, copied from
+    its entry, #2130), or the reader's own when it names none. This runs in **Reconcile
+    housekeeping** above and before a launch, and logs
     `<prefix>: capacity: dropped the handoff mark of "<owner/repo>#<n>"; its run is gone`. Every
-    other answer keeps the mark.
+    other answer keeps the mark. No log line holds the endpoint.
   - Dispatch never closes a run with no entry and no mark (a person's `cenci run`, a babysit
     worker). `cenci close` stops finished runs on request
     ([rules](herdr-run-identity.md)); it writes no ledger entry or mark, so a mark whose run
@@ -1417,7 +1419,8 @@ dispatch launch is on tmux and none of the Core options is added. A dry run
 previews the tmux command either way.
 
 With it on, the entry is admitted under `herdr-core` with the run's
-repository-scoped terminal name and a launch ID minted before `Admit`. The launch
+repository-scoped terminal name, a launch ID minted before `Admit` and the Core endpoint
+dispatch resolves, cleaned, as `coreEndpoint` (empty when it does not resolve). The launch
 goes through `run.RunResult` with that reservation, the enrolled repository and no
 caller app space, and Core's own output is discarded. The launch mark is always
 written, quota or not. The result comes from what a run-store wrapper saw, never
