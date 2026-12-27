@@ -1372,7 +1372,8 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
     the last admission and before the decision table is logged, `admitDecisions` runs
     `recheckBeforeLaunch` once over the decisions; a ticket it rewrites keeps one decision line,
     launches nothing, gets no label edit and returns its slot and unmarked quota unit. A pass
-    that tries no stop reads each issue once.
+    that tries no stop does not run it again, so each issue gets one pre-launch re-read; a marked
+    ticket held before its stop has also had the close's own issue read, so it is read twice.
   - **Holds.** Anything else releases the permit (slot and unmarked quota unit), edits no label
     and skips the ticket with one of these reasons:
 

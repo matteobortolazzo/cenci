@@ -2144,7 +2144,11 @@ func TestRemoteHerdrDispatchReservationForAnotherRunLaunchesNothing(t *testing.T
 				e.Ticket = 42
 				return e
 			}()},
-			{"another repository", "implement", "42", rcReservedEntry(kind, "acme/other", 42, "implement")},
+			{"another repository", "implement", "42", func() capacity.Entry {
+				e := rcReservedEntry(kind, "acme/widgets", 42, "implement")
+				e.Repo = "acme/other"
+				return e
+			}()},
 		} {
 			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
 				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)

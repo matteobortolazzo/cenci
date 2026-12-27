@@ -73,7 +73,9 @@ var testBinaryPath = os.Args[0]
 // #2122: before anything else, the helper branches included, the binary drops
 // the caller's Core terminal and session variables, pins HC_SOCKET to a missing
 // socket and makes the launch seam fail, so a test that forgets stubRunFn
-// launches nothing.
+// launches nothing. It also pins CENCI_SOCKET_DIR to the hermetic state directory
+// (not in the helper processes, the chain reconcile helper included, which take
+// their parent's), so no pass reads a running daemon's snapshot.
 func TestMain(m *testing.M) {
 	for _, name := range clearedCoreEnv {
 		if err := os.Unsetenv(name); err != nil {
@@ -147,6 +149,12 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "setting XDG_STATE_HOME: %v\n", err)
 		os.Exit(1)
 	}
+	if os.Getenv(chainReconcileConfigEnv) == "" {
+		if err := os.Setenv("CENCI_SOCKET_DIR", stateDir); err != nil {
+			fmt.Fprintf(os.Stderr, "setting CENCI_SOCKET_DIR: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	capacityLedgerFn = func() capacityLedger {
 		return capacity.NewLedger(filepath.Join(stateDir, "ledger"), capacity.Options{})
 	}
@@ -200,6 +208,9 @@ func TestMain_IsolatesTheCallersHerdrCore(t *testing.T) {
 		if _, err := os.Lstat(endpoint); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("Core endpoint %q exists or cannot be checked (%v), want a missing path", endpoint, err)
 		}
+		if dir := os.Getenv("CENCI_SOCKET_DIR"); dir == "" || dir == "ambient" {
+			t.Errorf("CENCI_SOCKET_DIR = %q, want the test binary's own directory", dir)
+		}
 		for _, name := range clearedCoreEnv {
 			if v, set := os.LookupEnv(name); set {
 				t.Errorf("%s = %q, want it unset", name, v)
@@ -212,7 +223,7 @@ func TestMain_IsolatesTheCallersHerdrCore(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(testBinaryPath, "-test.run=^TestMain_IsolatesTheCallersHerdrCore$", "-test.v")
-	cmd.Env = append(os.Environ(), coreEnvChildEnv+"=1", "HC_SOCKET="+live)
+	cmd.Env = append(os.Environ(), coreEnvChildEnv+"=1", "HC_SOCKET="+live, "CENCI_SOCKET_DIR=ambient")
 	for _, name := range clearedCoreEnv {
 		cmd.Env = append(cmd.Env, name+"=ambient")
 	}

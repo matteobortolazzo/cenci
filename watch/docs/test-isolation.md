@@ -72,10 +72,11 @@ controls to verify the fixture stays stable.
 
 **Context**: A `go test` run from a Herdr terminal inherits that terminal's Core variables, and a dispatch test that forgets its launch stub, or runs the real launcher, would start a real worker.
 
-**Rule**: `internal/dispatch` holds all four of these; keep them when adding tests.
+**Rule**: `internal/dispatch` holds all five of these; keep them when adding tests.
 
 - **Cleared variables.** `TestMain` unsets `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SESSION`, `CENCI_HERDR_TERMINAL` and `CENCI_HERDR_SCOPE` before both helper-process branches.
 - **A missing Core socket.** At the same point it pins `HC_SOCKET` to a missing absolute path. Clearing it is not enough: with `HC_SOCKET` and `HC_SESSION` both unset, `herdr.Endpoint` falls back to the real `default` session.
+- **A private daemon socket directory.** `TestMain` pins `CENCI_SOCKET_DIR` to its temporary state directory after the helper branches, so a pass never reads a running daemon's snapshot. The re-executed chain reconcile helper keeps its parent's directory, which holds the fake daemon.
 - **A failing launch default.** `runFn` returns an error naming `stubRunFn`, so a test that installs no stub creates no window.
 - **A restricted `PATH`.** A test that runs the real launcher outside a dry run uses a no-op `EnsureDaemon` and a `PATH` on which `tmux`, `herdr-core`, `docker`, `podman`, `claude`, `codex` and `cenci` resolve to a fake or not at all: `emptyPATH` (`spawnThroughRealRun`), or `restrictPATHToFakes` plus `requireNoLauncherTool` when the test still needs a fake `gh`.
 
