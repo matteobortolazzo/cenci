@@ -342,7 +342,9 @@ takes no lock. A run is read through the Core its record stores
 ([which Core is read](herdr-run-identity.md#which-core-a-run-is-read-from)); an entry with no
 record is read through the Core the entry names in `coreEndpoint`, which a repair sets from the
 supervisor's recorded endpoint, and only an entry that names none is asked of the reader's own
-Core. Either probe (`herdr-core get`) can start Core, from `cenci dispatch status` too.
+Core. The exception: a confirmed record of another launch in the same repository with the
+same terminal name and an empty `socket` frees the slot without a probe. Either probe
+(`herdr-core get`) can start Core, from `cenci dispatch status` too.
 
 A refused repair is a **capacity wait**. The supervisor prints `PR #<pr>: <reason>; <kind>
 waits for capacity, no window opened` (the reason is `concurrency cap reached` when the host

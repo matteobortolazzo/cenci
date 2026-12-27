@@ -115,10 +115,15 @@ the endpoint recorded at arm time for a Core-armed supervisor (with none it read
 evidence and keeps every Core entry).
 
 - A record's `socket` wins: the entry's `coreEndpoint` is used only when there is no record.
+- One case asks no Core: a confirmed record of another launch in the same repository holds
+  the entry's terminal name and its `socket` is empty. The slot is then freed without a
+  probe, even when the entry names a Core.
 - It is host state, like `socket`: never printed, logged or put in an error.
 - `cenci run --reservation` refuses, before anything is spawned, an entry that names
   another Core than the launch would use, and any entry that names one when the launch
-  endpoint does not resolve. So the stored name is where the terminal really is.
+  endpoint does not resolve. So the stored name is where the terminal really is. That
+  refusal makes no `herdr-core` call when `HC_TERMINAL_ID` is empty; when it is set, the
+  read-only app-space lookup of the caller's terminal still runs first.
 - A read can contact, and so start, a Core other than the reader's own. One that does not
   answer keeps the slot and uses part of the read's 20-second bound, and entries the read
   does not reach keep theirs.

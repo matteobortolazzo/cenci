@@ -2891,8 +2891,10 @@ fan-out, not by this cap.
   finished-worker release below never frees a Core entry; the handoff below does. Reading the
   run evidence takes no lock. A run is read through the Core its record stores; an entry with
   no record is read through the Core its `coreEndpoint` names, and only one that names none
-  is asked of the reader's own Core. Either probe (`herdr-core get`) can start Core, another
-  than the reader's included, from `cenci dispatch status` too.
+  is asked of the reader's own Core. The exception: a confirmed record of another launch in
+  the same repository with the same terminal name and an empty `socket` frees the slot
+  without a probe. Either probe (`herdr-core get`) can start Core, another than the reader's
+  included, from `cenci dispatch status` too.
 - **Finished Herdr Core workers (#2053).** Inert until dispatch launches on Core (#1681): no
   production path creates a dispatch Core entry yet. Once a worker's run is verified `done`
   and its ticket carries `In Review`, `Input Needed` or `Planned` without `Working` (or the run

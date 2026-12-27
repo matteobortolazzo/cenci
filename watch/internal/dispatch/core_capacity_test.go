@@ -990,7 +990,7 @@ func removeRecords(t *testing.T, r *coreRig) {
 // reader's own, and no log line holds that endpoint. The recovery line of a kept
 // mark says which Core to ask only when the mark names one.
 func TestCoreReconcile_AMarkWithNoRecordIsJudgedByTheCoreItNames(t *testing.T) {
-	const onLaunchCore = "against the Core the run was launched on (set HC_SOCKET to it first)"
+	const onLaunchCore = "against the Core the run was launched on (set HC_SOCKET to it first; the path is the coreEndpoint field in ledger.json)"
 	r := newCoreRig(t)
 	r.endpoint = "/run/herdr-test/core-a.sock"
 	r.marked(coreRepo, coreAddress, coreLaunch)

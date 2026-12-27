@@ -204,7 +204,7 @@ func dropGoneMarks(ledger capacityLedger, marks []capacity.Handoff, out io.Write
 			// the same one; its path is never printed.
 			onCore := ""
 			if mark.CoreEndpoint != "" {
-				onCore = " against the Core the run was launched on (set HC_SOCKET to it first)"
+				onCore = " against the Core the run was launched on (set HC_SOCKET to it first; the path is the coreEndpoint field in ledger.json)"
 			}
 			logf(out, "reconcile: capacity: %q keeps its mark: it has no run record, but terminal %q is not proven absent; if `herdr-core ls`%s shows it as finished, run `herdr-core rm <address>`\n", ref, name, onCore)
 		case err != nil || entry.Result.Verdict != refinerun.VerdictVerified:
