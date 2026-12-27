@@ -357,25 +357,13 @@ func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 		case <-time.After(5 * time.Second):
 		}
 	})
-	// Linux can expose an empty cmdline just after Start. Publish the
-	// supervisor only once its identity is readable by the real check.
+	// Just after Start, Linux can still show an empty cmdline or this test
+	// binary's own argv. Publish the supervisor only once its identity is
+	// readable by the real check.
 	path := filepath.Join("/proc", strconv.Itoa(s.pid), "cmdline")
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read supervisor stand-in identity: %v", err)
-		}
-		if len(raw) != 0 {
-			if !strings.HasPrefix(string(raw), identity) {
-				t.Fatalf("supervisor stand-in argv = %q, want it to start with %q", raw, identity)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("supervisor stand-in cmdline stayed empty")
-		}
-		time.Sleep(time.Millisecond)
+	read := func() ([]byte, error) { return os.ReadFile(path) }
+	if err := waitSupervisorIdentity(read, identity, 2*time.Second); err != nil {
+		t.Fatal(err)
 	}
 	h.forbidden = append(h.forbidden, strconv.Itoa(s.pid))
 
@@ -397,6 +385,105 @@ func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// waitSupervisorIdentity polls read, a stand-in's command line, until it starts
+// with identity. Any other command line, empty or not, is read again until limit
+// has passed; a read error fails at once.
+func waitSupervisorIdentity(read func() ([]byte, error), identity string, limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for {
+		raw, err := read()
+		if err != nil {
+			return fmt.Errorf("read supervisor stand-in identity: %w", err)
+		}
+		if strings.HasPrefix(string(raw), identity) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("supervisor stand-in argv = %q after %v, want it to start with %q", raw, limit, identity)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestBabysitControlIdentity_SupervisorIdentityWait is the stand-in's start-up
+// wait (#2118) with an injected read, because the race cannot be forced through
+// a real process. Each row lists what successive reads return, the last one
+// repeating.
+func TestBabysitControlIdentity_SupervisorIdentityWait(t *testing.T) {
+	const (
+		identity = "babysit\x007\x00"
+		standIn  = identity + "30\x00"
+		testArgv = "daemon.test\x00-test.testlogfile=/tmp/testlog.txt\x00"
+	)
+	// A success returns at the first matching read, so its limit is the
+	// stand-in's own. A deadline row waits its whole limit, so that one is short.
+	const long, short = 2 * time.Second, 50 * time.Millisecond
+	gone := fmt.Errorf("open /proc/1/cmdline: %w", os.ErrNotExist)
+
+	type reply struct {
+		argv string
+		err  error
+	}
+	for _, tc := range []struct {
+		name    string
+		replies []reply
+		limit   time.Duration
+		// Exactly one of the three outcomes.
+		succeeds, timesOut, readFails bool
+	}{
+		{name: "the test binary's argv, then the identity", replies: []reply{{argv: testArgv}, {argv: standIn}}, limit: long, succeeds: true},
+		{name: "an empty command line, then the identity", replies: []reply{{argv: ""}, {argv: standIn}}, limit: long, succeeds: true},
+		{name: "never the identity: the last argv read is reported", replies: []reply{{argv: "sh\x00-c\x00"}, {argv: testArgv}}, limit: short, timesOut: true},
+		{name: "empty until the deadline", replies: []reply{{argv: ""}}, limit: short, timesOut: true},
+		{name: "a stand-in for PR 77 is not PR 7", replies: []reply{{argv: "babysit\x0077\x0030\x00"}}, limit: short, timesOut: true},
+		{name: "a read error fails at once", replies: []reply{{err: gone}}, limit: long, readFails: true},
+		{name: "a read error after a mismatched argv fails at once", replies: []reply{{argv: testArgv}, {err: gone}}, limit: long, readFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, last := 0, ""
+			read := func() ([]byte, error) {
+				r := tc.replies[min(reads, len(tc.replies)-1)]
+				reads++
+				last = r.argv
+				return []byte(r.argv), r.err
+			}
+
+			start := time.Now()
+			err := waitSupervisorIdentity(read, identity, tc.limit)
+			elapsed := time.Since(start)
+
+			switch {
+			case tc.succeeds:
+				if err != nil {
+					t.Fatalf("wait = %v, want success", err)
+				}
+				if reads != len(tc.replies) {
+					t.Errorf("reads = %d, want %d: the wait ends at the first matching read", reads, len(tc.replies))
+				}
+			case tc.readFails:
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("wait = %v, want the read error %v", err, gone)
+				}
+				if reads != len(tc.replies) {
+					t.Errorf("reads = %d, want %d: a read error is not retried", reads, len(tc.replies))
+				}
+			case tc.timesOut:
+				if err == nil {
+					t.Fatal("wait succeeded, want a failure at the deadline")
+				}
+				if elapsed < tc.limit {
+					t.Errorf("failed after %v, want the wait to last its %v limit", elapsed, tc.limit)
+				}
+				for _, want := range []string{fmt.Sprintf("%q", last), fmt.Sprintf("%q", identity)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("failure %q does not carry %s", err, want)
+					}
+				}
+			}
+		})
+	}
 }
 
 // stateTree is every regular file under the babysit state directory (state
