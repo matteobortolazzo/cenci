@@ -1014,6 +1014,77 @@ echo '{"address":"t1"}'
 	}
 }
 
+// #2101: a host Codex ci-repair runs under `cenci format-stream`, so it names two
+// executables. Core has its own PATH, so it receives both as absolute paths, and
+// the adapter probe runs the Codex one, never the formatter.
+func TestRunHerdrHostCodexCIRepairResolvesBothCommands(t *testing.T) {
+	for _, tc := range []struct{ name, command string }{
+		{"codex from PATH", ""},
+		{"codex relative to --dir", "./local-codex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			binDir, repo := filepath.Join(dir, "bin"), filepath.Join(dir, "client repo")
+			for _, d := range []string{binDir, repo} {
+				if err := os.Mkdir(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", binDir)
+			t.Setenv("HOME", dir)
+			t.Setenv("CODEX_HOME", "")
+			t.Setenv("CENCI_SANDBOX", "1")
+			t.Setenv("CENCI_ATTENDED", "")
+			writeFakeGit(t, binDir, gitNotARepo)
+			log, probes := filepath.Join(dir, "core-args"), filepath.Join(dir, "probes")
+			t.Setenv("CORE_ARGS", log)
+			t.Setenv("PROBES", probes)
+			exectest.WriteExecutable(t, filepath.Join(binDir, "herdr-core"), `#!/bin/sh
+printf '%s\0' "$@" > "$CORE_ARGS"
+echo '{"address":"t1"}'
+`)
+			exectest.WriteExecutable(t, filepath.Join(binDir, "cenci"), "#!/bin/sh\nexit 0\n")
+			codex, config := filepath.Join(binDir, "codex"), filepath.Join(dir, "absent.json")
+			if tc.command != "" {
+				codex = filepath.Join(repo, "local-codex")
+				config = writeRunConfig(t, `{"agents":{"codex":{"command":"`+tc.command+`"}}}`)
+			}
+			exectest.WriteExecutable(t, codex, `#!/bin/sh
+printf '%s\n' "$*" >> "$PROBES"
+echo '{"installed":[{"pluginId":"cenci@cenci","version":"1","installed":true,"enabled":true}]}'
+`)
+			adapter := filepath.Join(dir, ".codex", "plugins/cache/cenci/cenci/1/skills/ci-repair/codex.md")
+			if err := os.MkdirAll(filepath.Dir(adapter), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(adapter, []byte("procedure"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(binaryPath, "run", "ci-repair", "42", "--backend", "herdr", "--no-sandbox", "--agent", "codex",
+				"--dir", repo, "--config", config)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != "t1\n" {
+				t.Fatalf("run = %v, output %q", err, out)
+			}
+
+			probed, err := os.ReadFile(probes)
+			if err != nil || string(probed) != "plugin list --json\n" {
+				t.Errorf("codex calls = %q (%v), want exactly the adapter probe", probed, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
+			want := []string{filepath.Join(binDir, "cenci"), "format-stream", "--agent", "codex", "--", codex, "exec", "--json", "$cenci:ci-repair 42"}
+			if len(got) < len(want) || !slices.Equal(got[len(got)-len(want):], want) {
+				t.Errorf("Core argv = %q, want it to end with %q", got, want)
+			}
+		})
+	}
+}
+
 const (
 	coreHolder  = "0123456789abcdef01234567"
 	otherHolder = "89abcdef0123456789abcdef"

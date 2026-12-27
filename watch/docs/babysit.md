@@ -79,9 +79,13 @@ so the window is named `<pr>-ci-repair` (the numeric identity liveness and windo
 cleanup join on) whatever the branch and check names contain; the prose after it is
 unchanged. The built-in templates are one-shot: Claude print mode (`--print
 --output-format stream-json --verbose`, through `cenci open --` in a sandbox, both wrapped
-in `cenci format-stream`) and `codex exec` (through `cenci open --agent codex --
-exec` in a sandbox, where the launcher puts the Codex flags after `exec`; Codex is not
-wrapped and keeps `docker exec -it`). Host
+in `cenci format-stream`) and `codex exec --json` (#2101). On the host the Codex window
+runs `cenci format-stream --agent codex -- codex exec [--model <m>] --json <prompt>`; in a
+sandbox it runs `cenci format-stream --agent codex --sandbox -- cenci open [--model <m>]
+--agent codex -- exec --json <prompt>`, where the launcher puts the Codex flags after
+`exec` and, because the formatter gives it `/dev/null`, attaches with `docker exec` and
+neither `-i` nor `-t`. On stderr, so straight in the pane, Codex may print a notice that it
+is reading input from stdin; it is harmless for the same reason. Host
 launches keep the user's configured permissions, so a denial ends the run with a
 reported failure. Before dispatching, the supervisor uses the pane inventory above: a
 live `<pr>-ci-repair` or `<pr>-merge-repair` window suppresses the launch and consumes
@@ -111,18 +115,22 @@ A custom `agents.<agent>.workflows.ci-repair` template is used verbatim, never
 rewritten to print or exec mode, so it must itself be finite: a custom worker that keeps
 its pane live suppresses every relaunch for as long as it lives, and nothing kills it.
 The same holds per side for the formatter (#1604): a config file that sets `args` for a
-built-in Claude `ci-repair`, `babysit-review` or `merge-repair` runs that host argv exactly
-as configured, with no `cenci format-stream` prefix and no added flags, and one that sets
-`sandboxArgs` does the same for the sandbox argv. The side the file leaves alone keeps its
-built-in argv and its formatter. Overriding only `command`, `sandboxCommand` or `model`, or
-setting an empty array, keeps both built-in argvs and the formatter. Codex and every other
-workflow are never wrapped.
+built-in Claude `ci-repair`, `babysit-review` or `merge-repair`, or a built-in Codex
+`ci-repair` or `babysit-review`, runs that host argv exactly as configured, with no `cenci
+format-stream` prefix and no added flags, and one that sets `sandboxArgs` does the same for
+the sandbox argv. The side the file leaves alone keeps its built-in argv and its formatter.
+Overriding only `command`, `sandboxCommand` or `model`, or setting an empty array, keeps
+both built-in argvs and the formatter. Every other workflow is never wrapped.
 
 **Worker window lifecycle (`cenci format-stream`, #1604).** `cenci format-stream
-[--sandbox] -- <agent argv>` runs the agent as its child (stdin on `/dev/null`, stdout
+[--sandbox] [--agent claude|codex] -- <agent argv>` runs the agent as its child (stdin on `/dev/null`, stdout
 piped, stderr straight to the pane) and prints each stream line as readable text:
 `[start]`, assistant text, `[tool] <name>: <summary>`, `[tool error]`, `[result]`,
 `[error]`, `[raw]` for a line it cannot read and `[cenci]` for the formatter's own notes.
+With `--agent codex` (#2101) it reads `codex exec --json` events: the result is
+`turn.completed` or `turn.failed` (`[result] completed`, `[result] failed (error)`), and a
+top-level `error` event is only an `[error]` progress line, because Codex also prints one
+for each reconnect attempt before a turn that then succeeds.
 The formatter keeps at most 8 MiB of any one line: past that it prints one
 `[raw] … [truncated]` line, discards the rest up to the next newline and never parses the
 discarded part, so a process that writes a never-ending line cannot exhaust host memory. A
@@ -142,13 +150,14 @@ formatter never reads pane options. Because the formatter exits, the tmux window
 `cenci run` sets no `remain-on-exit`, and the liveness rule above (`pane_dead`, or no
 window) is unchanged. When its stdin is a terminal the formatter also runs `stty -echo`
 for its lifetime and restores the saved state on exit, so keys typed into the window do
-not echo. The sandbox attach for such a launch is `docker exec -i`, not `-it`; see
-`watch/README.md` for the `-i`/`-it` rule.
+not echo. The sandbox attach for such a launch is `docker exec -i` for Claude and `docker
+exec` with neither `-i` nor `-t` for Codex, never `-it`; see `watch/README.md` for the
+rule.
 
 **Status reports to Herdr Core (#2100).** When its stdout is a terminal and it runs in a
 Core terminal (`herdr.InTerminal()`), the formatter also writes Core's OSC 7501 report
-with the client name `claude-code`: `working` once the agent has started, `done` at a
-success `result`, and `error` at an error `result`, when the run ends without one (a
+with the client name `claude-code`, or `codex` with `--agent codex`: `working` once the
+agent has started, `done` at a success `result`, and `error` at an error `result`, when the run ends without one (a
 signal before it included) or when the agent cannot start. Each change is reported once,
 at the result rather than at exit, and a report holds no output text. A failed write is
 ignored. The formatter exits no sooner than 500ms after its last report, because Core
@@ -168,10 +177,12 @@ Limits of the batch report:
 - Core clears the status when the terminal exits, so the phone may show the outcome for
   only about half a second.
 - The report write has no timeout, so a stalled terminal could block it.
-- A `result` whose `is_error` is false or absent counts as success, whatever its
+- A Claude `result` whose `is_error` is false or absent counts as success, whatever its
   `subtype`.
-- Run by hand, `format-stream` does not check that the command is Claude: any command on
-  a Core terminal is reported as `claude-code`.
+- Codex exits right after its final event, so a Codex outcome is held only for the 500ms
+  above.
+- Run by hand, `format-stream` does not check which client the command is: any command on
+  a Core terminal is reported as the `--agent` client, `claude-code` by default.
 
 Known risk: Claude Code can emit an early `result` event for each background-task
 notification. The fixed 3s grace starts at the first `result`, so a run that is still
@@ -640,8 +651,8 @@ a retry policy). A key whose comment is no longer on the PR at its recorded revi
 launched.
 `comment:` and `review:` keys ride in the launch record only; the worker resolves them from
 GitHub. The built-in template runs Claude in `--print --output-format stream-json --verbose`
-mode under `cenci format-stream` (the window closes when the formatter exits) and Codex
-through `exec`, so the window ends. The launch records the nonce, the launch time, the key set and the PR head it
+mode and Codex in `exec --json` mode, both under `cenci format-stream` (the window closes
+when the formatter exits), so the window ends. The launch records the nonce, the launch time, the key set and the PR head it
 started from (`reviewLaunch.headSha`, used by the head-move hold below) in `reviewLaunch`
 and adds the keys to `launchedFeedbackKeys`; a nonce it supersedes before consumption is
 recorded as consumed, so a late receipt for it is rejected. `cenci run` exit status 3 counts as

@@ -32,7 +32,7 @@ const (
 
 	// statusReport is Herdr Core's status report (OSC 7501): a state and the
 	// client name, never any output text.
-	statusReport = "\x1b]7501;state=%s:app=claude-code\x07"
+	statusReport = "\x1b]7501;state=%s:app=%s\x07"
 	stateWorking = "working"
 	stateDone    = "done"
 	stateError   = "error"
@@ -44,12 +44,40 @@ const (
 	sttyTimeout = 5 * time.Second
 )
 
+// The agent names Options.Agent takes.
+const (
+	AgentClaude = "claude"
+	AgentCodex  = "codex"
+)
+
+// dialect is what differs between the clients: how a stream line reads and the
+// client name a status report carries.
+type dialect struct {
+	render lineRenderer
+	app    string
+}
+
+// dialectOf returns the dialect of agent; an empty name means Claude.
+func dialectOf(agent string) (dialect, bool) {
+	switch agent {
+	case "", AgentClaude:
+		return dialect{render: render, app: "claude-code"}, true
+	case AgentCodex:
+		return dialect{render: renderCodex, app: "codex"}, true
+	}
+	return dialect{}, false
+}
+
 // Options configures one Run. Every seam has a production default, so only
 // Argv, Stdout and Stderr are required; tests replace the rest.
 type Options struct {
 	// Argv is the agent command and its arguments: Argv[0] is resolved through
 	// PATH. It must not be empty.
 	Argv []string
+	// Agent names the client whose stream Argv prints: AgentClaude or
+	// AgentCodex. It picks the line renderer and the client name in the status
+	// reports. Empty means AgentClaude.
+	Agent string
 	// Sandbox turns on the in-container stop: before the host client is
 	// signaled, the launch recorded on this pane's tags is killed through
 	// KillLaunch. Without it no pane option is ever read.
@@ -97,14 +125,15 @@ type Options struct {
 	Stty func(args ...string) (string, error)
 }
 
-// Run executes the agent in opts.Argv, renders its stream-json output to
-// opts.Stdout and stops it once it has finished, so the window it runs in can
-// close. It returns the process exit code:
+// Run executes the agent in opts.Argv, renders its event stream (the one
+// opts.Agent prints) to opts.Stdout and stops it once it has finished, so the
+// window it runs in can close. A result is Claude's `result` event or Codex's
+// `turn.completed` or `turn.failed`. It returns the process exit code:
 //
 //   - 0: the run reported a result that was not an error;
 //   - 1: the last result was an error, no result arrived (the stream ended, or
 //     a signal came first) or the agent could not start;
-//   - 2: Argv is empty.
+//   - 2: Argv is empty or Agent is unknown.
 //
 // The agent starts with stdin on /dev/null, in the formatter's own process
 // group (so the host close path, which kills the pane's group, still reaches
@@ -132,6 +161,10 @@ func Run(ctx context.Context, opts Options) int {
 	}
 	if len(opts.Argv) == 0 {
 		s.note("nothing to run: no command after --")
+		return 2
+	}
+	if _, ok := dialectOf(opts.Agent); !ok {
+		s.note("unknown agent %q", opts.Agent)
 		return 2
 	}
 	code := s.run(ctx)
@@ -257,7 +290,8 @@ func (s *supervisor) report(state string) {
 	if !s.opts.Report || state == s.reported {
 		return
 	}
-	_, _ = fmt.Fprintf(s.out, statusReport, state)
+	d, _ := dialectOf(s.opts.Agent) // Run refused an unknown agent
+	_, _ = fmt.Fprintf(s.out, statusReport, state, d.app)
 	s.reported, s.reportedAt = state, time.Now()
 }
 
@@ -273,7 +307,8 @@ func (s *supervisor) holdReport() {
 // one note: the stream ending that way must not look like the agent finishing.
 func (s *supervisor) read(r io.Reader) {
 	defer close(s.readDone)
-	err := consume(r, s.out, func(res resultEvent) {
+	d, _ := dialectOf(s.opts.Agent) // Run refused an unknown agent
+	err := consume(r, s.out, d.render, func(res resultEvent) {
 		s.mu.Lock()
 		s.sawResult, s.resultErr = true, res.IsError
 		s.mu.Unlock()

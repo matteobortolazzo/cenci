@@ -606,15 +606,21 @@ func TestRunDryRunCodexSandboxRoutesPromptAfterAgentFlag(t *testing.T) {
 			prompt := "$cenci:" + skill + " " + target
 			for _, model := range []string{"", "m"} {
 				flags := []string{"--agent", "codex", "--sandbox", "--config", noCfg}
-				want := []string{"cenci", "open"}
+				finite := c.Workflow == "ci-repair" || c.Workflow == "babysit-review"
+				var want []string
+				if finite {
+					// #2101: the finite Codex templates run under the formatter.
+					want = []string{"cenci", "format-stream", "--agent", "codex", "--sandbox", "--"}
+				}
+				want = append(want, "cenci", "open")
 				if model != "" {
 					flags = append(flags, "--model", model)
 					want = append(want, "--model", model)
 				}
 				want = append(want, "--agent", "codex", "--")
-				if c.Workflow == "ci-repair" || c.Workflow == "babysit-review" {
+				if finite {
 					// #1455, #1472: the finite Codex templates run `codex exec`.
-					want = append(want, "exec")
+					want = append(want, "exec", "--json")
 				}
 				want = append(want, prompt)
 				t.Run(c.Workflow+"/"+target+"/model="+model, func(t *testing.T) {

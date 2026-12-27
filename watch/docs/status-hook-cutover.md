@@ -39,8 +39,8 @@ workflow receipt. For example, the tmux frontend can read a Codex action
 title when the client omits the input-tool event. A paneless session has no
 such title. A workflow result can prove that step finished, but a live launch
 still needs a trusted identity and an exit check. Terminal idleness never
-proves that a turn finished. The one approved fallback adapter is for
-[Claude batch runs](#claude-batch-adapter).
+proves that a turn finished. The approved fallback adapters are for
+[Claude batch runs](#claude-batch-adapter) and [Codex batch runs](#codex-batch-adapter).
 
 ## Claude batch adapter
 
@@ -59,8 +59,28 @@ terminal, so a tmux window or a pipe gets nothing.
 
 It covers only the commands `cenci run` wraps in the formatter: the built-in
 Claude `ci-repair`, `babysit-review` and `merge-repair` workers. A `claude -p`
-run started any other way still reports nothing, and Codex batch runs have no
-adapter. It does not replace Watch coverage, so keep both publishers enabled.
+run started any other way still reports nothing. It does not replace Watch
+coverage, so keep both publishers enabled.
+
+## Codex batch adapter
+
+**Gap.** A `codex exec` run reports nothing to Core. `TestNativeStatusHost` and
+`TestNativeStatusContainer` in the [native test](../native_status_test.go)
+showed it on the host and in a container, recorded as the
+[batch verdict](status-hook-evidence.md#batch-verdict).
+
+**Adapter.** The same [`cenci format-stream`](../README.md#readable-progress-and-self-closing-windows-cenci-format-stream),
+run with `--agent codex`, reads the `codex exec --json` events and writes the
+same report with the client name `codex`: `working` once the agent starts,
+`done` at `turn.completed`, and `error` at `turn.failed`, or when the run ends
+with neither or cannot start. A top-level `error` event is only progress,
+because Codex also prints one for each reconnect attempt.
+
+It covers only the commands `cenci run` wraps in the formatter: the built-in
+Codex `ci-repair` and `babysit-review` workers. Codex has no `merge-repair`
+template. A `codex exec` run started any other way still reports nothing, and
+`babysit-attention` stays interactive. It does not replace Watch coverage, so
+keep both publishers enabled.
 
 ## Integrations that stay separate
 

@@ -1715,9 +1715,13 @@ workflows, so a finished repair never leaves an interactive prompt behind:
   stream-json --verbose -- <prompt>`, sandbox `cenci format-stream --sandbox -- cenci
   open [--model <m>] -- --print --output-format stream-json --verbose <prompt>`. The
   prefix is added at launch, not stored in `args`/`sandboxArgs`.
-- Codex host: `codex exec "$cenci:ci-repair {ticket}"` (`args: ["exec", "<prompt>"]`);
-  sandbox: `cenci open --agent codex -- exec "$cenci:ci-repair {ticket}"`
-  (`sandboxArgs: ["--agent", "codex", "--", "exec", "<prompt>"]`).
+- Codex host: `codex exec --json "$cenci:ci-repair {ticket}"` (`args: ["exec", "--json",
+  "<prompt>"]`); sandbox: `cenci open --agent codex -- exec --json "$cenci:ci-repair
+  {ticket}"` (`sandboxArgs: ["--agent", "codex", "--", "exec", "--json", "<prompt>"]`).
+  `cenci run` launches each wrapped in `cenci format-stream --agent codex` (#2101): host
+  `cenci format-stream --agent codex -- codex exec [--model <m>] --json <prompt>`, sandbox
+  `cenci format-stream --agent codex --sandbox -- cenci open [--model <m>] --agent codex --
+  exec --json <prompt>`.
 
 When a Codex passthrough starts with `exec`, the sandbox launcher places its agent flags
 (`--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`,
@@ -1734,20 +1738,31 @@ as configured, with no `cenci format-stream` prefix and no added flags, and one 
 `sandboxArgs` does the same for the sandbox argv; the side it leaves alone keeps its
 built-in argv and its formatter. Overriding only `command`, `sandboxCommand` or `model`,
 or setting an empty array, keeps the formatter. The same applies to `merge-repair`
-(Claude only). Codex workflows and every other built-in workflow are never wrapped.
+(Claude only) and, per side, to the Codex `ci-repair` and `babysit-review` templates.
+Every other built-in workflow is never wrapped.
 
-The sandbox attach flag follows the passthrough (#1604): the launcher runs `docker exec -i`
-(no pseudo-terminal) for a Claude print passthrough, meaning agent `claude`, no `--shell`
-and `--print` or `-p` before any `--` in the forwarded arguments, because print-mode Claude
-never reads the TTY and the formatter's piped stdin is not one. It runs `docker exec -it`
-for everything else: interactive Claude, a Claude passthrough of `exec x`, every Codex
-launch (`codex exec` included), `--shell`, and a `-p` that appears only after the `--`
-(inside the prompt section).
+The sandbox attach flag follows the passthrough (#1604, #2101):
+
+- A Claude print passthrough (agent `claude`, no `--shell`, and `--print` or `-p` before any
+  `--` in the forwarded arguments) runs `docker exec -i`, with no pseudo-terminal, because
+  print-mode Claude never reads the TTY and the formatter's piped stdin is not one.
+- A Codex `exec` passthrough (agent `codex`, no `--shell`, and `exec` as the first
+  forwarded argument) follows the launcher's own stdin, because `codex exec` waits for an
+  open stdin to close before it starts:
+  - a terminal runs `docker exec -it`, so Ctrl+C reaches a hand-typed
+    `cenci open --agent codex -- exec ...`;
+  - a pipe or a regular file runs `docker exec -i`, so `git diff | cenci open --agent codex
+    -- exec "review"` delivers the diff;
+  - anything else, the `/dev/null` that `cenci format-stream` gives its child included, and
+    a stdin that cannot be read run `docker exec` with neither `-i` nor `-t`.
+- Everything else runs `docker exec -it`: interactive Claude and Codex, a Claude
+  passthrough of `exec x`, `--shell`, and a `-p` that appears only after the `--` (inside
+  the prompt section).
 
 `babysit-review` (#1472) is the supervisor-only review worker, one-shot the same way as
 `ci-repair`: Claude `--print` (with `--output-format stream-json --verbose`, under
-`cenci format-stream`) and `codex exec`, host and sandbox argv built like the
-`ci-repair` rows above, but running the `address-review` skill's finite receipt branch
+`cenci format-stream`) and `codex exec --json` (under `cenci format-stream --agent codex`),
+host and sandbox argv built like the `ci-repair` rows above, but running the `address-review` skill's finite receipt branch
 (the template key, not the skill, names the `<PR>-babysit-review` window). Its argument is
 `<PR> --receipt-nonce <nonce> discussion:<id>=<sha256>[:untrusted] …` (the suffix marks a
 comment whose author lacks write permission, which the worker never acts on and a receipt
@@ -1773,17 +1788,19 @@ below). `--agent opencode` currently refuses.
 ### Readable progress and self-closing windows (`cenci format-stream`)
 
 `cenci run` wraps the built-in Claude `ci-repair`, `babysit-review` and `merge-repair`
-workers in `cenci format-stream` (#1604), so their tmux window shows live progress
-instead of staying blank until the run ends, ignores keys typed into it, and closes by
-itself shortly after Claude reports its result. You normally never type it; it appears in
-the `command:` line of `cenci run --dry-run`.
+workers (#1604) and the built-in Codex `ci-repair` and `babysit-review` workers (#2101) in
+`cenci format-stream`, so their tmux window shows live progress instead of staying blank
+until the run ends, ignores keys typed into it, and closes by itself shortly after the
+agent reports its result. You normally never type it; it appears in the `command:` line of
+`cenci run --dry-run`.
 
 ```text
-cenci format-stream [--sandbox] -- <command> [args...]
+cenci format-stream [--sandbox] [--agent claude|codex] -- <command> [args...]
 ```
 
-Flags are read only before the first `--`; everything after it is the agent's argv. The
-agent runs as a child with stdin on `/dev/null`, stdout piped through the formatter and
+Flags are read only before the first `--`; everything after it is the agent's argv.
+`--agent` names the client whose stream the command prints and defaults to `claude`; an
+empty or other value is a usage error. The agent runs as a child with stdin on `/dev/null`, stdout piped through the formatter and
 stderr passed straight to the pane. `--sandbox` (added only to the sandbox argv) also
 stops the in-container agent: it calls `sandbox.KillLaunch` with the `@cenci-launch-id`,
 `@cenci-container` and `@cenci-runtime` options of the formatter's own `$TMUX_PANE`,
@@ -1803,6 +1820,21 @@ Each stream line is printed as text with control characters, ESC and DEL removed
 | `[raw] <line>` | a line that is not a recognized event (plain text from `cenci open`, malformed JSON), capped at 2,000 bytes; a line over 8 MiB is cut there and printed once as `[raw] … [truncated]` |
 | `[cenci] <note>` | the formatter's own notes: `run ended without a result (<status>)`, `could not start <argv0>: <error>`, `in-container agent not stopped: <reason>`, `stream read failed: <err>` |
 
+With `--agent codex` the lines come from the `codex exec --json` events. The `[raw]` and
+`[cenci]` rows above apply unchanged.
+
+| Prefix | Printed for |
+|---|---|
+| (none) | a completed `agent_message` item, as its text lines |
+| `[start] session <id>` | `thread.started` |
+| `[tool] <item type>: <summary>` | a started tool call, or a completed `file_change` with its paths |
+| `[tool error] <item type> failed` or `declined` | a completed item with that status, followed by `, exit <n>` and `: <detail>` when the item has them |
+| `[error] <message>` | a top-level `error` event or an `error` item, with the whole message on one line of at most 500 characters; neither ends the run, because Codex also prints one for each reconnect attempt |
+| `[result] completed` | `turn.completed`, a success result |
+| `[result] failed (error)` | `turn.failed`, an error result, with an `[error] <message>` line when it has a message |
+
+For Codex, `result` below means `turn.completed` or `turn.failed`.
+
 After the first `result` the agent has 3 seconds to exit on its own. If it is still
 running the formatter sends SIGTERM, then SIGKILL after `CENCI_SANDBOX_REAP_GRACE_SECS`
 (default 5s), and exits, which closes the window; `cenci run` sets no `remain-on-exit`.
@@ -1812,7 +1844,7 @@ terminal the formatter runs `stty -echo` for its lifetime and restores the saved
 exit; with any other stdin it runs no `stty`.
 
 In a Herdr Core terminal the formatter also reports the run's status to Core (OSC 7501,
-client name `claude-code`): `working` once the agent has started, then `done` for a
+client name `claude-code`, or `codex` with `--agent codex`): `working` once the agent has started, then `done` for a
 success `result` or `error` for an error `result`, a run that ends without one, or an
 agent that cannot start. A report holds only the state and the client name. It is sent
 only when stdout itself is a terminal outside tmux, so a tmux window or a pipe gets none,
@@ -4594,9 +4626,9 @@ reset <pr> --session <name> --tmux-socket <path>` for the manual recovery.
 CI repair launches as `cenci run ci-repair "<PR> PR #<PR> (<branch>) has failing CI
 checks: …"`: the leading PR number names the window `<PR>-ci-repair`, which the
 supervisor's liveness probe and the daemon's window cleanup both match on. The built-in
-template is one-shot (Claude `--print --output-format stream-json --verbose` under
-`cenci format-stream`, `codex exec`), so the worker exits when the repair ends and the
-Claude window closes with it. A live `<PR>-ci-repair`, `<PR>-merge-repair` or `<PR>-babysit-review` pane
+template is one-shot (Claude `--print --output-format stream-json --verbose`, or `codex
+exec --json`, both under `cenci format-stream`), so the worker exits when the repair ends
+and the window closes with it. A live `<PR>-ci-repair`, `<PR>-merge-repair` or `<PR>-babysit-review` pane
 of this repository in the recorded session (one pane inventory per tick, matched on its
 `@cenci-repo-dir`) suppresses another launch without consuming an attempt, and so does a live
 human-launched `<PR>-address-review` pane (it never exits by itself, so the hold note says to

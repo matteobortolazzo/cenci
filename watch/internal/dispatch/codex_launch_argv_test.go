@@ -3,10 +3,12 @@ package dispatch
 // Ticket #1232 A3: a babysit-generated `cenci run` self-exec for a Codex
 // workflow resolves, through the run package's dry-run path, to the same
 // sandbox argv shape as a hand-typed launch: `cenci open --agent codex --
-// <prompt>`, the prompt one verbatim element. Unlike chainfake_test.go's
-// recorder (one flattened `echo "$*"` line per call, which cannot prove argv
-// boundaries) this file installs its own NUL-separated recorder over
-// os.Args[0] after newChainHarness, leaving the shared fixture untouched.
+// <prompt>`, the prompt one verbatim element. A finite workflow's launch is that
+// shape under `cenci format-stream --agent codex --sandbox --` (#2101). Unlike
+// chainfake_test.go's recorder (one flattened `echo "$*"` line per call, which
+// cannot prove argv boundaries) this file installs its own NUL-separated
+// recorder over os.Args[0] after newChainHarness, leaving the shared fixture
+// untouched.
 //
 // Never call t.Parallel() here: the os.Args[0] swap is process-global, and
 // babysit.localRepoRoot needs a stable chainChdir (see chainfake_test.go).
@@ -56,7 +58,7 @@ func TestBabysitCodexLaunchResolvesToSandboxAgentArgv(t *testing.T) {
 		seed           func(h *chainHarness)
 	}{
 		{"babysit-review", "babysit-review", regexp.MustCompile(`^103 --receipt-nonce [0-9a-f]{32}$`),
-			func(ticket string) []string { return []string{"exec", "$cenci:address-review " + ticket} },
+			func(ticket string) []string { return []string{"exec", "--json", "$cenci:address-review " + ticket} },
 			// #1539: a review key's author must hold write access to launch the
 			// worker, so the reviewer is seeded as a write collaborator.
 			func(h *chainHarness) {
@@ -64,7 +66,7 @@ func TestBabysitCodexLaunchResolvesToSandboxAgentArgv(t *testing.T) {
 				h.seedPermission("reviewer", "write")
 			}},
 		{"ci-repair", "ci-repair", exactTicket(ciRepairPrompt),
-			func(ticket string) []string { return []string{"exec", "$cenci:ci-repair " + ticket} },
+			func(ticket string) []string { return []string{"exec", "--json", "$cenci:ci-repair " + ticket} },
 			func(h *chainHarness) { h.seedChecks(103, ghCheck{Bucket: "fail", Name: "build", State: "FAILURE"}) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,7 +120,9 @@ func TestBabysitCodexLaunchResolvesToSandboxAgentArgv(t *testing.T) {
 				t.Errorf("dry-run consulted the controller: %v", ctrl.hasSessionCalls)
 			}
 			got := exectest.ShellArgv(t, exectest.DryRunCommand(t, out.String()), "cenci")
-			if want := append([]string{"cenci", "open", "--agent", "codex", "--"}, tc.passthrough(argv[2])...); !slices.Equal(got, want) {
+			// #2101: the finite templates run under the Codex formatter.
+			head := []string{"cenci", "format-stream", "--agent", "codex", "--sandbox", "--", "cenci", "open", "--agent", "codex", "--"}
+			if want := append(head, tc.passthrough(argv[2])...); !slices.Equal(got, want) {
 				t.Errorf("resolved argv = %q, want %q", got, want)
 			}
 		})

@@ -306,8 +306,9 @@ func (w *nativeWorld) startContainer(t *testing.T) {
 }
 
 // openAttach reads the production attach command from `cenci open --dry-run`:
-// its TTY flag and everything after the container name. With announce, the dry
-// run sees a Core terminal, so the command carries the launcher's status report.
+// its TTY flag ("" for none, as a supervised Codex exec run has) and everything after the
+// container name. With announce, the dry run sees a Core terminal, so the command
+// carries the launcher's status report.
 func openAttach(t *testing.T, announce bool, openArgs []string) (tty string, inner []string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -326,14 +327,17 @@ func openAttach(t *testing.T, announce bool, openArgs []string) (tty string, inn
 	if announce {
 		env = append(env, "HC_TERMINAL_ID=t1", "HC_TERMINAL_SOCKET="+dir+"/none.sock")
 	}
-	output := func(name string, args ...string) string {
-		t.Helper()
-		out, err := runBounded(nativeWait, repo, env, "", name, args...)
-		noErr(t, err)
-		return out
-	}
-	output("git", "init", "-q")
-	out := output(binaryPath, append([]string{"open", "--dry-run"}, openArgs...)...)
+	_, err := runBounded(nativeWait, repo, env, "", "git", "init", "-q")
+	noErr(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), nativeWait)
+	defer cancel()
+	// Stdin stays nil, so /dev/null, which is what format-stream gives `cenci
+	// open`: the attach flags of a Codex exec run follow its stdin.
+	dryRun := exec.CommandContext(ctx, binaryPath, append([]string{"open", "--dry-run"}, openArgs...)...)
+	dryRun.Dir, dryRun.Env, dryRun.WaitDelay = repo, env, time.Second
+	raw, err := dryRun.Output()
+	noErr(t, err)
+	out := string(raw)
 	_, attach, found := strings.Cut(out, "Agent attach (exec):\n")
 	// The command ends at a blank line; a quoted script spans lines before it.
 	line, _, _ := strings.Cut(strings.TrimSpace(attach), "\n\n")
@@ -343,7 +347,10 @@ func openAttach(t *testing.T, announce bool, openArgs []string) (tty string, inn
 	}
 	// The line is our own binary's shell quoting, so a shell reads it back.
 	words := exectest.ShellArgv(t, "attach "+argv, "attach")[1:]
-	i := 1
+	i := 0
+	if len(words) > 0 && (words[0] == "-it" || words[0] == "-i") {
+		tty, i = words[0], 1
+	}
 	for i < len(words) && strings.HasPrefix(words[i], "-") {
 		if words[i] == "-e" || words[i] == "-w" || words[i] == "-u" {
 			i++
@@ -353,7 +360,7 @@ func openAttach(t *testing.T, announce bool, openArgs []string) (tty string, inn
 	if i+1 >= len(words) {
 		t.Fatalf("unexpected attach command %q", words)
 	}
-	return words[0], words[i+1:]
+	return tty, words[i+1:]
 }
 
 // nativeLaunch is one client in one fresh Core terminal.
@@ -366,8 +373,11 @@ type nativeLaunch struct {
 	env                 []string
 	// announces marks a command that carries the launcher's own status report.
 	announces bool
-	tty       string // the container attach's flag, "" on the host
+	tty       string // the container attach's flag, "" for none and on the host
 }
+
+// noTTY says the client runs in the container with no terminal there.
+func (l *nativeLaunch) noTTY() bool { return l.w.container != "" && l.tty != "-it" }
 
 // prepare makes the launch's home, checkout, client config and model script.
 func (w *nativeWorld) prepare(t *testing.T, client nativeClient, script modelScript, hold bool) *nativeLaunch {
@@ -428,7 +438,11 @@ trust_level = "trusted"
 func (l *nativeLaunch) inContainer(tty string, inner []string) []string {
 	l.tty = tty
 	// The caller's uid has no passwd entry in the image to name a shell.
-	argv := []string{l.w.docker, "exec", tty, "-w", l.work, "-e", "TERM=xterm-256color", "-e", "SHELL=/bin/bash"}
+	argv := []string{l.w.docker, "exec"}
+	if tty != "" {
+		argv = append(argv, tty)
+	}
+	argv = append(argv, "-w", l.work, "-e", "TERM=xterm-256color", "-e", "SHELL=/bin/bash")
 	for _, kv := range l.env {
 		argv = append(argv, "-e", kv)
 	}
@@ -789,7 +803,7 @@ func (c *nativeCase) interrupt(t *testing.T) {
 	// the container, which keeps its request open: a result, not a failure.
 	l.require("the interrupt did not stop the model request", func() bool {
 		_, finished := l.finished()
-		return l.model.aborted.raised() || finished && l.tty == "-i"
+		return l.model.aborted.raised() || finished && l.noTTY()
 	})
 	// An abort may trail the terminal's end. A client still holding its request
 	// after that is killed, and the model must see it go.
@@ -833,7 +847,7 @@ func (c *nativeCase) interrupt(t *testing.T) {
 	// Ctrl+C ends a batch client with its own code. Without a tty it is the
 	// attach that gets the signal, and Docker may exit on it.
 	want := map[string]int{"claude": 0, "codex": 1}[c.client.agent]
-	l.requireExit(func(exit int) bool { return exit == want || l.tty == "-i" && exit == 128+int(syscall.SIGINT) })
+	l.requireExit(func(exit int) bool { return exit == want || l.noTTY() && exit == 128+int(syscall.SIGINT) })
 }
 
 // heartbeat says whether the background command is still writing.

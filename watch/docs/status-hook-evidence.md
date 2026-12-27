@@ -39,6 +39,14 @@ show `working` then `done` with the adapter
 The other batch rows run `claude -p` directly, without the formatter, so the
 verdict above still describes the client without it.
 
+Since [#2101](https://github.com/matteobortolazzo/cenci/issues/2101),
+`cenci format-stream --agent codex` reports a Codex batch run's state from its
+`codex exec --json` events
+([the adapter](status-hook-cutover.md#codex-batch-adapter)). The two Codex
+`ci-repair` rows below run that command, but they still hold the results
+observed without the adapter, until a `watch-integration` run shows them with
+it.
+
 ### Failed checks in attended runs
 
 In both placements, Claude Code passed every attended check. Codex failed three, and no ticket in the [#1677](https://github.com/matteobortolazzo/cenci/issues/1677) series budgets a fix for it reporting `done` while work runs or a question is open:

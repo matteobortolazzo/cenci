@@ -66,19 +66,20 @@ func reviewArg(nonce string) string {
 // wantReviewArgv is the argv the fake client must receive: the host template
 // verbatim, or, in the sandbox, the launcher's permission and model flags followed
 // by the passthrough -- after `exec` for Codex. The worker reuses the
-// address-review skill under the babysit-review window name. The Claude cells
-// carry the stream-json flags the formatter reads (#1604); Codex keeps its argv.
+// address-review skill under the babysit-review window name. Each cell carries the
+// flags the formatter reads: stream-json for Claude (#1604), `--json` for Codex
+// (#2101).
 func wantReviewArgv(c ciRepairCell, arg string) []string {
 	model := launcher.DefaultModel(c.agent)
 	switch {
 	case c.agent == "claude" && !c.sandbox:
 		return []string{"--print", "--output-format", "stream-json", "--verbose", "--", "/cenci:address-review " + arg}
 	case c.agent == "codex" && !c.sandbox:
-		return []string{"exec", "$cenci:address-review " + arg}
+		return []string{"exec", "--json", "$cenci:address-review " + arg}
 	case c.agent == "claude":
 		return []string{"--dangerously-skip-permissions", "--model", model, "--print", "--output-format", "stream-json", "--verbose", "/cenci:address-review " + arg}
 	default:
-		return []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", model, "$cenci:address-review " + arg}
+		return []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", model, "--json", "$cenci:address-review " + arg}
 	}
 }
 

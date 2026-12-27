@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mattn/go-isatty"
+
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
@@ -2140,9 +2142,9 @@ func (e *Engine) waitUntilReady(scope Scope) error {
 }
 
 // runAgent execs the runtime CLI in place of this process for the final
-// attach (`exec -it ...`, or `exec -i ...` for a Claude print passthrough,
-// #1604), so the docker/podman CLI owns the TTY/signals/resize and its exit
-// code propagates natively. Only returns on failure.
+// attach (`exec -it ...`; see attachFlags for the passthroughs that differ), so
+// the docker/podman CLI owns the TTY/signals/resize and its exit code
+// propagates natively. Only returns on failure.
 func (e *Engine) runAgent(name, agent string, agentCmdArgs, execEnvArgs []string, opts Options) error {
 	runtimePath, err := exec.LookPath(e.Runtime)
 	if err != nil {
@@ -2157,22 +2159,17 @@ func (e *Engine) runAgent(name, agent string, agentCmdArgs, execEnvArgs []string
 }
 
 // buildAgentExecArgv builds the agent-attach argv (after the runtime binary):
-// the attach flag (`-it`, or `-i` for a Claude print passthrough, see
-// isClaudePrintPassthrough), the per-exec env, the DISABLE_UPDATES=1
+// the attach flags (see attachFlags), the per-exec env, the DISABLE_UPDATES=1
 // native-update suppression (claude, non-shell only), the container name, and
 // either /bin/bash (--shell) or the resolved agent binary with its per-agent
 // flags and the trailing "--" forwarded args. A Codex passthrough that starts
-// with `exec` (the finite ci-repair template, #1455) gets the agent flags after
-// that `exec` -- `codex exec <flags> <prompt>`, the position `codex exec`
-// accepts -- rather than before it. In a direct Herdr terminal an interactive
-// launch also announces its initial agent status on the container PTY.
-// runAgent and DryRun build the same argv for that host terminal.
+// with `exec` (the finite templates, #1455) gets the agent flags after that
+// `exec` -- `codex exec <flags> <prompt>`, the position `codex exec` accepts --
+// rather than before it. In a direct Herdr terminal an interactive launch also
+// announces its initial agent status on the container PTY. runAgent and DryRun
+// build the same argv for that host terminal.
 func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, opts Options) []string {
-	attachFlag := "-it"
-	if isClaudePrintPassthrough(agent, opts) {
-		attachFlag = "-i"
-	}
-	argv := []string{"exec", attachFlag}
+	argv := append([]string{"exec"}, attachFlags(agent, opts)...)
 	argv = append(argv, execEnvArgs...)
 	if !opts.Shell && agent == "claude" {
 		argv = append(argv, "-e", "DISABLE_UPDATES=1")
@@ -2186,7 +2183,7 @@ func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, 
 	}
 	argv = append(argv, AgentCLIPath(agent))
 	passthrough := opts.AgentArgs
-	if agent == "codex" && len(passthrough) > 0 && passthrough[0] == "exec" {
+	if isCodexExecPassthrough(agent, opts) {
 		argv = append(argv, "exec")
 		passthrough = passthrough[1:]
 	}
@@ -2194,13 +2191,61 @@ func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, 
 	return append(argv, passthrough...)
 }
 
+// attachFlags returns the flags of the agent attach:
+//
+//   - a Claude print passthrough gets `-i` (#1604, see isClaudePrintPassthrough);
+//   - a Codex `exec` passthrough follows the launcher's own stdin (#2101,
+//     because `codex exec` waits for an open stdin to close before it starts):
+//     `-it` on a terminal, so Ctrl+C reaches a hand-typed run; `-i` on a pipe or
+//     file, so piped input reaches the agent; neither otherwise, which covers
+//     the /dev/null the stream formatter gives its child;
+//   - everything else gets `-it`.
+func attachFlags(agent string, opts Options) []string {
+	switch {
+	case isClaudePrintPassthrough(agent, opts):
+		return []string{"-i"}
+	case isCodexExecPassthrough(agent, opts):
+		switch launcherStdin() {
+		case stdinData:
+			return []string{"-i"}
+		case stdinOther:
+			return nil
+		}
+	}
+	return []string{"-it"}
+}
+
+// stdinKind is what the launcher's own stdin is, as far as the attach cares.
+type stdinKind int
+
+const (
+	stdinOther    stdinKind = iota // /dev/null, another device, or unreadable
+	stdinTerminal                  // a terminal
+	stdinData                      // a pipe or a regular file
+)
+
+// launcherStdin is the seam through which attachFlags reads the launcher's own
+// stdin; a package var so tests choose the kind.
+var launcherStdin = func() stdinKind { return classifyStdin(os.Stdin) }
+
+// classifyStdin returns the kind of f. A mode that cannot be read is stdinOther.
+func classifyStdin(f *os.File) stdinKind {
+	if isatty.IsTerminal(f.Fd()) {
+		return stdinTerminal
+	}
+	info, err := f.Stat()
+	if err == nil && (info.Mode()&os.ModeNamedPipe != 0 || info.Mode().IsRegular()) {
+		return stdinData
+	}
+	return stdinOther
+}
+
 // isClaudePrintPassthrough reports whether the launch is a one-shot Claude
 // print run (#1604): the agent is claude, --shell is off, and the passthrough
 // has --print or -p before any "--" element. Print-mode Claude never reads the
 // TTY, and its caller (`cenci format-stream`) pipes stdin, so `docker exec -it`
-// would fail on a non-TTY stdin; such a launch attaches with `-i` instead.
-// Everything else, Codex `exec` included, keeps `-it`. A print flag after the
-// "--" belongs to the prompt section and does not count.
+// would fail on a non-TTY stdin; such a launch attaches with `-i` instead. A
+// print flag after the "--" belongs to the prompt section and does not count.
 func isClaudePrintPassthrough(agent string, opts Options) bool {
 	if agent != "claude" || opts.Shell {
 		return false
@@ -2214,6 +2259,13 @@ func isClaudePrintPassthrough(agent string, opts Options) bool {
 		}
 	}
 	return false
+}
+
+// isCodexExecPassthrough reports whether the launch is a Codex batch run
+// (#2101): the agent is codex, --shell is off, and the passthrough starts with
+// `exec`.
+func isCodexExecPassthrough(agent string, opts Options) bool {
+	return agent == "codex" && !opts.Shell && len(opts.AgentArgs) > 0 && opts.AgentArgs[0] == "exec"
 }
 
 // trimTrailingNewline drops a single trailing newline (command output).

@@ -19,15 +19,16 @@ import (
 
 // formatStreamUsage is the usage line of `cenci format-stream`; a usage error
 // prints it on one stderr line with exit 2, per docs/cli-conventions.md.
-const formatStreamUsage = "usage: cenci format-stream [--sandbox] -- <command> [args...]"
+const formatStreamUsage = "usage: cenci format-stream [--sandbox] [--agent claude|codex] -- <command> [args...]"
 
 // formatStreamHelp is what -h/--help prints to stdout.
 const formatStreamHelp = formatStreamUsage + `
 
-Run a Claude print-mode worker that emits stream-json, render its stream as
-readable text, and stop it once it has reported its result so the tmux window
-it runs in closes. cenci run wraps the built-in ci-repair, babysit-review and
-merge-repair workers in it; a custom template that sets args or sandboxArgs is
+Run a finite worker that emits an event stream (Claude print mode with
+stream-json, or codex exec --json), render its stream as readable text, and stop
+it once it has reported its result so the tmux window it runs in closes. cenci
+run wraps the built-in ci-repair, babysit-review and merge-repair workers in it
+(Codex has no merge-repair); a custom template that sets args or sandboxArgs is
 launched verbatim, without it.
 
 Everything after the first -- is the command to run. Flags are read only
@@ -35,8 +36,10 @@ before it.
 
   --sandbox   also stop the in-container agent of this pane's launch (read from
               the pane's own launch tags) before the host client is signaled
+  --agent     whose stream the command prints: claude (default) or codex
 
 The agent runs with stdin on /dev/null. A result that is not an error exits 0.
+A Codex result is turn.completed, or turn.failed for an error.
 Without a result (the stream ended or a signal came first), with an error
 result, or when the command cannot start, it exits 1. When stdin is a terminal,
 echo is turned off for the run and restored afterwards.
@@ -48,7 +51,8 @@ no sooner than 500ms after the last report.
 Exit codes: 0 success result, 1 error or no result, 2 usage error.
 `
 
-// runFormatStream is the `cenci format-stream [--sandbox] -- <argv>` verb
+// runFormatStream is the
+// `cenci format-stream [--sandbox] [--agent claude|codex] -- <argv>` verb
 // (#1604).
 func runFormatStream(args []string) {
 	if code := formatStream(args, os.Stdout, os.Stderr); code != 0 {
@@ -60,9 +64,10 @@ func runFormatStream(args []string) {
 // agent under the formatter and returns the exit code (0 success result, 1 error
 // result, no result or a start failure, 2 usage error) instead of exiting. Flags
 // are parsed only before the first literal `--`; a missing `--`, an empty argv
-// after it or an unknown flag is one stderr hint and exit 2. The agent child, its
-// stderr and the rendered stream are streamfmt's; this wires in the process
-// signals, the terminal check and the real tmux, sandbox and stty seams.
+// after it, an unknown flag or an unknown --agent value is one stderr hint and
+// exit 2. The agent child, its stderr and the rendered stream are streamfmt's;
+// this wires in the process signals, the terminal check and the real tmux,
+// sandbox and stty seams.
 func formatStream(args []string, stdout, stderr io.Writer) int {
 	flagArgs, argv := args, []string(nil)
 	if i := slices.Index(args, "--"); i >= 0 {
@@ -72,12 +77,14 @@ func formatStream(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("format-stream", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	sandboxMode := fs.Bool("sandbox", false, "also stop the in-container agent of this pane's launch")
+	agent := fs.String("agent", streamfmt.AgentClaude, "whose stream the command prints: claude or codex")
 	err := fs.Parse(flagArgs)
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprint(stdout, formatStreamHelp)
 		return 0
 	}
-	if err != nil || fs.NArg() != 0 || len(argv) == 0 {
+	knownAgent := *agent == streamfmt.AgentClaude || *agent == streamfmt.AgentCodex
+	if err != nil || fs.NArg() != 0 || len(argv) == 0 || !knownAgent {
 		_, _ = fmt.Fprintln(stderr, "cenci format-stream: "+formatStreamUsage)
 		return 2
 	}
@@ -90,6 +97,7 @@ func formatStream(args []string, stdout, stderr io.Writer) int {
 	// KillGrace + sandbox.CloseKillMargin, the bound `cenci close` uses per window.
 	return streamfmt.Run(context.Background(), streamfmt.Options{
 		Argv:       argv,
+		Agent:      *agent,
 		Sandbox:    *sandboxMode,
 		Stdout:     stdout,
 		Stderr:     stderr,
