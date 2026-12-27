@@ -69,7 +69,7 @@ does not fail the test.
 
 ### Result rows
 
-Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
+Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). The two Claude `ci-repair` rows, host and container, are the exception: they come from the 2026-12-27 run linked under [Batch verdict](#batch-verdict). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
 
 | Client | Mode | Placement | Check | Versions | Result |
 |---|---|---|---|---|---|

@@ -157,6 +157,22 @@ windows, which are still tmux, get no status; tracked `cenci run` `ci-repair`,
 `merge-repair` and `babysit-review` runs on Core do. A side whose config `args` or
 `sandboxArgs` override runs unwrapped gets no report either.
 
+Limits of the batch report:
+
+- Only tracked `cenci run` workers on Core benefit today. Babysit's own workers still run
+  in tmux and report nothing.
+- The 500ms wait can be too short for the daemon. While another owned-run check is in
+  flight (bounded at 60s), a success or failure can end as `interrupted` in
+  `cenci status`. A start failure may never appear, because a launch that is not yet
+  confirmed is looked at again only after 1s.
+- Core clears the status when the terminal exits, so the phone may show the outcome for
+  only about half a second.
+- The report write has no timeout, so a stalled terminal could block it.
+- A `result` whose `is_error` is false or absent counts as success, whatever its
+  `subtype`.
+- Run by hand, `format-stream` does not check that the command is Claude: any command on
+  a Core terminal is reported as `claude-code`.
+
 Known risk: Claude Code can emit an early `result` event for each background-task
 notification. The fixed 3s grace starts at the first `result`, so a run that is still
 working on a background task could be stopped. The grace is deliberately not adaptive; a
