@@ -715,7 +715,9 @@ The image is built in two layers:
   alias tag. The hash is a 12-char digest of `Dockerfile.base` + `entrypoint.sh` + `lib/`
   (all its `COPY` inputs), so the base only rebuilds when those actually change — not on
   every plugin.json version bump. Stack-agnostic: Ubuntu 24.04, system packages, locale,
-  `uv`, GitHub CLI, the non-root `dev` user, and the entrypoint. No language
+  `uv`, GitHub CLI, the non-root `dev` user, and the entrypoint. The base also
+  includes `file`, `shellcheck`, `pstree` and `strace` with their runtime libraries.
+  Running `strace` still depends on the container's existing tracing permissions. No language
   runtimes, and — since #831 — no Docker CLI or engine either: those moved to the
   config-selected `fragments/docker.dockerfile` so only images that actually run nested
   Docker carry them. `cenci sandbox build-base` builds this complete base explicitly;
