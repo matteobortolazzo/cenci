@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
@@ -87,7 +89,7 @@ func TestClose_P136_VerifiedRunIsStoppedThroughStopAndItsExitProven(t *testing.T
 		{"host run", hostPlacement, hostWorld()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newStopFixture(t, tc.world, tc.placement)
+			f := newStopFixture(t, doneWorld(tc.world), tc.placement)
 			f.endOnKill()
 			before := imageOf(t, f.dir)
 
@@ -103,7 +105,7 @@ func TestClose_P136_VerifiedRunIsStoppedThroughStopAndItsExitProven(t *testing.T
 			}
 			f.assertNothingDone(before)
 
-			got := f.s.Close(context.Background(), planned.Handle, nil)
+			got := f.s.Close(context.Background(), planned.Handle, allow)
 
 			assertCloseResult(t, got, CloseClosed, reasonCloseStopped)
 			if !got.Ended || !got.Listed || got.KeptShell {
@@ -129,7 +131,7 @@ func TestClose_P136_IdentityChangedBetweenPreviewAndStopKillsNothing(t *testing.
 	f.check.term.CreatedMs++
 	before := imageOf(t, f.dir)
 
-	got := f.s.Close(context.Background(), planned.Handle, nil)
+	got := f.s.ForceClose(context.Background(), planned.Handle)
 
 	assertCloseResult(t, got, CloseUnverified, "")
 	f.assertNothingDone(before)
@@ -250,44 +252,65 @@ func TestClose_P140_TheGuardRefusesTheKillAfterTheSlowProbes(t *testing.T) {
 	before.assertSame(t, f.dir)
 }
 
-// The published status can lag Core, so with a guard (no --force) the last
-// identity read also refuses a terminal that reports it is busy, and only that: a
-// failed run stays closable. With no guard nothing is refused.
-func TestClose_P140_ATerminalThatResumedSinceTheGuardIsKept(t *testing.T) {
+// reportOf is what Core's get reply parses to when its report is tail, read by the
+// real herdr.InspectAt from a fake herdr-core. PATH holds no binary afterwards.
+func reportOf(t *testing.T, tail string) herdr.Terminal {
+	t.Helper()
+	bin := t.TempDir()
+	reply := `{"address":"` + testAddress + `","name":"42-refine","pid":1,"created_ms":1,"state":"live",` + tail + `}`
+	exectest.WriteExecutable(t, filepath.Join(bin, "herdr-core"), "#!/bin/sh\nprintf '%s' "+exectest.ShellQuote(reply)+"\n")
+	t.Setenv("PATH", bin)
+	term, res := herdr.InspectAt(context.Background(), stopSocket, testAddress)
+	if res != herdr.Present {
+		t.Fatalf("the fake get reply %s is %v", tail, res)
+	}
+	t.Setenv("PATH", t.TempDir())
+	return term
+}
+
+// The published status can lag Core, so without --force the last read must find
+// the terminal idle by StopIdle's rule. Everything else is retained; only
+// ForceClose goes past it.
+func TestClose_P140_OnlyATerminalCoreReportsIdleIsStoppedWithoutForce(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		status       string
-		helperActive bool
-		busy         bool
+		name string
+		tail string
+		idle bool
 	}{
-		{"working", "working", false, true},
-		{"blocked", "blocked", false, true},
-		{"done with an active helper", "done", true, true},
-		{"done", "done", false, false},
-		{"error", "error", false, false},
-		{"error with an active helper", "error", true, false},
-		{"unrecognized", "failed", false, false},
-		{"no report", "", false, false},
+		{"done", `"status":{"state":"done"}`, true},
+		{"idle with a done helper", `"status":{"state":"idle"},"records":{"a":{"state":"done"}}`, true},
+		{"working", `"status":{"state":"working"}`, false},
+		{"blocked", `"status":{"state":"blocked"}`, false},
+		{"error", `"status":{"state":"error"}`, false},
+		{"unknown status", `"status":{"state":"resting"}`, false},
+		{"absent status", `"title":"no status"`, false},
+		{"string-shaped status", `"status":"done"`, false},
+		{"done with a working helper", `"status":{"state":"done"},"records":{"a":{"state":"working"}}`, false},
+		{"done with unreadable helper records", `"status":{"state":"done"},"records":"unreadable"`, false},
 	} {
 		for _, force := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, force=%v", tc.name, force), func(t *testing.T) {
 				fastProof(t, 5*time.Second)
 				f := newStopFixture(t, healthyWorld(), containerPlacement)
 				f.endOnKill()
-				guard := func() *CloseResult {
-					f.check.term.Status, f.check.term.HelperActive = tc.status, tc.helperActive
+				report := reportOf(t, tc.tail)
+				// Set from inside the guard, as a program that resumes after it.
+				resume := func() *CloseResult {
+					f.check.term.Status, f.check.term.HelperBusy = report.Status, report.HelperBusy
 					return nil
-				}
-				if force {
-					guard()
-					guard = nil
 				}
 				before := imageOf(t, f.dir)
 
-				got := f.s.Close(context.Background(), f.handle, guard)
+				var got CloseResult
+				if force {
+					resume()
+					got = f.s.ForceClose(context.Background(), f.handle)
+				} else {
+					got = f.s.Close(context.Background(), f.handle, resume)
+				}
 
-				if tc.busy && !force {
-					assertCloseResult(t, got, CloseRetained, ReasonStopBusy)
+				if !tc.idle && !force {
+					assertCloseResult(t, got, CloseRetained, ReasonStopNotIdle)
 					f.assertNothingDone(before)
 					return
 				}
@@ -297,10 +320,34 @@ func TestClose_P140_ATerminalThatResumedSinceTheGuardIsKept(t *testing.T) {
 	}
 }
 
+// A caller that forgets the guard never kills: not even an idle run.
+func TestClose_P140_ANilGuardStopsNothing(t *testing.T) {
+	fastProof(t, time.Second)
+	f := newStopFixture(t, doneWorld(healthyWorld()), containerPlacement)
+	f.endOnKill()
+	before := imageOf(t, f.dir)
+
+	got := f.s.Close(context.Background(), f.handle, nil)
+
+	assertCloseResult(t, got, CloseUnverified, "")
+	if got.Ended {
+		t.Errorf("result = %+v; want nothing claimed", got)
+	}
+	f.assertNothingDone(before)
+}
+
+// doneWorld is w with a terminal that reports done.
+func doneWorld(w world) world {
+	return modified(w, func(w *world) { w.term.Status = "done" })
+}
+
+// allow is a guard that holds nothing back.
+func allow() *CloseResult { return nil }
+
 // An allowing guard is followed by the identity read, then the kill.
 func TestClose_P136_AnAllowingGuardRunsBeforeTheLastIdentityRead(t *testing.T) {
 	fastProof(t, 5*time.Second)
-	f := newStopFixture(t, healthyWorld(), containerPlacement)
+	f := newStopFixture(t, doneWorld(healthyWorld()), containerPlacement)
 	f.endOnKill()
 
 	got := f.s.Close(context.Background(), f.handle, func() *CloseResult { f.log.note("guard"); return nil })
@@ -377,6 +424,14 @@ func TestClose_P137_ClosedOnlyAfterTheExitIsProven(t *testing.T) {
 		{"the kill fails", func(f *stopFixture, _ context.CancelFunc) {
 			f.killErr = f.leaky()
 		}, CloseUnverified, reasonStopKillFailed, 1},
+		{"the launch kill fails and a launch process survives", func(f *stopFixture, _ context.CancelFunc) {
+			f.launchKillErr = f.leaky()
+			kill := f.s.seams.Kill
+			f.s.seams.Kill = func(ctx context.Context, socket, address string) error {
+				f.check = modified(healthyWorld(), func(w *world) { w.term.State = "finished" })
+				return kill(ctx, socket, address)
+			}
+		}, CloseUnverified, reasonStopLaunchKillFailed, 1},
 		{"the run ended between preview and stop", func(f *stopFixture, _ context.CancelFunc) {
 			f.check = finishedWorld()
 		}, CloseClosed, reasonCloseEnded, 0},
@@ -399,7 +454,7 @@ func TestClose_P137_ClosedOnlyAfterTheExitIsProven(t *testing.T) {
 			tc.arrange(f, cancel)
 			before := imageOf(t, f.dir)
 
-			got := f.s.Close(ctx, f.handle, nil)
+			got := f.s.ForceClose(ctx, f.handle)
 
 			assertCloseResult(t, got, tc.outcome, tc.reason)
 			if got.Ended != (tc.outcome == CloseClosed) {
@@ -419,7 +474,7 @@ func TestClose_P137_StillStartingRunIsRetained(t *testing.T) {
 	gen := setupRecord(t, s, testKey(), BackendHerdr, false)
 	f := attach(t, s, dir, wantHandle(gen), gen, world{reserverStart: testStart})
 
-	got := f.s.Close(context.Background(), f.handle, nil)
+	got := f.s.ForceClose(context.Background(), f.handle)
 
 	assertCloseResult(t, got, CloseRetained, "the reserving launcher is still running")
 	f.assertNoKills()
@@ -545,7 +600,7 @@ func TestClose_P142_UnprovenIdentityIsUnverifiedAndNeverKilled(t *testing.T) {
 			before := imageOf(t, f.dir)
 
 			planned := onlyRun(t, closePlan(t, f.s, byNumber()))
-			got := f.s.Close(context.Background(), planned.Handle, nil)
+			got := f.s.ForceClose(context.Background(), planned.Handle)
 
 			assertCloseResult(t, planned.CloseResult, CloseUnverified, "")
 			assertCloseResult(t, got, CloseUnverified, "")
@@ -583,7 +638,7 @@ func TestClose_P142_AnyUnreadableRecordHoldsAVerifiedRun(t *testing.T) {
 	before := imageOf(t, f.dir)
 
 	set := closePlan(t, f.s, byNumber())
-	got := f.s.Close(context.Background(), f.handle, nil)
+	got := f.s.ForceClose(context.Background(), f.handle)
 
 	planned := onlyRun(t, set)
 	assertCloseResult(t, planned.CloseResult, CloseUnverified, reasonCloseStoreUnreadable)
@@ -650,7 +705,7 @@ func TestClose_P143_AKeptShellIsRetainedAndNeverKilled(t *testing.T) {
 			before := imageOf(t, f.dir)
 
 			planned := onlyRun(t, closePlan(t, f.s, byNumber()))
-			got := f.s.Close(context.Background(), planned.Handle, nil)
+			got := f.s.ForceClose(context.Background(), planned.Handle)
 
 			for _, result := range []CloseResult{planned.CloseResult, got} {
 				assertCloseResult(t, result, CloseRetained, tc.reason)

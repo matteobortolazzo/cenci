@@ -1003,8 +1003,10 @@ type fakeRunStore struct {
 	set     refinerun.CloseSet
 	planErr error
 	queries []refinerun.CloseQuery
-	closed  []string
-	// bounded says every Close got a context with a deadline.
+	// closed holds every stopped handle, forced those stopped by ForceClose.
+	closed []string
+	forced []string
+	// bounded says the last stop got a context with a deadline.
 	bounded bool
 }
 
@@ -1013,14 +1015,24 @@ func (f *fakeRunStore) ClosePlan(_ context.Context, q refinerun.CloseQuery) (ref
 	return f.set, f.planErr
 }
 
-// Close asks the guard as the store does, so closed records only runs that are
-// stopped.
+// Close asks the guard as the store does, and stops nothing without one, so
+// closed records only runs that are stopped.
 func (f *fakeRunStore) Close(ctx context.Context, handle string, guard refinerun.Guard) refinerun.CloseResult {
-	if guard != nil {
-		if held := guard(); held != nil {
-			return *held
-		}
+	if guard == nil {
+		return refinerun.CloseResult{Outcome: refinerun.CloseUnverified, Reason: "no guard"}
 	}
+	if held := guard(); held != nil {
+		return *held
+	}
+	return f.stop(ctx, handle)
+}
+
+func (f *fakeRunStore) ForceClose(ctx context.Context, handle string) refinerun.CloseResult {
+	f.forced = append(f.forced, handle)
+	return f.stop(ctx, handle)
+}
+
+func (f *fakeRunStore) stop(ctx context.Context, handle string) refinerun.CloseResult {
 	f.closed = append(f.closed, handle)
 	_, f.bounded = ctx.Deadline()
 	return refinerun.CloseResult{Outcome: refinerun.CloseClosed, Reason: "stopped", Ended: true, Listed: true}
@@ -1049,6 +1061,7 @@ func runOpts(store *fakeRunStore, rows ...watch.WindowState) closecmd.RunOpts {
 		Repo:         herdrRepo,
 		ReadSnapshot: fakeReadSnapshot(&watch.StateSnapshot{Windows: rows}, nil),
 		Store:        store,
+		Babysit:      func(refinerun.CloseRun) (bool, string, error) { return false, "", nil },
 	}
 }
 
@@ -1105,7 +1118,11 @@ func TestCloseRuns_OwnedStatus(t *testing.T) {
 				if tc.closed || force {
 					requireOne(t, got, refinerun.CloseClosed, false)
 					if !slices.Equal(store.closed, []string{herdrHandle}) {
-						t.Errorf("Close calls = %v, want the run's handle", store.closed)
+						t.Errorf("stopped = %v, want the run's handle", store.closed)
+					}
+					// Only --force goes through ForceClose.
+					if (len(store.forced) == 1) != force {
+						t.Errorf("forced = %v with force=%v", store.forced, force)
 					}
 					return
 				}
@@ -1508,6 +1525,39 @@ func TestCloseRuns_StoreErrorIsReturned(t *testing.T) {
 	if _, err := closecmd.CloseRuns(context.Background(), runOpts(store)); !errors.Is(err, refinerun.ErrUntrustedStore) {
 		t.Errorf("err = %v, want the store's typed error", err)
 	}
+}
+
+// A caller that leaves a guard out stops nothing. --force needs no babysit
+// guard, but every call needs a way to read the daemon.
+func TestCloseRuns_AMissingGuardStopsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		unset func(*closecmd.RunOpts)
+	}{
+		{"no babysit guard", func(o *closecmd.RunOpts) { o.Babysit = nil }},
+		{"no babysit guard, dry run", func(o *closecmd.RunOpts) { o.Babysit, o.DryRun = nil, true }},
+		{"no snapshot reader", func(o *closecmd.RunOpts) { o.ReadSnapshot = nil }},
+		{"no snapshot reader, forced", func(o *closecmd.RunOpts) { o.ReadSnapshot, o.Force = nil, true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeWith(verifiedRun())
+			opts := runOpts(store, ownedRow(herdrName, "t1a", "turn complete"))
+			tc.unset(&opts)
+
+			got, err := closecmd.CloseRuns(context.Background(), opts)
+
+			if !errors.Is(err, closecmd.ErrNoGuard) || len(got) != 0 || len(store.closed) != 0 {
+				t.Errorf("decisions = %+v, err = %v, stopped = %v, want ErrNoGuard and nothing", got, err, store.closed)
+			}
+		})
+	}
+	t.Run("no babysit guard under --force", func(t *testing.T) {
+		store := storeWith(verifiedRun())
+		opts := runOpts(store)
+		opts.Babysit, opts.Force = nil, true
+
+		requireOne(t, closeRuns(t, opts), refinerun.CloseClosed, false)
+	})
 }
 
 // A published owned run has no pane: it is CloseRuns' to report, not a window.

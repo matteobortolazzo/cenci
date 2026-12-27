@@ -394,17 +394,21 @@ end — no second `cenci close` invocation (from lazyboards or anything else) is
 required.
 
 The same hook covers the ticket's Herdr runs, found in the launch records of the
-repository `cenci close` runs in. It stops a verified run that is `turn
-complete`, `workflow complete`, `interrupted` or `failed` and under no babysit
-supervisor, and prints `closed` once the exit is proven. Every other matching run
-is printed as `retained` or `unverified` with what to do about it, and the hook
-then exits `1`. Unlike a busy tmux window, a busy Herdr run is not retried yet.
-When git cannot read the checkout's GitHub `origin`, no Herdr run is stopped;
-matching runs are listed, and only one left open makes the hook exit `1`.
-`--force` overrides the status and babysit guards, never an identity check;
-`--dry-run` previews and exits `0`. cenci never removes a terminal from Herdr's
-list: the output names `herdr-core rm <address>` for one still listed. See
-[Herdr runs](../watch/README.md#herdr-runs).
+repository `cenci close` runs in. A number matches every workflow of the ticket,
+including runs a person started with `cenci run`. It stops a verified run that is
+`turn complete`, `workflow complete`, `interrupted` or `failed`, under no babysit
+supervisor, and whose terminal reports `done` or `idle` to Herdr Core, and prints
+`closed` once the exit is proven. So a run Core reports as `error` is kept without
+`--force`. Every other matching run is printed as `retained` or `unverified` with
+what to do about it, and the hook then exits `1`. Unlike a busy tmux window, a
+busy Herdr run is not retried yet. When git cannot read the checkout's GitHub
+`origin`, no Herdr run is stopped; matching runs are listed, and only one left
+open makes the hook exit `1`. `--force` ends an agent that is still working, and
+its unsent work is lost: it overrides the status and babysit guards and the
+`done` or `idle` check, never an identity check. `--dry-run` previews and exits
+`0`, without reading what the terminal reports to Core. cenci never removes a
+terminal from Herdr's list: the output names `herdr-core rm <address>` for one
+still listed. See [Herdr runs](../watch/README.md#herdr-runs).
 
 The `cleanup` hook only fires while a lazyboards instance is running. The daemon's
 window-cleanup pass is the backstop for when none is: every `-window-cleanup-interval`

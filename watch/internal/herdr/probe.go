@@ -133,24 +133,14 @@ type Terminal struct {
 	State string
 	// Status is the program's reported state ("" for none) and HelperBusy says a
 	// helper reports anything but done or idle. The program writes both, so they are
-	// never evidence of identity: they are read only to refuse a stop (Idle, Busy).
+	// never evidence of identity: they are read only to refuse a stop (Idle).
 	Status     string
 	HelperBusy bool
-	// HelperActive says a helper reports working or blocked.
-	HelperActive bool
 }
 
 // Idle reports whether the terminal's own report allows an idle-only stop.
 func (t Terminal) Idle() bool {
 	return (t.Status == "done" || t.Status == "idle") && !t.HelperBusy
-}
-
-// Busy reports whether the terminal's own report says it is working or waiting for
-// input, itself or through a helper. As in the daemon's owned status, a program
-// that reports an error is not busy whatever its helpers say. It is not the
-// opposite of Idle: an error, no report and an unrecognized one are neither.
-func (t Terminal) Busy() bool {
-	return t.Status == "working" || t.Status == "blocked" || t.HelperActive && t.Status != "error"
 }
 
 // Identity is the terminal identity a run recorded when it was launched, to be
@@ -265,7 +255,6 @@ func inspect(ctx context.Context, socket, target string, timeout time.Duration) 
 	term.HelperBusy = len(reply.Records) > 0 && json.Unmarshal(reply.Records, &helpers) != nil
 	for _, h := range helpers {
 		term.HelperBusy = term.HelperBusy || h.State != "done" && h.State != "idle"
-		term.HelperActive = term.HelperActive || h.State == "working" || h.State == "blocked"
 	}
 	return term, Present
 }

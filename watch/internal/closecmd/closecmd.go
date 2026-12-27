@@ -236,10 +236,15 @@ const (
 	reasonOutsideUnread   = "not run inside a GitHub repository and a record in the store cannot be read, so a run may be open"
 )
 
+// ErrNoGuard: CloseRuns was given no way to apply one of its guards, so nothing
+// was stopped.
+var ErrNoGuard = errors.New("closing Herdr runs: a guard is missing, so nothing is stopped")
+
 // RunStore is the part of *refinerun.Store that CloseRuns uses.
 type RunStore interface {
 	ClosePlan(ctx context.Context, q refinerun.CloseQuery) (refinerun.CloseSet, error)
 	Close(ctx context.Context, handle string, guard refinerun.Guard) refinerun.CloseResult
+	ForceClose(ctx context.Context, handle string) refinerun.CloseResult
 }
 
 // RunOpts holds the resolved options for closing the Herdr runs of one target.
@@ -249,16 +254,17 @@ type RunOpts struct {
 	// Repo is the current checkout's `owner/name`. Empty means outside one,
 	// where no run is stopped.
 	Repo string
-	// Force overrides the status and babysit guards, never an identity check.
+	// Force overrides the status and babysit guards, never an identity check: a
+	// working run is stopped too.
 	Force bool
 	// DryRun reports the planned outcomes and stops nothing.
 	DryRun bool
-	// SocketPath and ReadSnapshot are those of Opts.
+	// SocketPath and ReadSnapshot are those of Opts. ReadSnapshot is required.
 	SocketPath   string
 	ReadSnapshot func(socketPath string) (*watch.StateSnapshot, error)
 	Store        RunStore
-	// Babysit, if non-nil, reports whether a babysit supervisor holds the run
-	// open, with a path-free reason. An error means that cannot be told.
+	// Babysit reports whether a babysit supervisor holds the run open, with a
+	// path-free reason. An error means that cannot be told. Required unless Force.
 	// Production: BabysitHold.
 	Babysit func(run refinerun.CloseRun) (bool, string, error)
 	// Timeout, when positive, bounds each stop.
@@ -269,7 +275,8 @@ type RunOpts struct {
 // under DryRun.
 type RunDecision struct {
 	refinerun.CloseRun
-	// Forceable: a guard that Force overrides held the run open.
+	// Forceable: a guard or the idle check, which Force overrides, held the run
+	// open.
 	Forceable bool
 	// StoreUnreadable: some record cannot be read, so the store refuses to stop
 	// any handle until it can.
@@ -278,16 +285,22 @@ type RunDecision struct {
 
 // CloseRuns stops the Herdr runs of opts.Target and reports one decision per
 // run. A run is stopped only when the store verifies it, the daemon publishes a
-// finished status for it and no babysit supervisor holds it, checked before the
-// stop and again by the store right before its kill. An ended run whose terminal
+// finished status for it, no babysit supervisor holds it (both checked before the
+// stop and again by the store right before its kill) and Core reports its terminal
+// done or idle. Force skips all of these but the verification, so it can end a
+// working agent. An ended run whose terminal
 // is gone gets no decision. A published run with no readable record is
 // unverified. Outside a repository, where no key can be named, an unreadable
 // record gets one unverified decision with no identity when the target starts
 // with a number, as every run name does. A first snapshot read that fails is
 // ErrNoSnapshot with nothing done; a later one is returned beside the decisions.
+// A missing guard (see RunOpts) is ErrNoGuard with nothing done.
 func CloseRuns(ctx context.Context, opts RunOpts) ([]RunDecision, error) {
 	if opts.Target == "" {
 		return nil, nil
+	}
+	if opts.ReadSnapshot == nil || !opts.Force && opts.Babysit == nil {
+		return nil, ErrNoGuard
 	}
 	// Read before the store: a run's record is written before its row is
 	// published, so a row read first can never be ahead of its record.
@@ -368,14 +381,14 @@ func closeRun(ctx context.Context, opts RunOpts, run refinerun.CloseRun) (RunDec
 		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
-	// The store's own probes are slow, so it checks again right before the kill, and
-	// then keeps a run whose terminal itself reports it is busy. No guard skips both.
-	var guard refinerun.Guard
-	if !opts.Force {
-		guard = check
+	if opts.Force {
+		d.CloseResult = opts.Store.ForceClose(ctx, run.Handle)
+		return d, readErr
 	}
-	d.CloseResult = opts.Store.Close(ctx, run.Handle, guard)
-	d.Forceable = d.Forceable || d.Reason == refinerun.ReasonStopBusy
+	// The store's own probes are slow, so it checks again right before the kill, and
+	// then stops only a terminal that itself reports done or idle.
+	d.CloseResult = opts.Store.Close(ctx, run.Handle, check)
+	d.Forceable = d.Forceable || d.Reason == refinerun.ReasonStopNotIdle
 	return d, readErr
 }
 
@@ -396,22 +409,21 @@ func guardRun(opts RunOpts, run refinerun.CloseRun) (*refinerun.CloseResult, boo
 	if reason := statusHold(snap, run); reason != "" {
 		return hold(refinerun.CloseRetained, reason), true, nil
 	}
-	if opts.Babysit != nil {
-		// The error carries paths, so the reason names the command that shows it.
-		blocked, reason, err := opts.Babysit(run)
-		switch {
-		case blocked:
-			return hold(refinerun.CloseRetained, reason), true, nil
-		case err != nil:
-			return hold(refinerun.CloseUnverified, reasonBabysitUnknown), true, nil
-		}
+	// The error carries paths, so the reason names the command that shows it.
+	blocked, reason, err := opts.Babysit(run)
+	switch {
+	case blocked:
+		return hold(refinerun.CloseRetained, reason), true, nil
+	case err != nil:
+		return hold(refinerun.CloseUnverified, reasonBabysitUnknown), true, nil
 	}
 	return nil, false, nil
 }
 
 // statusHold returns why the run's published status keeps it open, or "" when
 // the status is one that may be closed. Every other value, and no row at all,
-// keeps it.
+// keeps it. Passing it is not enough: the store then requires Core to report done
+// or idle, so a "failed" run, which Core reports as error, is still kept.
 func statusHold(snap *watch.StateSnapshot, run refinerun.CloseRun) string {
 	if snap == nil {
 		return reasonNoRow

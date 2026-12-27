@@ -11,8 +11,8 @@ import (
 )
 
 // Closing the Herdr runs of a number (#1744): ClosePlan matches and previews
-// them, read-only, and Close stops one through Stop and proves its exit. Neither
-// deletes or rewrites a record, and every kill is Stop's.
+// them, read-only, and Close (or ForceClose) stops one through Stop and proves
+// its exit. None of them deletes or rewrites a record, and every kill is Stop's.
 
 // The exit-proof poll of Close, variables so tests stay fast.
 var (
@@ -30,6 +30,7 @@ const (
 	reasonCloseStoreUnreadable = "a record in the store cannot be read, so no run can be stopped"
 	reasonCloseLegacy          = "the run was recorded by an older release and its launch processes are not proven gone"
 	reasonCloseEndedUnprobed   = "the run had already ended, but its recorded terminal may still be listed"
+	reasonCloseNoGuard         = "the close has no guard, so nothing was stopped"
 )
 
 // CloseOutcome is what a close did, or would do, with a run. The zero value is
@@ -43,7 +44,7 @@ const (
 	// verified and would be stopped.
 	CloseClosed
 	// CloseRetained: the run is left open on purpose: it is still starting, its
-	// terminal reports it is busy, or its terminal is a kept shell.
+	// terminal does not report done or idle, or its terminal is a kept shell.
 	CloseRetained
 )
 
@@ -87,8 +88,7 @@ type CloseResult struct {
 
 // Guard is a caller's last check before Close kills, run after the classifier's
 // slow probes. A nil result allows the kill; any other refuses it and is what
-// Close answers. A nil Guard is a forced close: it also skips Close's own check
-// that the terminal does not report it is busy.
+// Close answers. Close requires one: with a nil Guard it stops nothing.
 type Guard func() *CloseResult
 
 // CloseRun is one matching Herdr run as ClosePlan found it. It carries no
@@ -157,32 +157,42 @@ func (s *Store) ClosePlan(ctx context.Context, q CloseQuery) (CloseSet, error) {
 	return set, nil
 }
 
-// Close stops the run handle names through Stop, which asks guard, when not nil,
-// and then re-verifies the run right before the kill. With a guard, that last read
-// also keeps a run whose terminal reports working or blocked (ReasonStopBusy),
-// because the status a guard reads can lag Core. It reports CloseClosed only once
-// the exit is proven. The proof runs on its own deadline, because a launch kill can
-// use up the caller's context. A run Stop did not stop is closed when it has
-// already ended, retained when it is busy, still starting or a kept shell, and
-// unverified with Stop's reason otherwise.
+// Close stops the run handle names through Stop, which asks guard and then
+// re-verifies the run right before the kill. As StopIdle, that last read also
+// requires the terminal to report done or idle (ReasonStopNotIdle otherwise),
+// because the status a guard reads can lag Core. A nil guard stops nothing and is
+// CloseUnverified: a caller that forgets it never kills.
+//
+// It reports CloseClosed only once the exit is proven. The proof runs on its own
+// deadline, because a launch kill can use up the caller's context. A run Stop did
+// not stop is closed when it has already ended, retained when it is not idle,
+// still starting or a kept shell, and unverified with Stop's reason otherwise.
 func (s *Store) Close(ctx context.Context, handle string, guard Guard) CloseResult {
-	var (
-		held   *CloseResult
-		refuse func(herdr.Terminal) string
-		allow  func() bool
-	)
-	if guard != nil {
-		refuse = refuseBusy
-		allow = func() bool { held = guard(); return held == nil }
+	if guard == nil {
+		return CloseResult{Outcome: CloseUnverified, Reason: reasonCloseNoGuard}
 	}
+	var held *CloseResult
 	// The error is the reason's own fixed text, and the outcome says the rest.
-	stop, _ := s.stop(ctx, handle, refuse, allow)
+	stop, _ := s.stop(ctx, handle, refuseNotIdle, func() bool { held = guard(); return held == nil })
 	if held != nil {
 		return *held
 	}
-	if stop.Reason == ReasonStopBusy {
+	if stop.Reason == ReasonStopNotIdle {
 		return CloseResult{Outcome: CloseRetained, Reason: stop.Reason}
 	}
+	return s.closeResult(ctx, handle, stop)
+}
+
+// ForceClose is Close for a person who asked to end the run whatever it is doing:
+// it asks no guard and does not read what the terminal reports, so it can kill a
+// working agent. Stop's identity checks and the exit proof still apply.
+func (s *Store) ForceClose(ctx context.Context, handle string) CloseResult {
+	stop, _ := s.stop(ctx, handle, nil, nil)
+	return s.closeResult(ctx, handle, stop)
+}
+
+// closeResult is what Stop's answer for handle means for a close.
+func (s *Store) closeResult(ctx context.Context, handle string, stop StopResult) CloseResult {
 	proofCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeProofTimeout)
 	defer cancel()
 	if stop.Outcome == OutcomeStopped {

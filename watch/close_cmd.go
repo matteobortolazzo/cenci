@@ -134,7 +134,7 @@ func runClose(args []string) {
 	target := args[0]
 
 	fs := flag.NewFlagSet("close", flag.ExitOnError)
-	force := fs.Bool("force", false, "close even if the agent is busy, its status is unknown or babysit supervises it")
+	force := fs.Bool("force", false, "close even if the agent is busy, its status is unknown or babysit supervises it; a working agent is ended and loses its unsent work")
 	dryRun := fs.Bool("dry-run", false, "print the planned decisions without closing anything")
 	socketPath := fs.String("socket", ipc.DefaultSocketPath(), "IPC broadcast socket path")
 	_ = fs.Parse(args[1:])

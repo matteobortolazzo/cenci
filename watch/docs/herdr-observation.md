@@ -180,6 +180,11 @@ The order is deliberate where two rows match: a Core `failed` report outranks an
 open hook question, so the run counts in `summary.failed` and not in
 `summary.need_input`.
 
+`turn complete`, `workflow complete`, `interrupted` and `failed` do not alone
+let `cenci close` stop a run: without `--force` it also requires Core to report
+the terminal `done` or `idle`, so a run Core reports as `error` is kept
+([Herdr run identity](herdr-run-identity.md), Cleanup).
+
 A helper's `done` is never evidence about its parent. A babysit launch-target hold
 on the run's own repository and pull request turns `turn complete` or `unknown`
 into `escalated`. `workflow complete` replaces `turn complete` (still `done`) when

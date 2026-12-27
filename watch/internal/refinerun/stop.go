@@ -61,7 +61,6 @@ const (
 	reasonStopRunChanged       = "the run's Herdr terminal or its process no longer matches what was verified, so nothing was stopped"
 	reasonStopStale            = "the last check of the run took too long, so nothing was stopped; try again"
 	ReasonStopNotIdle          = "the run's Herdr terminal does not report done or idle, so nothing was stopped"
-	ReasonStopBusy             = "the run's Herdr terminal reports working or waiting for input, so nothing was stopped"
 	reasonStopHeld             = "the caller's last check held the run, so nothing was stopped"
 )
 
@@ -131,19 +130,11 @@ func (s *Store) StopIdle(ctx context.Context, handle string) (StopResult, error)
 	return s.stop(ctx, handle, refuseNotIdle, nil)
 }
 
-// refuseNotIdle is StopIdle's check of the final Core observation.
+// refuseNotIdle is the check StopIdle and Close make of the final Core
+// observation.
 func refuseNotIdle(term herdr.Terminal) string {
 	if !term.Idle() {
 		return ReasonStopNotIdle
-	}
-	return ""
-}
-
-// refuseBusy is Close's check of the final Core observation. It is weaker than
-// refuseNotIdle, because a finished run can report an error or nothing at all.
-func refuseBusy(term herdr.Terminal) string {
-	if term.Busy() {
-		return ReasonStopBusy
 	}
 	return ""
 }

@@ -354,25 +354,6 @@ func TestInspect_OnlyADoneOrIdleReportIsIdle(t *testing.T) {
 	}
 }
 
-func TestInspect_OnlyAWorkingOrBlockedReportIsBusy(t *testing.T) {
-	for tail, want := range map[string]bool{
-		`"status":{"state":"working"}`:                                   true,
-		`"status":{"state":"blocked"}`:                                   true,
-		`"status":{"state":"done"},"records":{"a":{"state":"working"}}`:  true,
-		`"status":null,"records":{"a":{"state":"blocked"}}`:              true,
-		`"status":{"state":"error"},"records":{"a":{"state":"working"}}`: false,
-		`"status":{"state":"done"},"records":{"a":{"state":"error"}}`:    false,
-		`"status":{"state":"idle"}`:                                      false,
-		`"title":"no status"`:                                            false,
-	} {
-		fakeCore(t, replyBody(`{"address":"t1a2b","name":"42-refine-0a1b2c3d","pid":4242,"created_ms":1,"state":"live",`+tail+`}`))
-		got, res := Inspect(context.Background(), reportedAddress)
-		if res != Present || got.Busy() != want {
-			t.Errorf("%s: busy = %v (%v), want %v", tail, got.Busy(), res, want)
-		}
-	}
-}
-
 func recordedIdentity() Identity {
 	return Identity{Address: reportedAddress, Name: reportedName, CreatedMs: reportedCreated, Pid: reportedPid, Instance: "core-1"}
 }
