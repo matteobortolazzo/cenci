@@ -163,9 +163,10 @@ func runGone(ctx context.Context, mark capacity.Handoff, entry refinerun.Entry, 
 			return false
 		}
 		// An entry with no launch ID matches no record, so the evidence has a row
-		// only while the terminal of that name may be the mark's own run.
+		// only while the terminal of that name may be the mark's own run, asked of
+		// the Core the mark names (#2130).
 		name := refinerun.Key{Repo: mark.Repo, Issue: mark.Ticket, Workflow: refinerun.WorkflowImplement}.TerminalName()
-		inv, err := coreInventoryFn([]capacity.Entry{{Socket: capacity.CoreSocket, Repo: mark.Repo, Window: name}})
+		inv, err := coreInventoryFn([]capacity.Entry{{Socket: capacity.CoreSocket, Repo: mark.Repo, Window: name, CoreEndpoint: mark.CoreEndpoint}})
 		return err == nil && inv.Complete && len(inv.Windows) == 0
 	}
 	return err == nil && entry.Result.Verdict == refinerun.VerdictExited
@@ -199,7 +200,13 @@ func dropGoneMarks(ledger capacityLedger, marks []capacity.Handoff, out io.Write
 			dropHandoff(ledger, mark, "reconcile", out)
 		case errors.Is(err, refinerun.ErrNoRun):
 			name := refinerun.Key{Repo: mark.Repo, Issue: mark.Ticket, Workflow: refinerun.WorkflowImplement}.TerminalName()
-			logf(out, "reconcile: capacity: %q keeps its mark: it has no run record, but terminal %q is not proven absent; if `herdr-core ls` shows it as finished, run `herdr-core rm <address>`\n", ref, name)
+			// The mark's own Core was asked (runGone), so the operator must ask
+			// the same one; its path is never printed.
+			onCore := ""
+			if mark.CoreEndpoint != "" {
+				onCore = " against the Core the run was launched on (set HC_SOCKET to it first)"
+			}
+			logf(out, "reconcile: capacity: %q keeps its mark: it has no run record, but terminal %q is not proven absent; if `herdr-core ls`%s shows it as finished, run `herdr-core rm <address>`\n", ref, name, onCore)
 		case err != nil || entry.Result.Verdict != refinerun.VerdictVerified:
 			logf(out, "reconcile: capacity: %q keeps its mark (run %s): %s\n", ref, mark.RunHandle, probeAnswer(entry, err))
 		}

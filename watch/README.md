@@ -424,7 +424,7 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
 | `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. Without `--repo`, a repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
 | `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Prints no `remote-control:` line and writes no Remote Control record; on Herdr Core a numbered launch is still tracked like any other (see [Tracked launches](#tracked-launches-on-herdr-core)). Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
-| `--reservation <holder-id>` | Set by cenci, not by hand: the 24-hex holder ID of the [admission ledger](#shared-worker-limit-and-the-admission-ledger) entry a babysit supervisor reserved for this repair. That one entry then does not block the launch, and the run takes its launch ID. The entry must be a `reserved` Herdr Core entry of the same repository, number and workflow (an entry of kind `implement`, `plan`, `replan` or `resume` is one of the `implement` workflow), or the result is `unknown` (exit `1`) and nothing launches; it is read again just before the spawn. Any other entry for the number still blocks. A malformed value, the tmux backend or an untracked launch exits `2`. The value is never echoed or passed to the launched terminal |
+| `--reservation <holder-id>` | Set by cenci, not by hand: the 24-hex holder ID of the [admission ledger](#shared-worker-limit-and-the-admission-ledger) entry a babysit supervisor reserved for this repair. That one entry then does not block the launch, and the run takes its launch ID. The entry must be a `reserved` Herdr Core entry of the same repository, number and workflow (an entry of kind `implement`, `plan`, `replan` or `resume` is one of the `implement` workflow) whose `coreEndpoint` is empty or the Core this launch would use, or the result is `unknown` (exit `1`) and nothing launches; it is read again just before the spawn. Any other entry for the number still blocks. A malformed value, the tmux backend or an untracked launch exits `2`. The value is never echoed or passed to the launched terminal |
 | `--json` | For a tracked run: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, `verdict`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. On Herdr Core that is every tracked `refine`, `implement`, `ci-repair`, `merge-repair` and `babysit-review` launch (see [Tracked launches](#tracked-launches-on-herdr-core)), with or without Remote Control: `requestedBy` is `none` when nothing requested it, including `--no-remote-control` and a config request the launch declines (`--agent codex`, `--unattended`), which prints its `remote-control: off: <reason>` line on stderr and still launches. On tmux only `refine` and `implement` qualify, with Remote Control requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`. Exit `2` before anything spawns, with nothing on stdout, together with `--dry-run` (a dry run has no run state), for an untracked Herdr launch, and for a tmux launch with no Remote Control request or whose config request is ineligible. The stderr line starts `cenci run: --json needs a tracked run:` and then says why (`--json reports refine, implement, ci-repair, merge-repair and babysit-review runs only`; `this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, --repo or a GitHub origin remote, and the host or the built-in sandboxCommand)`; or on tmux what to pass or set) |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
@@ -2874,8 +2874,11 @@ fan-out, not by this cap.
   read, a wait is dropped only when its owner pid is not alive. A wait written by schema 1
   has no owner and expires by time alone.
 - **Herdr Core entries.** A worker on Herdr Core has no tmux window: its entry carries
-  `"socket": "herdr-core"` and the launch ID of its run, and `cenci run --reservation`
-  launches under it. It is freed by the run record and Core, never by a tmux inventory: kept
+  `"socket": "herdr-core"`, the launch ID of its run and `coreEndpoint`, the socket path of
+  the Core its terminal is on (empty when that was not known), and `cenci run --reservation`
+  launches under it. A launch on another Core than the entry names, or one that cannot
+  resolve its own endpoint while the entry names one, is refused before anything is spawned.
+  The entry is freed by the run record and Core, never by a tmux inventory: kept
   while the run is active, starting or unknown, and freed once after a proven exit, or when
   there is no record and Core says no terminal has its name. An unreadable run store or a
   silent Core keeps it, and a restarted supervisor never adopts it. A `cenci run` that ended
@@ -2887,8 +2890,9 @@ fan-out, not by this cap.
   joined daemon session, so the agent's own session is not counted twice. The
   finished-worker release below never frees a Core entry; the handoff below does. Reading the
   run evidence takes no lock. A run is read through the Core its record stores; an entry with
-  no record is asked of the reader's own Core. Either probe (`herdr-core get`) can start
-  Core, from `cenci dispatch status` too.
+  no record is read through the Core its `coreEndpoint` names, and only one that names none
+  is asked of the reader's own Core. Either probe (`herdr-core get`) can start Core, another
+  than the reader's included, from `cenci dispatch status` too.
 - **Finished Herdr Core workers (#2053).** Inert until dispatch launches on Core (#1681): no
   production path creates a dispatch Core entry yet. Once a worker's run is verified `done`
   and its ticket carries `In Review`, `Input Needed` or `Planned` without `Working` (or the run
@@ -3028,14 +3032,16 @@ fan-out, not by this cap.
   window confirms it, a complete inventory with none releases it). Once the launcher process
   has exited (for the daemon, after a restart), the first complete inventory with no worker
   window frees an entry nobody retried; the same manual removal applies.
-- **Schema 3 and upgrading (#2051).** `ledger.json` is schema 3. Each entry also holds the
-  day of its daily-quota unit, a launch mark (a launch may have happened) and a Herdr Core
-  run handle, and the file holds the quota (`imported`, `day`, `used`) and the handoff marks
-  of released Core workers. A schema 1 or 2 file is read as it is (a schema 1 wait expires
-  by time alone) and a read never rewrites it; the next write stores schema 3 with the quota
-  marked as not imported. Any other schema is unreadable.
+- **Schema 4 and upgrading (#2051, #2130).** `ledger.json` is schema 4. Each entry also holds
+  the day of its daily-quota unit, a launch mark (a launch may have happened), a Herdr Core
+  run handle and `coreEndpoint` (the Core a Core worker is on), and the file holds the quota
+  (`imported`, `day`, `used`) and the handoff marks of released Core workers, which keep their
+  entry's `coreEndpoint`. Schemas 1, 2 and 3 are still read as they are (a schema 1 wait
+  expires by time alone) and a read never rewrites them; the next write stores schema 4, with
+  an empty `coreEndpoint` on what it read, and a schema 1 or 2 quota marked as not imported.
+  Any other schema is unreadable.
   **An older binary, or an older supervisor that is still running, admits nothing while the
-  schema 3 file exists**, starting with the new binary's first write. After an upgrade,
+  schema 4 file exists**, starting with the new binary's first write. After an upgrade,
   restart the daemon (`cenci daemon restart`), re-arm each babysit supervisor (`cenci babysit
   list` shows them; `cenci babysit stop <pr>`, then arm again) and restart any `cenci
   dispatch --interval` loop. The file needs no repair.

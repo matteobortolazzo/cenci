@@ -190,6 +190,8 @@ func (r *launchRig) assertResume(rolledBack bool) {
 func TestCoreLaunch_PassLaunchesOnCoreAndClaimsWorking(t *testing.T) {
 	r := newLaunchRig(t, coreReceipt)
 	t.Setenv("HC_TERMINAL_ID", "t1")
+	// A missing socket whose path is not clean: both sides store it cleaned.
+	t.Setenv("HC_SOCKET", "/nonexistent-cenci-test/x/..//core.sock")
 
 	log, err := r.tryPass(withQuota(r.cfg), plannedDeps())
 
@@ -212,6 +214,10 @@ func TestCoreLaunch_PassLaunchesOnCoreAndClaimsWorking(t *testing.T) {
 		e.LaunchID == "" || e.LaunchID != rec.Result.Record.LaunchID || e.RunHandle != rec.Handle || len(e.RunHandle) != 16 || e.UnitDay == "" {
 		t.Errorf("entry = %+v, want it confirmed with the scoped name, the launch ID %q and the handle %q", e, rec.Result.Record.LaunchID, rec.Handle)
 	}
+	// #2130: the entry names the Core of its launch's run record.
+	if want := "/nonexistent-cenci-test/core.sock"; e.CoreEndpoint != want || rec.Result.Record.Socket != want {
+		t.Errorf("entry coreEndpoint = %q, record socket = %q; want both %q", e.CoreEndpoint, rec.Result.Record.Socket, want)
+	}
 	if calls := r.coreCalls(); strings.Count(calls, "\n") != 1 || !strings.Contains(calls, "run --bg") {
 		t.Errorf("herdr-core calls = %q, want the one launch and no app-space read", calls)
 	}
@@ -219,6 +225,22 @@ func TestCoreLaunch_PassLaunchesOnCoreAndClaimsWorking(t *testing.T) {
 		t.Errorf("tmux launches = %v, want none", *r.spawned)
 	}
 	r.assertEdits(labelEdit{repo: coreRepo, number: coreTicket, add: []string{labelWorking}})
+}
+
+// #2130: an endpoint that does not resolve is not guessed.
+func TestCoreLaunch_AnUnresolvedEndpointIsAdmittedWithNone(t *testing.T) {
+	r := newLaunchRig(t, coreReceipt)
+	t.Setenv("HC_SOCKET", "relative/core.sock")
+
+	log, err := r.tryPass(withQuota(r.cfg), plannedDeps())
+
+	if err != nil {
+		t.Fatalf("applyDispatch: %v\n%s", err, log)
+	}
+	entries := r.snapshot().Entries
+	if len(r.launches) != 1 || len(entries) != 1 || entries[0].State != capacity.StateConfirmed || entries[0].CoreEndpoint != "" {
+		t.Errorf("launches = %d, entries = %+v; want one confirmed entry that names no Core\n%s", len(r.launches), entries, log)
+	}
 }
 
 // launchOne admits and launches one decision directly, so every ledger kind is

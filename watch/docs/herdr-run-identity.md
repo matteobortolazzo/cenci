@@ -105,13 +105,23 @@ empty for Core).
   address is unique per Core only. For a record with a `socket`, the recovery line
   says so, without the path.
 
-**An entry with no record is not pinned.** The capacity ledger names no Core, so
-dispatch and `cenci dispatch status` ask their own Core for the terminal's name, and a
-Core-armed supervisor the endpoint recorded at arm time (with none it reads no Core
-evidence and keeps the entry). On a host with two Cores such a reader can free the entry of a
-terminal on the other one. `cenci run` writes the record before it spawns, so this
-needs a record that was never written or was removed by hand. Closing it needs a
-ledger field (#2130).
+**An entry with no record is read through the Core its ledger entry names.** A Core
+ledger entry stores that endpoint in `coreEndpoint`, set at admission: the recorded
+endpoint of a Core-armed supervisor, or the one dispatch resolves, cleaned like the
+record's. A handoff mark keeps it. Dispatch, `cenci dispatch status` and every supervisor
+ask that Core for the terminal's name, whichever Core they use themselves. An empty value
+means the reader's own Core: the ambient one for dispatch and `cenci dispatch status`, and
+the endpoint recorded at arm time for a Core-armed supervisor (with none it reads no Core
+evidence and keeps every Core entry).
+
+- A record's `socket` wins: the entry's `coreEndpoint` is used only when there is no record.
+- It is host state, like `socket`: never printed, logged or put in an error.
+- `cenci run --reservation` refuses, before anything is spawned, an entry that names
+  another Core than the launch would use, and any entry that names one when the launch
+  endpoint does not resolve. So the stored name is where the terminal really is.
+- A read can contact, and so start, a Core other than the reader's own. One that does not
+  answer keeps the slot and uses part of the read's 20-second bound, and entries the read
+  does not reach keep theirs.
 
 ## Generation and conditional updates
 
@@ -278,8 +288,11 @@ A terminal killed whose launch kill fails leaves the ticket held as "not proven 
 ledger entry that names it: `socket` `herdr-core` plus its launch ID, which
 `cenci run --reservation` takes for the run. The ledger is a read-only consumer of the
 records (`Store.CapacityInventory`) and of Core. `active`, `starting` and `unknown` keep
-the slot; `exited` frees it. With no record, only Core answering that no terminal has the
-name (or a confirmed record of another launch holding it) frees it. A store that cannot
+the slot; `exited` frees it. With no record, two things free it: the Core the entry's
+`coreEndpoint` names (the reader's own when it names none) answering that no terminal has the
+name, or a confirmed record of another launch holding that name on the same Core. The record's
+`socket` and the entry's `coreEndpoint` count as the same Core when they are equal or either is
+empty; a name on another Core says nothing about this one. A store that cannot
 be read, or a Core that does not answer, keeps it. A `cenci run` that ended without an
 exit code keeps it too, for a 2-minute grace (`CoreLaunchGrace`) from the entry's last
 change while it has no confirmed record: a confirmed entry, or a `reserved` one that
@@ -287,8 +300,8 @@ carries a launch mark and whose launcher is gone. A marked reservation whose lau
 lives gets none, and nor does an unmarked one. The grace is a heuristic: an orphaned child
 slower than that can still create an uncounted terminal. An entry absorbs at most one
 joined daemon session. The read takes no lock and never deletes or rewrites a record.
-A probe (`herdr-core get`, pinned to a record's `socket` or not) can start Core, from
-`cenci dispatch status` too.
+A probe (`herdr-core get`, pinned to a record's `socket`, an entry's `coreEndpoint` or
+neither) can start Core, from `cenci dispatch status` too.
 
 **Supervision (#1682)** keys a repair by the pull request number and the `pr`
 workflows, under the repo-scoped terminal name (there is no bare Herdr form for

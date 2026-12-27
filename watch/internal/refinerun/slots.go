@@ -1,6 +1,7 @@
 package refinerun
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -52,9 +53,11 @@ func (s *Store) CapacityInventory(ctx context.Context, entries []capacity.Entry)
 //     that is exited a dead row; it is read through the endpoint the record
 //     stores, or the ambient Core when it stores none;
 //   - with no record, the entry has no row only when another launch's confirmed
-//     record holds its terminal name, or the Core at socket (empty: the ambient
-//     one) says no terminal has that name; while a record file cannot be read, or
-//     Core does not answer, it is kept.
+//     record holds its terminal name, or the Core the entry names says no
+//     terminal has that name; an entry naming none is judged by the Core at
+//     socket (empty: the ambient one). A record on another named Core than the
+//     entry's does not count. While a record file cannot be read, or Core does
+//     not answer, it is kept.
 //
 // A store that cannot be listed or trusted is an incomplete inventory, which
 // frees nothing, with its error. An unreadable record that held an entry back
@@ -90,7 +93,7 @@ func (s *Store) CapacityInventoryAt(ctx context.Context, socket string, entries 
 			continue
 		case len(unreadable) > 0:
 			keptBy = mapErr(unreadable[0])
-		case nameTakenByAnother(recs, e) || (ctx.Err() == nil && s.probeHerdr(ctx, socket, e.Window) == herdr.Absent):
+		case nameTakenByAnother(recs, e) || (ctx.Err() == nil && s.probeHerdr(ctx, cmp.Or(e.CoreEndpoint, socket), e.Window) == herdr.Absent):
 			continue
 		}
 		inv.Windows = append(inv.Windows, capacity.Window{LaunchID: e.LaunchID})
@@ -145,11 +148,14 @@ func (s *Store) recordRow(ctx context.Context, nr namedRecord) capacity.Window {
 }
 
 // nameTakenByAnother reports whether a confirmed record of another launch in e's
-// repository holds e's terminal name: the terminal of that name is that run's.
+// repository holds e's terminal name: the terminal of that name is that run's. A
+// name is one Core's, so a record and an entry naming different Cores say nothing
+// about each other; either naming none counts as the same Core.
 func nameTakenByAnother(recs []namedRecord, e capacity.Entry) bool {
 	for _, nr := range recs {
 		if nr.rec.Status == StatusConfirmed && nr.rec.Name == e.Window && nr.rec.LaunchID != e.LaunchID &&
-			strings.EqualFold(nr.rec.Repo, e.Repo) {
+			strings.EqualFold(nr.rec.Repo, e.Repo) &&
+			(e.CoreEndpoint == "" || nr.rec.Socket == "" || nr.rec.Socket == e.CoreEndpoint) {
 			return true
 		}
 	}
