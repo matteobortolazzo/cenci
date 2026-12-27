@@ -221,10 +221,10 @@ unchanged. No other kind was captured.
 
 A second run, where the model called `AskUserQuestion`, sent a
 `PermissionRequest` hook with `tool_name` `AskUserQuestion` and also a
-`Notification` of kind `permission_prompt`. The daemon records
-`permission-request` as the source for a `PermissionRequest`, so the kept
-`input-tool:` source may not protect a Claude `AskUserQuestion`. The order of
-that hook relative to `PreToolUse` was not observed.
+`Notification` of kind `permission_prompt`. For an input tool's
+`PermissionRequest` the daemon records `input-tool:<name>`, the same source as
+that tool's `PreToolUse`, so the question is protected in either hook order. The
+order of that hook relative to `PreToolUse` was not observed.
 
 ## Earlier versions
 

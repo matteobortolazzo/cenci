@@ -63,6 +63,11 @@ func TestAttentionSourceClassification(t *testing.T) {
 		want  string
 	}{
 		{ipc.HookEvent{EventType: "PermissionRequest"}, "permission-request"},
+		{ipc.HookEvent{EventType: "PermissionRequest", ToolName: "Bash"}, "permission-request"},
+		{ipc.HookEvent{EventType: "PermissionRequest", ToolName: "AskUserQuestion"}, "input-tool:AskUserQuestion"},
+		{ipc.HookEvent{EventType: "PermissionRequest", ToolName: "request_user_input"}, "input-tool:request_user_input"},
+		{ipc.HookEvent{EventType: "PermissionRequest", ToolName: "EnterPlanMode"}, "input-tool:EnterPlanMode"},
+		{ipc.HookEvent{EventType: "PermissionRequest", ToolName: "ExitPlanMode"}, "input-tool:ExitPlanMode"},
 		{ipc.HookEvent{EventType: "PreToolUse", ToolName: "request_user_input"}, "input-tool:request_user_input"},
 		{ipc.HookEvent{EventType: "Notification", NotificationType: "permission_prompt"}, "notification:permission_prompt"},
 	}
