@@ -881,6 +881,42 @@ func TestResult_FinishedUnprovenOnlyForTheRunsOwnFinishedTerminal(t *testing.T) 
 	}
 }
 
+// KeptShell and EndedListed are how a close tells a kept shell, and an ended run
+// whose terminal Core still lists, from every other verdict (#1744).
+func TestResult_KeptShellAndEndedListed(t *testing.T) {
+	finished := finishedWorld()
+	cases := []struct {
+		name              string
+		atRun             world // what Confirm sees; the zero world records no evidence
+		check             world
+		keptShell, listed bool
+	}{
+		{"matching terminal, no launch process", healthyWorld(), modified(healthyWorld(), func(w *world) { w.procs = 0 }), true, false},
+		{"live terminal, another pid", healthyWorld(), modified(healthyWorld(), func(w *world) { w.term.Pid++ }), true, false},
+		{"live terminal with no pid", healthyWorld(), modified(healthyWorld(), func(w *world) { w.term.Pid = 0 }), false, false},
+		{"live terminal, another address and pid", healthyWorld(), modified(healthyWorld(), func(w *world) { w.term.Address, w.term.Pid = "t9", w.term.Pid+1 }), false, false},
+		{"another terminal name, processes alive", healthyWorld(), modified(healthyWorld(), func(w *world) { w.term.Name = "7-refine"; w.term.Pid++ }), false, false},
+		{"no recorded evidence", world{}, healthyWorld(), false, false},
+		{"recorded process start changed", healthyWorld(), modified(healthyWorld(), func(w *world) { w.host.Start = "9001@" + testBootID }), false, false},
+		{"verified", healthyWorld(), healthyWorld(), false, false},
+		{"finished and proven exited", healthyWorld(), finished, false, true},
+		{"gone and proven exited", healthyWorld(), modified(healthyWorld(), func(w *world) { w.core = herdr.Absent; w.procs = 0 }), false, false},
+		{"finished, processes alive", healthyWorld(), modified(finished, func(w *world) { w.procs = 1 }), false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := herdrRun(t, tc.atRun, tc.check, containerPlacement)
+
+			res, err := s.Lookup(context.Background(), testKey())
+
+			if err != nil || res.KeptShell() != tc.keptShell || res.EndedListed() != tc.listed {
+				t.Fatalf("Lookup = %v (%q), %v; KeptShell, EndedListed = %v, %v; want %v, %v",
+					res.State, res.Reason, err, res.KeptShell(), res.EndedListed(), tc.keptShell, tc.listed)
+			}
+		})
+	}
+}
+
 // confirmCase is a reservation whose record moves on while its Process probe
 // runs: interfere acts through a second store, as another cenci run would.
 type confirmCase struct {

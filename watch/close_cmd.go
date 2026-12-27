@@ -2,18 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/closecmd"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -84,13 +88,44 @@ func gitRepoRoot() string {
 	return strings.TrimSpace(string(out))
 }
 
+// currentRepo returns the `owner/name` of the checkout containing the working
+// directory, resolved as `cenci run` keys its records. It is "" when there is
+// confirmed to be no repository or GitHub origin, and with an error when the
+// origin cannot be read; either way no Herdr run is stopped.
+func currentRepo() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("the working directory cannot be read, so no Herdr run is stopped: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), repoResolveTimeout)
+	defer cancel()
+	id, github, err := ticketstate.ResolveLaunch(ctx, dir)
+	switch {
+	case errors.Is(err, ticketstate.ErrOriginUnreadable):
+		msg := "the GitHub origin of this checkout cannot be read, so no Herdr run is stopped"
+		if detail := ticketstate.FailureDetail(err); detail != "" {
+			msg += ": " + detail
+		}
+		return "", errors.New(msg)
+	case err != nil || !github:
+		return "", nil
+	}
+	return id.Repo.Owner + "/" + id.Repo.Name, nil
+}
+
+// repoResolveTimeout bounds the git calls of currentRepo.
+const repoResolveTimeout = 10 * time.Second
+
 // runClose implements `cenci close <ticket-number|window-name> [--force]
 // [--dry-run] [--socket PATH]`. It resolves the target against the daemon's
 // live window registry (never re-derives a tmux target itself) and closes
 // every matched window that isn't running/waiting for input, unless --force
-// is given. Each closed window's process tree is killed first (#1253). See
-// internal/closecmd for the matching/kill/guard logic; this function only
-// parses flags and renders the result.
+// is given. Each closed window's process tree is killed first (#1253). It then
+// stops the matching Herdr runs of the current repository that are finished
+// (#1744). See internal/closecmd for the matching/kill/guard logic; this
+// function only parses flags and renders the result. Exit 1 when the daemon
+// cannot be read, a kill failed, the run store cannot be read or a real run
+// leaves a Herdr run open.
 func runClose(args []string) {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(os.Stderr, "cenci close: usage: cenci close <ticket-number|window-name> [--force] [--dry-run] [--socket PATH]")
@@ -99,8 +134,8 @@ func runClose(args []string) {
 	target := args[0]
 
 	fs := flag.NewFlagSet("close", flag.ExitOnError)
-	force := fs.Bool("force", false, "close windows even if the agent is running or needs input")
-	dryRun := fs.Bool("dry-run", false, "print close/skip decisions without killing any window")
+	force := fs.Bool("force", false, "close even if the agent is busy, its status is unknown or babysit supervises it; a working agent is ended and loses its unsent work")
+	dryRun := fs.Bool("dry-run", false, "print the planned decisions without closing anything")
 	socketPath := fs.String("socket", ipc.DefaultSocketPath(), "IPC broadcast socket path")
 	_ = fs.Parse(args[1:])
 
@@ -121,19 +156,129 @@ func runClose(args []string) {
 		Guard:         babysitCloseGuard(),
 		KillProcesses: killProcessesFunc(windowproc.New(os.Stderr)),
 	})
-	if err != nil && len(decisions) == 0 {
-		// Daemon unreachable (or every match failed to kill): fail safe, no
-		// partial output.
+	// Without a snapshot no run can be told busy, so nothing is stopped.
+	if errors.Is(err, closecmd.ErrNoSnapshot) {
 		fmt.Fprintf(os.Stderr, "cenci close: %v\n", err)
 		os.Exit(1)
 	}
 
-	printCloseDecisions(os.Stdout, target, decisions)
+	printCloseDecisions(os.Stdout, decisions)
 
+	failed := false
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cenci close: %v\n", err)
+		failed = true
+	}
+
+	// A failed window kill says nothing about the Herdr runs, so go on. An origin
+	// that cannot be read leaves repo empty, which stops nothing and lists the
+	// matching runs.
+	repo, rerr := currentRepo()
+	runs, err := closecmd.CloseRuns(context.Background(), closecmd.RunOpts{
+		Target:       target,
+		Repo:         repo,
+		Force:        *force,
+		DryRun:       *dryRun,
+		SocketPath:   *socketPath,
+		ReadSnapshot: dispatch.ReadSnapshot,
+		Store:        refinerun.New(refinerun.Dir(), refinerun.Options{}),
+		Babysit:      closecmd.BabysitHold(""),
+		Timeout:      sandbox.GraceFromEnv() + sandbox.CloseKillMargin,
+	})
+	printRunDecisions(os.Stdout, *dryRun, runs)
+	// With no matching run, the unreadable origin kept nothing from being closed.
+	// It fails nothing by itself: a run it left open is counted below.
+	if rerr != nil && len(runs) > 0 {
+		fmt.Fprintf(os.Stderr, "cenci close: %v\n", rerr)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cenci close: %v\n", err)
+		failed = true
+	}
+	if open := leftOpen(runs); open > 0 && !*dryRun {
+		noun := "runs"
+		if open == 1 {
+			noun = "run"
+		}
+		fmt.Fprintf(os.Stderr, "cenci close: %d Herdr %s left open\n", open, noun)
+		failed = true
+	}
+	if failed {
 		os.Exit(1)
 	}
+}
+
+// leftOpen counts the runs that were not closed.
+func leftOpen(runs []closecmd.RunDecision) int {
+	n := 0
+	for _, d := range runs {
+		if d.Outcome != refinerun.CloseClosed {
+			n++
+		}
+	}
+	return n
+}
+
+// printRunDecisions writes one line per Herdr run: the outcome, the run, the
+// fixed reason and what a person can do about it. It carries no generation,
+// launch ID, container or path.
+func printRunDecisions(w io.Writer, dryRun bool, runs []closecmd.RunDecision) {
+	for _, d := range runs {
+		outcome := d.Outcome.String()
+		if dryRun {
+			outcome = "would be " + outcome
+		}
+		name := d.Name
+		if name == "" {
+			name = "unknown run"
+		}
+		if d.Address != "" {
+			name += " (" + d.Address + ")"
+		}
+		_, _ = fmt.Fprintf(w, "%s %s: %s%s\n", outcome, name, d.Reason, runHint(d))
+	}
+}
+
+// runHint is the end of a run's line. `cenci runs stop` is named for every run
+// with a handle, followed by what it still waits for when it would refuse now. A
+// kept shell's handle is named without that command, which refuses it, and only
+// one running another process is said to be another run.
+func runHint(d closecmd.RunDecision) string {
+	switch {
+	case d.Outcome == refinerun.CloseClosed:
+		if d.Listed {
+			return "; still listed, remove it with herdr-core rm " + d.Address
+		}
+		return ""
+	case d.KeptShell:
+		hint := " — no agent process was found and it may still be starting, so run this again; end it by hand only if it stays this way"
+		if d.OtherProcess {
+			hint = " — it is not the recorded run, so end it by hand"
+		}
+		if d.Handle != "" {
+			hint += " (handle " + d.Handle + ")"
+		}
+		return hint
+	case d.Handle == "":
+		return " — cenci runs ls"
+	}
+	var waits []string
+	if d.StoreUnreadable {
+		waits = append(waits, "the unreadable record is repaired or removed")
+	}
+	// A reservation has no address.
+	if d.Address == "" {
+		waits = append(waits, "the run has a confirmed terminal")
+	}
+	hint := " — cenci runs stop " + d.Handle
+	if len(waits) > 0 {
+		hint += " once " + strings.Join(waits, " and ")
+	}
+	// A guard holds only a verified run of a readable store, so --force helps it.
+	if d.Forceable {
+		hint += ", or use --force"
+	}
+	return hint
 }
 
 // printCloseDecisions renders the outcome of `cenci close`. Zero matches is a
@@ -143,7 +288,7 @@ func runClose(args []string) {
 // spurious warning (#522). Both the zero-match and has-matches cases exit 0
 // since cleanup running after a window is already gone is expected
 // (idempotent).
-func printCloseDecisions(w io.Writer, target string, decisions []closecmd.Decision) {
+func printCloseDecisions(w io.Writer, decisions []closecmd.Decision) {
 	for _, d := range decisions {
 		switch d.Action {
 		case closecmd.ActionClosed:

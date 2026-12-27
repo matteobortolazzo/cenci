@@ -264,8 +264,10 @@ the address for reuse is not detected. Dispatch adds these bounds:
   the fresh snapshot read does not remove that. So dispatch calls `StopIdle`: the final Core
   read must also report `status.state` `done` or `idle` with no record in any other state,
   and **a terminal that resumed is not killed**. The program writes that report, so it can
-  only refuse a kill. `cenci runs stop` does not check it, and neither does the slot handoff,
-  which can still free the slot of a worker that resumed.
+  only refuse a kill. `cenci close` without `--force` makes the same check but also takes
+  `error` (see Cleanup below).
+  `cenci runs stop` does not check the report, and neither does the slot handoff, which can
+  still free the slot of a worker that resumed.
 - Dispatch gives `Store.Stop` a 5s deadline counted from just before that fresh read, so the
   kill can follow up to that much later. Text typed in that gap can be lost.
 - The sandbox launch kill after a successful terminal kill keeps its own bound, so a close can
@@ -302,6 +304,47 @@ Core endpoint (the record's, else the ambient one resolved once), the evidence r
 action, and the record's owner re-checked last. It never deletes a record; the store
 does that on a proven exit. `unknown` permits neither closing a terminal nor removing
 a worktree. A kept shell at a run's address is not the run, and is not `active`.
+
+`cenci close` does this through `Store.ClosePlan` (read-only) and `Store.Close`
+(`Store.Stop`, then a bounded wait for `exited`), which the daemon's own closes
+should reuse. `Store.ForceClose` is `cenci close --force` alone: never an
+unattended caller's. A caller keeps these rules:
+
+- Kill only through `Store.Stop`, and report `closed` only on a proven exit.
+  Core keeps a killed terminal listed as `finished`; never remove it.
+- Pass `Close` or `ForceClose` only a run planned `closed` and not yet ended.
+  `retained` (still starting or a kept shell) and `unverified` are reported,
+  never stopped.
+- While any record is unreadable, `Stop` refuses every handle, so a verified run
+  is planned `unverified`. It keeps its handle, like a run still starting: name
+  `cenci runs stop <handle>` with what it waits for (a readable store, a
+  confirmed terminal).
+- The busy guard is the caller's: read the daemon's published status before the
+  stop, and close only `turn complete`, `workflow complete`, `interrupted`
+  and `failed`. No status, or no snapshot, keeps the run. A babysit supervisor
+  holds it too, and an unreadable babysit state is `unverified`. Pass the same
+  check to `Close` as its `Guard`: it runs after the stop's slow probes and just
+  before the final identity read, so the 500ms cap on that read still holds.
+  The published status can lag Core by up to 60s (above), so that final read
+  also requires `status.state` `done`, `idle` or `error`, with helper records
+  readable and none busy. `error` is what Core reports for a `failed` run, and
+  only `close` takes it: `StopIdle`, which no person watches, stays `done` or
+  `idle`. Anything else (`working`, `blocked`, unknown, unreadable or absent)
+  makes the run `retained`.
+- The guards are required. `Close` with a nil `Guard` stops nothing, and
+  `closecmd.CloseRuns` without its babysit guard (unless forced) or its snapshot
+  reader stops nothing and returns `ErrNoGuard`. Only `ForceClose` skips the
+  guard and the idle check; it can kill a working agent.
+- A published owned row with no readable record is `unverified`, also outside a
+  repository. Only a row named as an unreadable record of the target (the name,
+  or the name followed by `-`) is left to that record's line.
+- Match the current repository's records only, and stop nothing outside one.
+  There an unreadable record may be any run, so a target that starts with a
+  number gets an `unverified` line. An origin git cannot read stops nothing,
+  like "outside"; git's failure is printed only when a run matches.
+- An older release's ended run is silent only when Core says its terminal is
+  absent.
+- Pipeline state files never prove that a run may be closed.
 
 **Worktree reclaim (#1909)**, both the daemon pass and `cenci worktrees`, reads
 `Owned` (every record, so it works with the daemon down) through
