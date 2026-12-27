@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
@@ -664,6 +665,88 @@ func shiftStart(t *testing.T, s string) string {
 	return "1999-01-01T00:00:00Z"
 }
 
+// waitLaunchEnv returns the last launch proof read for the process. It never
+// fails the test itself, so a caller can assert every result.
+//
+// A process read just after Start can show an empty, unreadable or parent
+// environment, so an unproven result is read again until limit passes. Yes and
+// no are final.
+func waitLaunchEnv(pid int, start, id string, limit time.Duration) launchProof {
+	deadline := time.Now().Add(limit)
+	for {
+		proof := launchEnvMatches(pid, start, id)
+		if proof != proofUnproven || !time.Now().Before(deadline) {
+			return proof
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestHostProcWaitLaunchEnv(t *testing.T) {
+	alive := procInfo{ppid: 7, state: 'S', start: hostTestStart}
+	type envRead struct {
+		data []byte
+		err  error
+	}
+	empty := envRead{}
+	noEntry := envRead{data: environ("PATH=/bin", "HOME=/x")}
+	denied := envRead{err: syscall.EACCES}
+	entry := envRead{data: environ("PATH=/bin", launchEntry(hostTestID))}
+
+	// long is never reached by a correct wait: those cases end on a proof.
+	// short is what the case whose entry never appears waits out.
+	const long, short = 2 * time.Second, 100 * time.Millisecond
+	const alwaysAlive, moreThanOne = -1, -1
+	tests := []struct {
+		name  string
+		reads []envRead // one per environment read; the last one repeats
+		// aliveProcReads is how many process reads find the process before it
+		// is gone. An attempt whose environment read is empty or fails takes
+		// one; one that reads an environment takes two, before and after it.
+		aliveProcReads int
+		limit          time.Duration
+		want           launchProof
+		wantEnvReads   int
+	}{
+		{"an empty environ then the entry proves yes", []envRead{empty, entry}, alwaysAlive, long, proofYes, 2},
+		{"an environ without the entry then the entry proves yes", []envRead{noEntry, entry}, alwaysAlive, long, proofYes, 2},
+		{"a permission error then the entry proves yes", []envRead{denied, entry}, alwaysAlive, long, proofYes, 2},
+		{"an entry that never appears is unproven after retries", []envRead{noEntry}, alwaysAlive, short, proofUnproven, moreThanOne},
+		{"an already gone process proves no on the first attempt", []envRead{noEntry}, 0, long, proofNo, 0},
+		{"a process gone after unproven reads proves no at the next attempt", []envRead{empty, denied, entry}, 2, long, proofNo, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			procReads, envReads := 0, 0
+			fakeHostProc(t, func(int) (procInfo, error) {
+				procReads++
+				if tc.aliveProcReads != alwaysAlive && procReads > tc.aliveProcReads {
+					return procInfo{}, errNoProcess
+				}
+				return alive, nil
+			}, func(int) ([]byte, bool, error) {
+				read := tc.reads[min(envReads, len(tc.reads)-1)]
+				envReads++
+				return read.data, false, read.err
+			})
+
+			if got := waitLaunchEnv(4242, hostTestStart, hostTestID, tc.limit); got != tc.want {
+				t.Errorf("waitLaunchEnv = %d, want %d", got, tc.want)
+			}
+			switch {
+			case tc.wantEnvReads == moreThanOne && envReads <= 1:
+				t.Errorf("environment reads = %d, want more than 1", envReads)
+			case tc.wantEnvReads != moreThanOne && envReads != tc.wantEnvReads:
+				t.Errorf("environment reads = %d, want %d", envReads, tc.wantEnvReads)
+			}
+			// The first read that finds no process ends the wait.
+			if tc.aliveProcReads != alwaysAlive && procReads != tc.aliveProcReads+1 {
+				t.Errorf("process reads = %d, want %d", procReads, tc.aliveProcReads+1)
+			}
+		})
+	}
+}
+
 func TestHostProcRealProcessLifecycle(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no host process reader on this platform")
@@ -699,16 +782,17 @@ func TestHostProcRealProcessLifecycle(t *testing.T) {
 		t.Fatalf("checkCoreInstance = %d, want same", got)
 	}
 
-	proof := launchEnvMatches(pid, info.start, hostTestID)
-	wrong := launchEnvMatches(pid, info.start, hostTestOther)
 	if runtime.GOOS == "linux" {
-		if proof != proofYes {
-			t.Fatalf("launchEnvMatches = %d, want yes", proof)
+		const limit = 2 * time.Second
+		if proof := waitLaunchEnv(pid, info.start, hostTestID, limit); proof != proofYes {
+			t.Fatalf("waitLaunchEnv = %d after a limit of %v, want yes", proof, limit)
 		}
-	} else if proof != proofUnproven {
+	} else if proof := launchEnvMatches(pid, info.start, hostTestID); proof != proofUnproven {
 		t.Fatalf("Darwin launchEnvMatches = %d, want unproven (never verified)", proof)
 	}
-	if wrong != proofUnproven {
+	// Only after the launch ID was proven on Linux: before that, another ID
+	// reads unproven whatever the check does.
+	if wrong := launchEnvMatches(pid, info.start, hostTestOther); wrong != proofUnproven {
 		t.Fatalf("another launch id = %d, want unproven", wrong)
 	}
 
