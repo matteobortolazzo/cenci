@@ -33,9 +33,11 @@ tty) while the client keeps running.
 Since [#2100](https://github.com/matteobortolazzo/cenci/issues/2100),
 `cenci format-stream` reports a Claude batch run's state from its result stream
 ([the adapter](status-hook-cutover.md#claude-batch-adapter)). The two Claude
-`ci-repair` rows below run that command and predate the adapter: they show the
-gap it covers, not the current behavior. The other batch rows run `claude -p`
-directly, without the formatter.
+`ci-repair` rows below run that command, on the host and in a container, and
+show `working` then `done` with the adapter
+([`watch-integration` run](https://github.com/matteobortolazzo/cenci/actions/runs/52036137400/job/160894000213)).
+The other batch rows run `claude -p` directly, without the formatter, so the
+verdict above still describes the client without it.
 
 ### Failed checks in attended runs
 
@@ -91,7 +93,7 @@ Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container row
 | Claude Code | batch | host | background | Claude Code 2.1.358, Core 0.1.23 | observed fail |
 | Claude Code | batch | host | child | Claude Code 2.1.358, Core 0.1.23 | observed fail |
 | Claude Code | batch | host | failure | Claude Code 2.1.358, Core 0.1.23 | observed fail |
-| Claude Code | batch | host | ci-repair | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | host | ci-repair | Claude Code 2.1.358, Core 0.1.23 | observed pass |
 | Codex | attended | host | session-start | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | attended | host | active | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | attended | host | idle-without-completion | Codex 0.180.0, Core 0.1.23 | observed pass |
@@ -133,7 +135,7 @@ Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container row
 | Claude Code | batch | container | background | Claude Code 2.1.358, Core 0.1.23 | observed fail |
 | Claude Code | batch | container | child | Claude Code 2.1.358, Core 0.1.23 | observed fail |
 | Claude Code | batch | container | failure | Claude Code 2.1.358, Core 0.1.23 | observed fail |
-| Claude Code | batch | container | ci-repair | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | ci-repair | Claude Code 2.1.358, Core 0.1.23 | observed pass |
 | Codex | attended | container | session-start | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | attended | container | active | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | attended | container | idle-without-completion | Codex 0.180.0, Core 0.1.23 | observed pass |
