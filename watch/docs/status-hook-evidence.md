@@ -32,7 +32,7 @@ tty) while the client keeps running.
 
 ### Failed checks in attended runs
 
-In both placements, Claude Code passed every attended check. Codex failed three:
+In both placements, Claude Code passed every attended check. Codex failed three, and no ticket in the [#1677](https://github.com/matteobortolazzo/cenci/issues/1677) series budgets a fix for it reporting `done` while work runs or a question is open:
 
 - `background` and `child`: it reported `done` while the work was still alive.
 - `choice`: it never reported `blocked`, and reported `done` while the question
@@ -60,7 +60,7 @@ does not fail the test.
 
 ### Result rows
 
-Container rows come from the pull request's `watch-integration` job.
+Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
 
 | Client | Mode | Placement | Check | Versions | Result |
 |---|---|---|---|---|---|
@@ -95,7 +95,7 @@ Container rows come from the pull request's `watch-integration` job.
 | Codex | attended | host | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | attended | host | failure | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | attended | host | choice[^codex-choice] | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Codex | attended | host | resume | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | host | resume[^codex-choice] | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | batch | host | session-start | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | active | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | idle-without-completion | Codex 0.180.0, Core 0.1.23 | observed fail |
@@ -137,7 +137,7 @@ Container rows come from the pull request's `watch-integration` job.
 | Codex | attended | container | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | attended | container | failure | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | attended | container | choice[^codex-choice] | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Codex | attended | container | resume | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | resume[^codex-choice] | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Codex | batch | container | session-start | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | container | active | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | container | idle-without-completion | Codex 0.180.0, Core 0.1.23 | observed fail |
@@ -151,13 +151,13 @@ Container rows come from the pull request's `watch-integration` job.
 
 [^codex-choice]: The run enables `default_mode_request_user_input`, which
     Codex labels as under development. With `gpt-6.1-terra`, Codex 0.180.0
-    offers only `request_user_input_async`, which does not hold the turn.
+    offers only `request_user_input_async`, which does not hold the turn. Any new turn passes `resume`, because the answer is a newly typed message.
 
 ### Hook cost on the host
 
 `TestNativeHookCostHost` runs one text turn with the Watch plugin off and on (stub
 bootstrap). The 9 subprocesses are 4 wrappers, 4 `cenci notify` and 1 bootstrap.
-Latency, model's last byte to `done` in Core (off) or daemon (on), is one sample.
+Latency, model's last byte to `done` in Core (off) or daemon (on), is one sample: these are one local run's figures (2026-12-26), and CI's differ.
 
 | Client | Mode | Status hooks | Hook invocations | Subprocesses | Latency to done |
 |---|---|---|---|---|---|
@@ -228,7 +228,7 @@ exited or before stopping the attended terminal.
 
 ## Unavailable or still unverified
 
-No physical phone was available for [#1524](https://github.com/matteobortolazzo/cenci/issues/1524).
+The built sandbox image and real accounts are still unobserved. No physical phone was available for [#1524](https://github.com/matteobortolazzo/cenci/issues/1524).
 That acceptance run must show normal status without routine Watch forwarding.
 
 [#1756](https://github.com/matteobortolazzo/cenci/issues/1756) shipped the
