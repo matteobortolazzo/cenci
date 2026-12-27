@@ -492,6 +492,15 @@ check_regs REGISTRATION_REPLY=core
 assert_contains "$DOCTOR_OUTPUT" 'Codex Watch registrations select Herdr Core'
 check_regs REGISTRATION_REPLY=drift
 assert_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations differ'
+# A pilot bundle is a warning, never a match, and leaves the exit status (#2097).
+check_regs REGISTRATION_REPLY=pilot
+for label in Claude Codex; do
+    assert_contains "$DOCTOR_OUTPUT" "  ! $label Watch registrations are a pilot bundle without status hooks. Restore the released plugin when the pilot ends. If you did not set up a pilot, run cenci update."
+done
+assert_not_contains "$DOCTOR_OUTPUT" 'match the hook publisher'
+# Scoped to the registration lines: other doctor checks own their own wording.
+grep -F 'Watch registrations' "$DOCTOR_OUTPUT" > "$WORK/pilot-registrations"
+assert_not_contains "$WORK/pilot-registrations" 'unknown'
 check_regs REGISTRATION_REPLY=watch REGISTRATION_EXIT=1
 assert_contains "$DOCTOR_OUTPUT" 'Codex Watch registrations unknown'
 assert_not_contains "$DOCTOR_OUTPUT" 'match the hook publisher'
