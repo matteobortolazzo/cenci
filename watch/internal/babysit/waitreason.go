@@ -91,6 +91,15 @@ func clearWait(s *State) {
 	s.WaitReason, s.WaitDetail, s.ClearCommand = "", "", ""
 }
 
+// dropTargetWait forgets a wait recorded for the launch-target hold, whose clear
+// command names tmux, and records what still needs a human (#2046).
+func dropTargetWait(s *State) {
+	if s.WaitReason == reasonLaunchTargetMissing {
+		clearWait(s)
+		recordNeedsInput(s)
+	}
+}
+
 // recordWait stores one wait.
 func recordWait(s *State, reason, detail, command string) {
 	s.WaitReason = sanitizeBounded(reason, workerNoteMaxLen)
@@ -124,8 +133,9 @@ func needsHumanNote(pr string, keys []string) string {
 // command that clears it, from the state alone. The order is fixed: launch target,
 // head move, untrusted keys, actor-held keys, branch update, CI cap, merge cap,
 // then the discussion keys a worker could not handle; when none applies the PR is
-// merged by hand. A status that is not needs-input leaves what its tick's own site
-// recorded.
+// merged by hand. The merge cap also applies when this tick recorded it for a
+// notice not yet sent (#2046: a Core target sends none). A status that is not
+// needs-input leaves what its tick's own site recorded.
 func recordNeedsInput(s *State) {
 	if s.Status != "needs-input" {
 		return
@@ -148,7 +158,7 @@ func recordNeedsInput(s *State) {
 		recordWait(s, branchUpdateHoldNote(s), "", resetCommand(pr))
 	case s.CIRepairPaused:
 		recordWait(s, reasonCIRetryCap, fmt.Sprintf("ci-repair attempts: %d/%d", s.FixAttempts, fixCap), resetCommand(pr))
-	case s.ConflictNotifiedSHA != "":
+	case s.ConflictNotifiedSHA != "" || s.WaitReason == reasonMergeRepairRetryCap:
 		recordWait(s, reasonMergeRepairRetryCap, mergeRepairDetail(s), resetCommand(pr))
 	default:
 		if keys := needsHumanDiscussionKeys(s); len(keys) > 0 {

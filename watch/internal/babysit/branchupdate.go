@@ -115,8 +115,10 @@ type branchUpdateTick struct {
 	conflictHeld bool
 	// launched names the branch writer this tick launched ("" when none), and
 	// waiting says a repair was refused for capacity and will launch later.
+	// blocked says `cenci run` found another run holding the PR (#2046).
 	launched string
 	waiting  bool
+	blocked  bool
 	// live reads (once per tick) the repair workers of this PR.
 	live func() (workerLiveness, error)
 	// checkpoint persists the state before the call (nil: not persisted).
@@ -169,6 +171,9 @@ func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issue
 		return false, false, nil
 	case bt.waiting:
 		fmt.Printf("PR #%s: branch update deferred: a repair is waiting for capacity\n", s.PR)
+		return false, false, nil
+	case bt.blocked:
+		fmt.Printf("PR #%s: branch update deferred: another run holds this PR\n", s.PR)
 		return false, false, nil
 	}
 	if bt.live != nil {
@@ -345,6 +350,12 @@ func notifyBranchUpdateHold(s *State) error {
 // liveWriterNames names the live repair workers of w.
 func liveWriterNames(w workerLiveness) []string {
 	var names []string
+	if w.unknown {
+		names = append(names, "an unknown writer")
+	}
+	for _, kind := range w.held {
+		names = append(names, string(kind))
+	}
 	if w.ciLive {
 		names = append(names, "ci-repair")
 	}

@@ -43,9 +43,21 @@ var errNoLiveTarget = errors.New("no live launch target")
 // hold. It mirrors fixCap.
 const targetGoneCap = 3
 
-// reasonCoreLaunchUnavailable is the one hold of a Herdr Core target (#1682):
-// Core worker launches are not available yet.
-const reasonCoreLaunchUnavailable = "Herdr Core worker launches are not available yet"
+// reasonCoreOutage is the hold of a Core target whose Core the readiness check
+// refuses; HoldDetail ends with coreNextStep and the step that clears it.
+const reasonCoreOutage = "Herdr Core is not available"
+
+// coreNextStep separates, in the outage hold's detail, what happened from the
+// step the operator takes.
+const coreNextStep = "; next: "
+
+// noCoreEndpointReason is the hold of a Core target with no recorded endpoint.
+func noCoreEndpointReason(pr string) string {
+	return "no Herdr Core endpoint recorded; run " + herdrResetCommand(pr)
+}
+
+// coreArmed reports a supervisor whose launch target is Herdr Core.
+func coreArmed(s *State) bool { return s.LaunchBackend == refinerun.BackendHerdr }
 
 // herdrResetCommand is the command that moves the supervisor of pr to Herdr Core.
 func herdrResetCommand(pr string) string { return resetCommand(pr) + " --backend herdr" }
@@ -55,13 +67,20 @@ func noLaunchTargetReason(pr string) string {
 	return "no launch target recorded; run " + herdrResetCommand(pr)
 }
 
-// holdClearCommand is the command that clears the launch-target hold of s: the one
-// its reason names for the no-target hold, else recoverCommand.
+// holdClearCommand is the command that clears the hold of s: recoverCommand only
+// for a missing tmux target, the next step its detail ends with for a Core outage
+// (kept there so it survives a restart), else the move to Herdr Core. A
+// Core-armed supervisor is never told to reset to tmux.
 func holdClearCommand(s *State) string {
-	if s.HoldReason == noLaunchTargetReason(s.PR) {
-		return herdrResetCommand(s.PR)
+	switch s.HoldReason {
+	case reasonLaunchTargetMissing:
+		return recoverCommand(s.PR)
+	case reasonCoreOutage:
+		if _, next, ok := strings.Cut(s.HoldDetail, coreNextStep); ok {
+			return next
+		}
 	}
-	return recoverCommand(s.PR)
+	return herdrResetCommand(s.PR)
 }
 
 // usableTmuxTarget reports a target workers can launch on: a recorded tmux
@@ -71,18 +90,36 @@ func usableTmuxTarget(s *State) bool {
 }
 
 // holdWorkerLaunch is asked before each worker launch, ahead of any admission
-// (#1682). With no tmux target to launch on it records the hold and reports
-// true: nothing is launched, spent or reserved, and the rest of the tick goes on.
-// workflow is all HoldDetail names, because the detail reaches sandboxes.
+// (#1682), and reports true when nothing is to be launched, spent or reserved
+// while the rest of the tick goes on. A usable tmux target holds nothing. Without
+// a recorded target, or a Core one with no endpoint, it records the hold. On Core
+// an attention notice is not started at all: it records no hold, so the cap or
+// branch-update reason shows and the notice stays unsent. A branch writer is held
+// while Core's readiness check refuses (#2046). HoldDetail carries only fixed,
+// path-free text, because it reaches sandboxes.
 func holdWorkerLaunch(s *State, workflow string) bool {
 	if usableTmuxTarget(s) {
 		return false
 	}
-	s.HoldReason = reasonCoreLaunchUnavailable
-	if s.LaunchBackend != refinerun.BackendHerdr {
-		s.HoldReason = noLaunchTargetReason(s.PR)
+	var reason, detail string
+	switch {
+	case !coreArmed(s):
+		reason = noLaunchTargetReason(s.PR)
+	case s.LaunchEndpoint == "":
+		reason = noCoreEndpointReason(s.PR)
+	default:
+		if _, charged := chargedKind(workflow); !charged {
+			fmt.Printf("PR #%s: no %s worker is started on Herdr Core\n", s.PR, workflow)
+			return true
+		}
+		r, down := coreRefusal(s)
+		if !down {
+			return false
+		}
+		reason, detail = reasonCoreOutage, ": "+r.Reason+coreNextStep+r.Next
 	}
-	s.HoldDetail = workflow + " was not started"
+	s.HoldReason = reason
+	s.HoldDetail = workflow + " was not started" + detail
 	s.Status = "needs-input"
 	fmt.Printf("PR #%s: %s; %s\n", s.PR, s.HoldReason, s.HoldDetail)
 	return true

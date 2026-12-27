@@ -370,7 +370,7 @@ a Codex-only installation—see the
 Core is the default backend wherever you run the command, with no tmux or backend
 configuration; `--backend tmux` is the explicit legacy option, retired by #1748,
 and `--session` or `--tmux-socket` without `--backend` also selects tmux (that is
-how `cenci babysit` still launches; a Core-armed one launches nothing until #2046). Automated dispatch keeps
+how `cenci babysit` launches on a tmux target; a Core-armed one launches on Core). Automated dispatch keeps
 its tmux windows until #1681. A numbered `refine`, `implement`, `ci-repair`,
 `merge-repair` or `babysit-review` launch on Core is tracked: it reserves its run
 under a repo-scoped terminal name, so a repeat finds the run instead of
@@ -669,8 +669,8 @@ example), mount or restore it instead.
 A refusal is an ordinary `unknown` result: exit `1`, the reason and `recovery:` line
 on stderr, or with `--json` the same 16 keys as any other result (`runner` is
 `worker` for a ledger entry, a repair worker included). It changes nothing: no record, ledger entry, supervisor
-or config is modified, migrated, retargeted or deleted. Babysit launches workers
-only in tmux until #2046, so every armed supervisor with a tmux target counts; a
+or config is modified, migrated, retargeted or deleted. A tmux-armed babysit
+launches in tmux, so every armed supervisor with a tmux target counts; a
 Core-armed one (no tmux target) does not. A repair worker on Herdr Core whose PR
 closes the issue is refused like the repair row above, with the reason `a repair
 worker on Herdr Core that may be working on this issue is still in the dispatch
@@ -896,8 +896,7 @@ profile (`CODEX_HOME`, or `~/.codex` by default).
 
 The existing Lazyboards Refine and Implement bindings use `cenci run`, so
 they launch on Herdr Core wherever the board runs. Automated dispatch,
-babysit workers and tmux window cleanup continue to use tmux until #1681 and
-#1682 move them. Exit the
+tmux-armed babysit and window cleanup use tmux (dispatch until #1681). Exit the
 agent in its terminal when finished. Herdr's terminal list does not protect
 a clean, stale worktree from `cenci worktrees prune`. Use a Git worktree
 lock if that checkout must stay available between sessions.
@@ -4622,9 +4621,8 @@ Arming (`cenci babysit <pr> --agent <agent>`) records a launch backend and start
 directory (`git rev-parse --show-toplevel`, or `--dir`) in the state file *before*
 the first poll. From a tmux pane, or with `--session`, it records tmux and that
 session; otherwise it records Herdr Core, so no tmux is needed (#1682).
-`--backend herdr|tmux` picks explicitly. A Core-armed supervisor watches and merges,
-but until #2046 it starts no repair, review or attention worker and holds with `Herdr
-Core worker launches are not available yet`; see
+`--backend herdr|tmux` picks explicitly. A Core-armed supervisor starts `ci-repair`,
+`merge-repair` and `babysit-review` on Herdr Core, but no `babysit-attention` yet; see
 [Launch target](docs/babysit.md#launch-target-1711). With tmux, every later
 `ci-repair`/`merge-repair`/`babysit-attention`/
 `babysit-review` launch targets that recorded session explicitly, rather than
@@ -5075,8 +5073,8 @@ work (ticket #1601):
   from a tmux pane or arm on the host.
 
 The recovery steps are the same on Linux and macOS. A host arm outside tmux records
-Herdr Core, which starts no repair worker yet, so arm from a host tmux pane when you
-want repairs. A request with neither a pane nor a launch ID gets the missing-identity
+Herdr Core, which starts repair and review workers but no attention session yet, so arm
+from a host tmux pane when you want one. A request with neither a pane nor a launch ID gets the missing-identity
 text, and a non-empty pane that is not `%<digits>` is refused with
 `tmux pane must match %<digits>` whatever its launch ID.
 
