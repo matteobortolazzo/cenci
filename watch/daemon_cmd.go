@@ -19,6 +19,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hookhealth"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/logging"
@@ -81,7 +82,11 @@ func runDaemonGroup(args []string) {
 // process has become the one live daemon (never on the "already running"
 // no-op path — see daemon.Run's onStarted contract) and removed on clean
 // shutdown.
+//
+// The daemon outlives whatever started it and can later start a Core, so it
+// drops an inherited repository pin before any goroutine or child starts (#2135).
 func runDaemonStart(args []string) {
+	herdr.ClearRepoPin()
 	cfg := config.Default()
 	fs := flag.NewFlagSet("daemon start", flag.ExitOnError)
 

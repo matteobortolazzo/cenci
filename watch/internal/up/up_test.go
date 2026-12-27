@@ -28,14 +28,16 @@ import (
 //	race.<name>               new-session creates the session, then fails (a rival won)
 //	fail-new-session.<name>   new-session fails and creates nothing
 //	fail-new-window           new-window fails
-//	calls                     one "TMUX=<set|unset> | <argv>" line per call
+//	calls                     one "TMUX=<set|unset> | <CENCI_RUN_REPO> <GH_REPO> |
+//	                          <argv>" line per call, "unset" for a variable that is
+//	                          not set
 //
 // The session a call targets is read from its -t (=name or =name:) or -s
 // argument, so the cenci session and a repo session are tracked apart.
 const fakeTmuxScript = `#!/bin/sh
 S=%s
 t=unset; [ -n "${TMUX+x}" ] && t=set
-printf 'TMUX=%%s | %%s\n' "$t" "$*" >> "$S/calls"
+printf 'TMUX=%%s | %%s %%s | %%s\n' "$t" "${CENCI_RUN_REPO-unset}" "${GH_REPO-unset}" "$*" >> "$S/calls"
 while [ $# -gt 0 ]; do
   case "$1" in
   -L|-f|-S) shift 2 ;;
@@ -95,8 +97,10 @@ type execCall struct {
 
 type call struct {
 	tmuxEnv string
-	args    string
-	subcmd  string
+	// pins is the CENCI_RUN_REPO and GH_REPO the call ran with.
+	pins   string
+	args   string
+	subcmd string
 }
 
 type harness struct {
@@ -210,8 +214,9 @@ func (h *harness) calls() []call {
 	}
 	var calls []call
 	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
-		prefix, args, ok := strings.Cut(line, " | ")
-		if !ok {
+		prefix, logged, ok := strings.Cut(line, " | ")
+		pins, args, okPins := strings.Cut(logged, " | ")
+		if !ok || !okPins {
 			h.t.Fatalf("malformed tmux call log line %q", line)
 		}
 		rest, ok := strings.CutPrefix(args, "-L cenci ")
@@ -222,7 +227,7 @@ func (h *harness) calls() []call {
 			_, rest, _ = strings.Cut(strings.TrimPrefix(rest, "-f "), " ")
 		}
 		subcmd, _, _ := strings.Cut(rest, " ")
-		calls = append(calls, call{tmuxEnv: strings.TrimPrefix(prefix, "TMUX="), args: args, subcmd: subcmd})
+		calls = append(calls, call{tmuxEnv: strings.TrimPrefix(prefix, "TMUX="), pins: pins, args: args, subcmd: subcmd})
 	}
 	return calls
 }
@@ -574,6 +579,73 @@ func TestDetachedSetupUsesCenciSocketAndNeverEntersSession(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("configured session was not created")
+	}
+}
+
+// #2135: the first client to start the cenci server sets the environment every
+// later window inherits, so neither entry point hands tmux a worker's repository
+// pin. A GH_REPO naming another repository is the user's own and stays.
+func TestNewSessionGetsNoRepositoryPin(t *testing.T) {
+	entries := []struct {
+		name     string
+		start    func(h *harness) error
+		sessions int
+	}{
+		{"cenci up, with a repo session", func(h *harness) error {
+			return up.Run(context.Background(), h.repoOpts())
+		}, 2},
+		{"detached setup", func(h *harness) error {
+			return up.StartDetached(context.Background(), h.opts(""), "existing")
+		}, 1},
+	}
+	for _, tc := range []struct{ name, ghRepo, want string }{
+		{"both name the same repository", "acme/widgets", "unset unset"},
+		{"GH_REPO names another repository", "team/other", "unset team/other"},
+	} {
+		for _, entry := range entries {
+			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
+				h := newHarness(t)
+				t.Setenv("CENCI_RUN_REPO", "acme/widgets")
+				t.Setenv("GH_REPO", tc.ghRepo)
+
+				if err := entry.start(h); err != nil {
+					t.Fatalf("start: %v", err)
+				}
+
+				creates := callsFor(h.calls(), "new-session", "")
+				if len(creates) != entry.sessions {
+					t.Fatalf("new-session calls = %d, want %d", len(creates), entry.sessions)
+				}
+				for _, c := range creates {
+					if c.pins != tc.want {
+						t.Errorf("new-session ran with CENCI_RUN_REPO and GH_REPO as %q, want %q", c.pins, tc.want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// switch-client only moves the caller's own client on a running server, so it
+// keeps the ambient environment as it is (#2135).
+func TestSwitchClientKeepsTheAmbientEnvironment(t *testing.T) {
+	h := newHarness(t)
+	h.markSession("session", up.SessionName)
+	cenciSocket, err := tmux.CenciSocketPath()
+	if err != nil {
+		t.Fatalf("CenciSocketPath: %v", err)
+	}
+	t.Setenv("CENCI_RUN_REPO", "acme/widgets")
+	t.Setenv("GH_REPO", "acme/widgets")
+
+	if err := up.Run(context.Background(), h.opts(cenciSocket+",1,0")); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	const want = "acme/widgets acme/widgets"
+	switches := callsFor(h.calls(), "switch-client", "")
+	if len(switches) != 1 || switches[0].pins != want {
+		t.Errorf("switch-client calls = %+v, want one with CENCI_RUN_REPO and GH_REPO as %q", switches, want)
 	}
 }
 

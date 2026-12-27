@@ -17,6 +17,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
@@ -48,8 +49,8 @@ const (
 	// given a repository (Opts.Repo) hands its worker, both holding that value:
 	// cenci's own, and the one gh uses where a procedure names no repository
 	// (#2124).
-	RunRepoEnvName = "CENCI_RUN_REPO"
-	GHRepoEnvName  = "GH_REPO"
+	RunRepoEnvName = herdr.RunRepoEnvName
+	GHRepoEnvName  = herdr.GHRepoEnvName
 )
 
 // repoValuePattern is the shape of Opts.Repo. It accepts nothing the run record

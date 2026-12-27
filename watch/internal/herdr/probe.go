@@ -243,7 +243,7 @@ func Inspect(ctx context.Context, target string) (Terminal, Result) {
 }
 
 // inspect is Inspect against the Core at socket; an empty socket keeps the
-// environment as it is (get).
+// ambient Core (get).
 func inspect(ctx context.Context, socket, target string, timeout time.Duration) (Terminal, Result) {
 	reply, res := get(ctx, socket, target, timeout)
 	if res != Present {
@@ -272,7 +272,8 @@ func inspect(ctx context.Context, socket, target string, timeout time.Duration) 
 // get runs `herdr-core get <target> --json` under timeout and classifies the
 // outcome as Probe documents. The reply is meaningful only with Present. A
 // non-empty socket pins HC_SOCKET to it, so the read can only reach that Core;
-// an empty one leaves the environment as it is.
+// an empty one keeps the ambient Core. Either way the child gets no repository
+// pin (WithoutRepoPin), because the call can start a Core.
 func get(ctx context.Context, socket, target string, timeout time.Duration) (getReply, Result) {
 	if !ValidTarget(target) {
 		return getReply{}, Unreachable
@@ -285,8 +286,9 @@ func get(ctx context.Context, socket, target string, timeout time.Duration) (get
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "get", target, "--json")
 	cmd.WaitDelay = probeWaitDelay
+	cmd.Env = WithoutRepoPin(os.Environ())
 	if socket != "" {
-		cmd.Env = append(os.Environ(), "HC_SOCKET="+socket)
+		cmd.Env = append(cmd.Env, "HC_SOCKET="+socket)
 	}
 	var out cappedBuffer
 	cmd.Stdout = &out
