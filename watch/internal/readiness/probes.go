@@ -158,7 +158,13 @@ func (a agentTarget) hooksTrusted(flow, root, dir string) (bool, string) {
 	const probe = `
 set -eu
 jq -e '[.hooks.PreToolUse[]?.hooks[]?.command | strings] | any(contains("guard-main-worktree.sh")) and any(contains("check-sensitive-files.sh"))' "$3/hooks/hooks.json" >/dev/null
-jq -e '[.hooks.UserPromptSubmit[]?.hooks[]?.command | strings] | any(contains("notify.sh"))' "$4/hooks/hooks.json" >/dev/null
+jq -e '[.hooks.SessionStart[]?.hooks[]?.command | strings] | any(contains("${CLAUDE_PLUGIN_ROOT}/hooks/bootstrap.sh"))' "$4/hooks/hooks.json" >/dev/null
+# A pilot or retired bundle has no status hooks. A missing notify handler is
+# accepted only when no routine event has one, so a partly stripped one holds.
+if ! jq -e '[.hooks.UserPromptSubmit[]?.hooks[]?.command | strings] | any(contains("notify.sh"))' "$4/hooks/hooks.json" >/dev/null; then
+ jq -e '[.hooks | del(.PostModelSwitch) | .[]?[]?.hooks[]?.command | strings] | any(contains("${CLAUDE_PLUGIN_ROOT}/hooks/notify.sh")) | not' "$4/hooks/hooks.json" >/dev/null
+ echo status-hooks-off
+fi
 cfg=${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}
 for f in /etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.d/*.json "/Library/Application Support/ClaudeCode/managed-settings.json" "/Library/Application Support/ClaudeCode/managed-settings.d/"*.json "$cfg/settings.json" "$1/.claude/settings.json" "$1/.claude/settings.local.json"; do
  [ ! -e "$f" ] || jq -e 'type=="object" and ((.disableAllHooks // false) == false) and ((.allowManagedHooksOnly // false) == false)' "$f" >/dev/null || exit 3
@@ -172,9 +178,12 @@ fi`
 	if len(a.prefix) > 0 {
 		location = "sandbox"
 	}
-	_, err := a.read("sh", "-c", probe, "sh", dir, location, flow, root)
+	out, err := a.read("sh", "-c", probe, "sh", dir, location, flow, root)
 	if err != nil {
 		return false, "hook settings or workspace trust unverified"
+	}
+	if strings.TrimSpace(string(out)) == "status-hooks-off" {
+		return true, "enabled plugin guards, bootstrap registration and workspace settings verified, status hooks off"
 	}
 	return true, "enabled plugin guards, hook registrations and workspace settings verified"
 }

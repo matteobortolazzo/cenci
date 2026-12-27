@@ -50,6 +50,67 @@ func render(t *testing.T, r release, client string, input []byte) []byte {
 	return out.Bytes()
 }
 
+func pilot(t *testing.T, client string, input []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	if err := GeneratePilot(client, bytes.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// Pilot mode removes only Watch's routine handlers. A custom hook that shares
+// a group or only an event with one of them survives unchanged.
+func TestPilotMarketplaceKeepsCustomHooks(t *testing.T) {
+	for _, client := range []string{"claude", "codex"} {
+		t.Run(client, func(t *testing.T) {
+			input := decode(t, marketplace(t, client))
+			hooks := input["hooks"].(map[string]any)
+			guard := map[string]any{"type": "command", "command": "./check-sensitive-files.sh"}
+			group := hooks["PreToolUse"].([]any)[0].(map[string]any)
+			group["hooks"] = append(group["hooks"].([]any), guard)
+			own := map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "./personal/notify.sh"}}}
+			hooks["Stop"] = append(hooks["Stop"].([]any), own)
+
+			got := decode(t, pilot(t, client, encode(t, input)))["hooks"].(map[string]any)
+
+			if want := []any{map[string]any{"hooks": []any{guard}}}; !reflect.DeepEqual(got["PreToolUse"], want) {
+				t.Errorf("PreToolUse = %v, want only the custom guard", got["PreToolUse"])
+			}
+			if want := []any{own}; !reflect.DeepEqual(got["Stop"], want) {
+				t.Errorf("Stop = %v, want only the custom hook", got["Stop"])
+			}
+			if _, ok := got["UserPromptSubmit"]; ok {
+				t.Errorf("routine Watch event still subscribed: %v", got["UserPromptSubmit"])
+			}
+		})
+	}
+}
+
+// No client is approved, so normal generation keeps printing the full
+// manifest, also when a pilot bundle is the input. Pilot output is a fixed
+// point of pilot mode.
+func TestNormalGenerationAfterPilot(t *testing.T) {
+	for _, client := range []string{"claude", "codex"} {
+		t.Run(client, func(t *testing.T) {
+			shipped := marketplace(t, client)
+			off := pilot(t, client, shipped)
+			for name, input := range map[string][]byte{"shipped": shipped, "pilot": off} {
+				var out bytes.Buffer
+				if err := Generate(client, bytes.NewReader(input), &out); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(decode(t, out.Bytes()), decode(t, shipped)) {
+					t.Errorf("normal generation from %s input is not the full manifest: %s", name, out.Bytes())
+				}
+			}
+			if again := pilot(t, client, off); !bytes.Equal(off, again) {
+				t.Errorf("pilot mode changed its own output:\n%s", again)
+			}
+		})
+	}
+}
+
 // Check the actual release artifacts, independent of which client, if any,
 // has completed its cutover. Terminal hints cannot alter the output.
 func TestReleasedMarketplace(t *testing.T) {

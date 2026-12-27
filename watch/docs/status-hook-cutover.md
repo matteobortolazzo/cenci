@@ -163,6 +163,12 @@ This avoids deleting a customization or adding another publisher. The
 registration report returns `unknown` for that conflict or a malformed
 command or module. Check the original manifest before retrying.
 
+The registration report,
+`cenci daemon hook-health --registrations <client>`, prints `watch` for the
+current publisher, `pilot` for a [pilot bundle](#pilot-without-status-hooks),
+`core` for an approved release, `drift` for a bundle that needs
+reconciliation and `unknown` otherwise.
+
 Mixed registrations and already delivered events are different problems.
 Current hook messages have no trusted cross-provider event ID. Deduplicating
 by session, event name or second-resolution timestamp could drop separate
@@ -172,6 +178,185 @@ That rule shipped on **simulated** evidence
 ([results](status-hook-evidence.md#mixed-version-result-per-client)). **Native
 mixed-version verification is still pending.** No additional event stream runs
 beside Watch here.
+
+## Pilot without status hooks
+
+A pilot runs a client without Watch status hooks before that client is
+approved. It approves nothing and changes no released manifest. The
+bootstrap stays, and so do Claude's `PostModelSwitch` record and
+`register.js` module. The Flow guards belong to the `cenci` plugin and stay.
+Watch shows no status for a client on a pilot bundle.
+
+A pilot needs the release that added pilot mode, or a later one. An older
+`cenci` binary reports `drift` for a pilot bundle. It also holds Claude
+readiness, so `cenci autonomy status` reports
+`hook settings or workspace trust unverified`. Run `cenci update` before you
+start.
+
+### Generate the pilot manifest
+
+Use a separate clone, never an installed bundle or your working checkout.
+Replace `<tag>` with a `watch/v*` release tag that contains pilot mode.
+
+```sh
+git clone https://github.com/matteobortolazzo/cenci "$HOME/cenci-pilot"
+git -C "$HOME/cenci-pilot" checkout <tag>
+```
+
+From `$HOME/cenci-pilot/watch`, run the line for each client you pilot.
+
+```sh
+go run ./internal/statushooks/cmd --pilot claude < plugin/hooks/hooks.json > "$HOME/pilot-hooks.json" && cp "$HOME/pilot-hooks.json" plugin/hooks/hooks.json
+go run ./internal/statushooks/cmd --pilot codex < plugin/codex/hooks.json > "$HOME/pilot-hooks.json" && cp "$HOME/pilot-hooks.json" plugin/codex/hooks.json
+```
+
+Never redirect onto the input file. The shell empties it before the tool
+reads it. A failed run prints no manifest and skips the copy.
+
+### Host: turn status hooks off
+
+In Claude Code, removing the `cenci` marketplace uninstalls every plugin from
+it and deletes their saved options, such as `nativeMeasurements`. Note your
+options first and set them again after each switch.
+
+Before you switch either client, stop its running sessions and run
+`cenci dispatch loop off`. From `marketplace remove` until the `cenci`
+reinstall succeeds, the Flow guards are not installed.
+
+Keep dispatch stopped for the whole host pilot, of either client, or use only
+sandbox launches whose sandbox keeps `cenci-watch`. A tmux worker launched on
+the host (`sandbox: false`) has no recorded launch ID, so the reconciler judges
+it only by the windows of the daemon's hook-tracked sessions. A piloted client
+sends no hooks, so the reconciler can treat its running worker as dead and
+release the ticket.
+
+**Claude Code.** Register the clone and reinstall all three plugins.
+Reinstalling `cenci` brings the Flow guards back.
+
+```sh
+claude plugin marketplace remove cenci
+claude plugin marketplace add "$HOME/cenci-pilot"
+claude plugin install cenci@cenci --scope user
+claude plugin install cenci-watch@cenci --scope user
+claude plugin install cenci-sandbox@cenci --scope user
+```
+
+Restart Claude Code and run `"$HOME/cenci-pilot/cenci" doctor`. Only the line
+`Claude Watch registrations are a pilot bundle without status hooks` confirms
+the switch.
+
+Plain `cenci doctor` may not work during a host pilot, because the installed
+`cenci-installer` links into the marketplace checkout that
+`marketplace remove` deletes. It works again after the restore. Do not follow
+its advice to re-run the installer, which would end the pilot.
+
+That line covers only the Watch plugin. To confirm the Flow guards are back,
+check that `claude plugin list` shows `cenci@cenci` enabled. In a repository
+whose Claude workers launch on the host, `cenci autonomy status` must also
+print `hooks: configured`, or `planning hooks:` and `implementation hooks:`
+lines when the stages have separate agents. With sandbox launches those lines
+describe the sandbox, not the host.
+
+Keep the clone in place and do not change it during the pilot. Claude Code
+reports the plugin as read from the clone (`readFromFolder`), while the doctor
+command and `cenci autonomy status` read the copy in the plugin cache.
+After any change to the clone, repeat the commands above so both agree.
+
+**Codex (not yet verified).** These steps have not been run with the `codex`
+CLI. Close running Codex sessions first.
+
+```sh
+codex plugin marketplace remove cenci
+codex plugin marketplace add "$HOME/cenci-pilot"
+codex plugin add cenci@cenci
+codex plugin add cenci-watch@cenci
+codex plugin add cenci-sandbox@cenci
+```
+
+Start a new session and trust the changed hooks in `/hooks`, the Flow guards
+included. Then run `"$HOME/cenci-pilot/cenci" doctor`. Only the line
+`Codex Watch registrations are a pilot bundle without status hooks` confirms
+the switch. As with Claude Code, plain `cenci doctor` may not work until the
+restore, and re-running the installer would end the pilot.
+
+How Codex stores a plugin from a local marketplace, including the name of its
+cache folder, is unverified. The doctor command inspects only a cache folder
+named by an `x.y.z` version. With any other name it reports `unknown`, never a
+false pass. In that case check the installed manifest offline. Replace
+`<folder>` with the `cenci-watch` folder that Codex created under
+`${CODEX_HOME:-$HOME/.codex}/plugins/cache/cenci/`, and expect
+`registrations: pilot`.
+
+```sh
+cenci daemon hook-health --registrations codex < "<folder>/codex/hooks.json"
+```
+
+Record the cache folder and the doctor output in
+[#2102](https://github.com/matteobortolazzo/cenci/issues/2102), so these steps
+can be corrected.
+
+Do not run `cenci update` during a pilot. It points Codex back at the release.
+It keeps Claude on the clone only while Claude's settings declare that
+marketplace under `extraKnownMarketplaces`.
+
+### Host: turn status hooks back on
+
+Stop sessions and the dispatch loop as above, then run the block for each
+client you switched.
+
+```sh
+claude plugin marketplace remove cenci
+claude plugin marketplace add matteobortolazzo/cenci
+claude plugin install cenci@cenci --scope user
+claude plugin install cenci-watch@cenci --scope user
+claude plugin install cenci-sandbox@cenci --scope user
+```
+
+```sh
+codex plugin marketplace remove cenci
+codex plugin marketplace add matteobortolazzo/cenci
+codex plugin add cenci@cenci
+codex plugin add cenci-watch@cenci
+codex plugin add cenci-sandbox@cenci
+```
+
+Then run `cenci update`, which returns both clients to the release, and
+restart them. In Codex, trust the changed hooks in `/hooks` again.
+`cenci doctor` should report that each client's Watch registrations match the
+hook publisher. Confirm the Claude Flow guards as after the first switch. Once
+both checks pass, run `cenci dispatch loop on` if the loop was on before.
+
+To confirm delivery, send one prompt and run `cenci daemon hook-health`. Its
+`last-ok` line should name that client, with a time after the restore. The
+record holds one client and is rewritten at most once every 10 minutes. If it
+names another client or an older time, wait 10 minutes, send another prompt
+and check again.
+
+### Sandbox
+
+A host pilot does not change a sandbox, which installs its plugins from
+GitHub into its own home volume. A sandbox pilot leaves `cenci-watch` out
+with [`sandbox.plugins`](../../sandbox/README.md#plugin-selection-sandboxplugins).
+
+To turn status hooks off, set this in the repository's `.cenci/config.json`
+and do not commit it. Then run `cenci sandbox stop <name>` and relaunch.
+
+```json
+{ "sandbox": { "plugins": ["cenci"] } }
+```
+
+The key covers both clients in the repository, so recreate only the container
+you are testing. To turn status hooks back on, remove the key or restore its
+earlier value, then stop and relaunch.
+
+A sandbox pilot has three limits.
+
+* An existing Codex sandbox keeps its installed `cenci-watch` plugin active,
+  so it needs its home volume
+  [reset](../../sandbox/README.md#reset-an-instance). That also clears its
+  sign-in and caches.
+* Leaving Watch out also drops the model-switch record.
+* `cenci autonomy status` then reports `watch plugin unavailable` for Claude.
 
 ## Simulated hook workload
 

@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr/herdrtest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/statushooks"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -601,6 +603,107 @@ esac`, sandbox.Slugify(filepath.Base(e.dir)), e.dir, e.dir)
 		if strings.Contains(strings.ToLower(text), word) {
 			t.Errorf("status asks about %q:\n%s", word, text)
 		}
+	}
+}
+
+// (#2097) a Watch manifest without status hooks (a pilot or retired bundle,
+// which the same transform produces) passes the Claude hook check, and the
+// check says the hooks are off. A missing bootstrap registration, a partly
+// stripped manifest and a missing Flow guard still hold.
+func TestAutonomyStatusWatchManifestWithoutStatusHooks(t *testing.T) {
+	full := []byte(mustRead(t, "plugin/hooks/hooks.json"))
+	flow := []byte(mustRead(t, "../flow/hooks/hooks.json"))
+	var out bytes.Buffer
+	if err := statushooks.GeneratePilot("claude", bytes.NewReader(full), &out); err != nil {
+		t.Fatal(err)
+	}
+	pilot := out.Bytes()
+
+	edit := func(raw []byte, change func(hooks map[string]any)) []byte {
+		t.Helper()
+		var manifest map[string]any
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		change(manifest["hooks"].(map[string]any))
+		data, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	without := func(raw []byte, event string) []byte {
+		return edit(raw, func(hooks map[string]any) {
+			if _, ok := hooks[event]; !ok {
+				t.Fatalf("fixture has no %s to remove", event)
+			}
+			delete(hooks, event)
+		})
+	}
+	withoutGuard := func(script string) []byte {
+		return edit(flow, func(hooks map[string]any) {
+			removed := 0
+			for _, value := range hooks["PreToolUse"].([]any) {
+				group := value.(map[string]any)
+				kept := []any{}
+				for _, handler := range group["hooks"].([]any) {
+					if strings.Contains(handler.(map[string]any)["command"].(string), script) {
+						removed++
+						continue
+					}
+					kept = append(kept, handler)
+				}
+				group["hooks"] = kept
+			}
+			if removed == 0 {
+				t.Fatalf("fixture has no %s guard to remove", script)
+			}
+		})
+	}
+	customStart := edit(pilot, func(hooks map[string]any) {
+		hooks["SessionStart"] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "./personal/start.sh"}}}}
+	})
+
+	const (
+		hooksOff = "status hooks off"
+		held     = "hook settings or workspace trust unverified"
+	)
+	for _, tc := range []struct {
+		name        string
+		watch, flow []byte
+		ready, off  bool
+	}{
+		{"full manifest", full, flow, true, false},
+		{"pilot or retired manifest", pilot, flow, true, true},
+		{"pilot without SessionStart", without(pilot, "SessionStart"), flow, false, false},
+		{"pilot with another SessionStart hook instead of bootstrap", customStart, flow, false, false},
+		{"full without SessionStart", without(full, "SessionStart"), flow, false, false},
+		{"full missing only UserPromptSubmit", without(full, "UserPromptSubmit"), flow, false, false},
+		{"pilot without the worktree guard", pilot, withoutGuard("guard-main-worktree.sh"), false, false},
+		{"pilot without the sensitive file guard", pilot, withoutGuard("check-sensitive-files.sh"), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAutonomyE2E(t)
+			e.readyEligible()
+			e.write(filepath.Join(e.private, "watch", "hooks", "hooks.json"), string(tc.watch), 0600)
+			e.write(filepath.Join(e.private, "flow", "hooks", "hooks.json"), string(tc.flow), 0600)
+
+			r, code := e.report()
+			state, detail, _ := r.check("hooks")
+
+			if !tc.ready {
+				if code != 0 || state != "unverified" || detail != held || r.Mode != "not ready ("+held+")" {
+					t.Fatalf("exit %d, mode %q, hooks %q (%q), want the hook hold", code, r.Mode, state, detail)
+				}
+				return
+			}
+			if code != 0 || state != "configured" || r.Mode != "eligible-automerge" {
+				t.Fatalf("exit %d, mode %q, hooks %q (%q), want a ready hook check", code, r.Mode, state, detail)
+			}
+			if got := strings.Contains(detail, hooksOff); got != tc.off {
+				t.Errorf("hooks detail %q mentions %q = %v, want %v", detail, hooksOff, got, tc.off)
+			}
+		})
 	}
 }
 

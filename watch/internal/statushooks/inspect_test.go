@@ -26,6 +26,10 @@ func TestInspectMarketplace(t *testing.T) {
 			duplicate := encode(t, manifest)
 			delete(hooks, "Stop")
 			missing := encode(t, manifest)
+			// One routine event restored is neither a pilot nor the full bundle.
+			restored := decode(t, next)
+			restored["hooks"].(object)["Stop"] = decode(t, old)["hooks"].(object)["Stop"]
+			partial := encode(t, restored)
 			for _, tc := range []struct {
 				name    string
 				release release
@@ -35,7 +39,8 @@ func TestInspectMarketplace(t *testing.T) {
 				{"active", r, bytes.NewReader(old), "watch"},
 				{"repeated", r, bytes.NewReader(duplicate), "drift"},
 				{"missing", r, bytes.NewReader(missing), "drift"},
-				{"premature", r, bytes.NewReader(next), "drift"},
+				{"pilot", r, bytes.NewReader(next), "pilot"},
+				{"partial pilot", r, bytes.NewReader(partial), "drift"},
 				{"obsolete", ready, bytes.NewReader(old), "drift"},
 				{"approved", ready, bytes.NewReader(next), "core"},
 				{"bad json", r, strings.NewReader("{PRIVATE"), "unknown"},
