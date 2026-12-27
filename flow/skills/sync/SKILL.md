@@ -43,6 +43,7 @@ git status --short
 If the current branch has uncommitted changes, use `AskUserQuestion` to ask how to proceed, with options:
 - **Stash** — `git stash -u` the changes, then continue
 - **Commit** — commit the changes on the current branch, then continue
+  (use `shell-rules` → **Commit messages** and `git -C "<worktree-path>" commit -F "<message-file>"`)
 - **Abort** — stop the sync entirely, leaving the changes untouched
 
 ### Step 2: Update main

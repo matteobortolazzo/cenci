@@ -103,6 +103,10 @@ equal the PR head SHA or fast-forward to it; anything else is the same `ambiguou
 that worktree; target it with `git -C <abs-worktree>` and absolute paths on every command, and never stash, reset,
 check out over or discard anything.
 
+For both new and existing worktrees, run **Verify the target checkout** from
+`worktrees` before writing. A failed checkout or status read is the same
+`unrepaired:ambiguous:<head-sha>` block.
+
 ## Repair
 
 1. Record `diagnosed` after reading the failing checks' logs (`gh run view <run-id> --log-failed` for the run each
@@ -129,8 +133,9 @@ check out over or discard anything.
      config, or by a `jq` failure is a gate failure, not a skip. When the skip is allowed, the push comes only
      after the locally reproduced failing command passes, and the report says "gate unset" and states why the
      gate was unset (no `gateCommand` at the top level or in any `projects[]` entry).
-5. Commit only explicit fix paths with `git -C <abs-worktree> add <path>...`, never `git add -A`, and record
-   `committed:<sha>`.
+5. Commit only explicit fix paths with `git -C <abs-worktree> add <path>...`, never `git add -A`.
+   Follow `shell-rules` → **Commit messages** and run `git -C "<abs-worktree>" commit -F "<message-file>"`.
+   Record `committed:<sha>` only on success.
 6. Push without force: `git -C <abs-worktree> push origin HEAD:refs/heads/<branch>`, never a force flag, never a `+`
    refspec and never `--force-with-lease`. Verify with `git ls-remote origin refs/heads/<branch>` that the remote
    head equals the pushed SHA, then record `pushed:<sha>`.

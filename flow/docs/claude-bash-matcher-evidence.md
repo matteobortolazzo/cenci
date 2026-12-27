@@ -229,7 +229,7 @@ and the blanket `-c` rules, including N-BL3, `git -C <repo> grep -c foo`, denied
 env-prefixed form carrying a `GIT_CONFIG_*` payload. N-FD1 to N-FD3 are ordinary commands whose argv merely
 contains a denied keyword after `-C <repo>`: a commit message with the word `restore` (N-FD1) or `clean`
 (N-FD2) and `git -C <repo> rev-parse --git-dir` (N-FD3). They were denied, which is a fail-closed false-deny
-accepted as a cost (skills commit with `git -C <path> commit -m "<message>"`, so the cost is real), with
+observed with the former `git -C <path> commit -m "<message>"` templates, with
 N-FD4 (`-F <file>`) and N-FD5 (a message without a denied keyword) as the executed controls. `G01`-`G10` are the ten uppercase
 `gh api` `DELETE` syntactic forms against a fake `<owner>/<repo>`. `H1`-`H10` check an env-prefixed `gh` form
 (H1) and quote, escape and substitution variants of earlier rows. Double, single, embedded and empty quotes and
@@ -633,12 +633,10 @@ changed):
 - The `-C` mirrors match their keyword anywhere after `-C <repo>`, because `*` spans spaces and quotes are
   removed before matching. Ordinary commands whose argv merely contains the keyword are denied: a commit
   message with the word `restore` (N-FD1) or `clean` (N-FD2), and the read-only `git -C <repo> rev-parse
-  --git-dir` (N-FD3). The same shape with a message without a denied keyword runs (N-FD5). Skills commit with
-  `git -C <path> commit -m "<message>"`, so a message that contains a deny keyword is blocked (probed: `restore`,
-  N-FD1, and `clean`, N-FD2; `--git-dir` is denied as a `rev-parse` argument, N-FD3). Other keywords matched by
+  --git-dir` (N-FD3). The same shape with a message without a denied keyword runs (N-FD5). Other keywords matched by
   the `*`-spanning mirrors (for example `replace`, ` -c ` and `push --force`) are **inferred** to behave the same
-  way; they were not probed. Mitigation, not applied to any skill here: pass the message with
-  `git -C <path> commit -F <file>`, so the message text never reaches the matched argv (N-FD4).
+  way. Flow now uses the N-FD4 control, `git -C <path> commit -F <file>`, so message text
+  stays out of argv. The deny rules remain in force. See `skills/shell-rules/SKILL.md`.
 
 Ineffective rules: none. S3 shows `*` spans spaces, so no existing mid-position rule is ineffective. Existing
 per-key `-c` rules and `-C` mirrors are kept even where a blanket rule makes them redundant, because the

@@ -219,7 +219,8 @@ the health gate still reports fail (or warn) after the repair, **stop here** —
 gate above — do not commit, push, or open a PR. Report the failure to the user via
 `AskUserQuestion` instead: never open a PR carrying an unverified repair.
 
-Once both re-checks are clean, review the diff, then commit.
+Once both re-checks are clean, review the diff. Follow `shell-rules` →
+**Commit messages** and run `git -C "<worktree-path>" commit -F "<message-file>"`.
 
 **Gate B** — immediately before the first push, run the freshness probe again. If the base advanced
 again, integrate it, rerun the complete verification, and probe again.

@@ -64,6 +64,9 @@ worker, saved plan, suggestion, elapsed time or silence.
    `cenci pipeline plan-check <id>` to locate existing work. For a PR verify
    the closing issues, base, head repository, branch and SHA, and read
    `cenci babysit status <pr>`. Use checkpoints and the native resume route.
+   Before handing an existing checkout to a writer, run **Verify the target
+   checkout** from `worktrees` in that worker's environment. If the mount or
+   branch cannot be verified, hold that assignment and preserve the checkout.
    Never start a second writer, take over someone else's session, implement a
    split parent or select an unrelated ticket. Recheck before each transition.
    If a read fails or a launch outcome is uncertain, reconcile live state before

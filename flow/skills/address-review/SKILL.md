@@ -235,7 +235,8 @@ Scan the output for a worktree whose branch matches the PR's `headRefName`. Also
 
 ## Step 2B: Enter Working Directory
 
-**If worktree exists**: Use it as the working directory for all subsequent phases.
+**If worktree exists**: Run **Verify the target checkout** from `worktrees`
+for this PR branch before using it as the working directory. Stop on failure.
 
 **If no worktree exists**: Check out the PR branch:
 ```bash
@@ -503,12 +504,12 @@ Commit changes, push to the PR branch, and re-request review.
 
 ## Step 6A: Commit
 
-Stage and commit all changes:
+Write `fix(review): address PR feedback`, a blank line and a bulleted
+summary to `<message-file>` per `shell-rules` → **Commit messages**.
+Run each command with the verified PR worktree as the working directory.
 ```bash
 git add -A
-git commit -m "fix(review): address PR feedback
-
-- <summary of changes made>"
+git commit -F "<message-file>"
 ```
 
 If no files were changed (all comments were pushed back, clarified, or acknowledged), skip the commit and push steps.

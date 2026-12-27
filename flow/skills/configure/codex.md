@@ -226,6 +226,9 @@ answers (the resolver's `ask` and `carried`, the effective sandbox flags, and th
 travel in the approved-plan artifact; the apply step reads them from there and never re-derives
 them from the resolver, whose result may differ by then.
 
+When committing in the apply step, follow `phases/commit-pr.md` and `shell-rules` →
+**Commit messages**. Use `git -C "<worktree-path>" commit -F "<message-file>"`.
+
 The apply step's report carries the same obligations as the final report in `phases/commit-pr.md`: the
 carried-through summary (question IDs and config key names, never values in the PR body, and saying
 `--all` would re-open them), the Dockerfile report (the block diff for a refreshed block, or "left untouched"

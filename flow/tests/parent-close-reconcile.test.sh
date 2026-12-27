@@ -412,7 +412,7 @@ require_extract_fenced_line COMMIT_SCAN_CMD "${PHASE9}" \
   "Commit step's branch-range parent-trailer scan command"
 
 require_extract_fenced_line COMMIT_AMEND_CMD "${PHASE9}" \
-  'git -C <worktree-path> commit --amend -F ${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-amend-msg.txt' \
+  'git -C "<worktree-path>" commit --amend -F "<message-file>"' \
   "Commit step's re-entry amend command -- must use -F <file>, never -m with an interpolated message (security review item 4)"
 
 require_extract_fenced_line PUSH_VERIFY_FETCH_CMD "${PHASE9}" \

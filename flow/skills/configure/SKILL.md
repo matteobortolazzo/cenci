@@ -56,7 +56,7 @@ Reconfiguration runs are how a project picks up configure features added since i
 
 Create the worktree now, before any file is written (including a migration `--apply`, see `references/migrations.md` when `.claude/config.json` exists) and before the detection/question steps in the Step Map below, since none of them depend on it existing yet:
 
-1. Verify at least one commit exists: `git rev-parse HEAD 2>/dev/null`. If the repository has no commits, create an initial commit as two standalone Bash calls (never compound `&&` — shell-rules: every segment of a compound is evaluated independently by the approval system): `git add -A`, then `git commit -m "chore: initial commit" --allow-empty`.
+1. Verify at least one commit exists with `git rev-parse HEAD 2>/dev/null`. Only in an empty repository, prepare `chore: initial commit` in a private `<message-file>` per `shell-rules` → **Commit messages**. Create the initial commit as two standalone Bash calls, `git -C "<repo-root>" add -A` then `git -C "<repo-root>" commit --allow-empty -F "<message-file>"`.
 2. Derive a slug: `init` when `existingConfig` is null (first-ever configure run), `update` for a plain reconfiguration, or a short kebab-case description of the user's focus when the user context (the `$ARGUMENTS` text left after the `--all` token is stripped) names one. A bare `--all` carries no focus, so it also derives `update`. User context never re-opens an already-answered question — only `--all` does (see `### Delta Resolution` in `phases/detection-and-delta.md`).
 3. Create the worktree: `git worktree add .worktrees/configure-<slug> -b chore/configure-<slug> main`. If that branch/directory name is already taken by an unrelated prior run, append `-2`, `-3`, etc. until it's free.
 

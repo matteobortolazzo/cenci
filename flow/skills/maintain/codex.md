@@ -156,8 +156,9 @@ hook-skipping flag of any kind. A non-fast-forward rejection means the remote br
 advanced further: fetch it, integrate with a non-rewriting merge, rerun the complete
 verification, push again — never force.
 
-After both verification layers are clean and Gate B confirms freshness, review the diff,
-commit, push the branch (above), and open one PR containing only the approved maintenance
+After both verification layers are clean and Gate B confirms freshness, review the diff.
+Follow `shell-rules` → **Commit messages** and run `git -C "<worktree-path>" commit -F "<message-file>"`.
+Push the branch (above) and open one PR containing only the approved maintenance
 repairs, targeting `<base>`.
 Recover an already-open PR for the branch by reading its real URL; never fabricate one. A failed PR creation with no recoverable open PR is a stop: run `checkpoint.mjs block` at `pr` and apply the **Goal lifecycle** stop step.
 
