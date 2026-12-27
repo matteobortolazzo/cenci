@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,6 +92,28 @@ func streamSandboxArgv(model, prompt string) []string {
 		argv = append(argv, "--model", model)
 	}
 	return append(argv, "--", "--print", "--output-format", "stream-json", "--verbose", prompt)
+}
+
+// streamCodexHostArgv is the host argv of a built-in finite Codex worker
+// (#2101): the formatter wraps `codex exec [--model m] --json <prompt>`, with
+// --model after `exec`.
+func streamCodexHostArgv(model, prompt string) []string {
+	argv := []string{"cenci", "format-stream", "--agent", "codex", "--", "codex", "exec"}
+	if model != "" {
+		argv = append(argv, "--model", model)
+	}
+	return append(argv, "--json", prompt)
+}
+
+// streamCodexSandboxArgv is the sandbox argv of a built-in finite Codex worker:
+// the formatter takes --sandbox and wraps `cenci open [--model m] --agent codex
+// -- exec --json <prompt>`.
+func streamCodexSandboxArgv(model, prompt string) []string {
+	argv := []string{"cenci", "format-stream", "--agent", "codex", "--sandbox", "--", "cenci", "open"}
+	if model != "" {
+		argv = append(argv, "--model", model)
+	}
+	return append(argv, "--agent", "codex", "--", "exec", "--json", prompt)
 }
 
 // finiteClaudeWorkflows are the built-in Claude workflows the formatter wraps,
@@ -241,8 +264,9 @@ func TestCodexNativeWorkflowTemplates(t *testing.T) {
 }
 
 // #1455 AC3: the built-in ci-repair templates are one-shot -- Claude print mode
-// and `codex exec` -- on host and through `cenci open`, so a finished repair
-// never leaves an interactive prompt behind. An injected model keeps the
+// and `codex exec --json`, both under `cenci format-stream` (#2101) -- on host and
+// through `cenci open`, so a finished repair never leaves an interactive prompt
+// behind. An injected model keeps the
 // selected client's model: before the passthrough marker on `cenci open` (the
 // launcher places it inside the container), and after the leading `exec` on a
 // host Codex launch.
@@ -257,12 +281,12 @@ func TestBuiltinCIRepairTemplatesAreFinite(t *testing.T) {
 	}{
 		{"claude/host", "claude", "", false, streamHostArgv("", claudePrompt)},
 		{"claude/sandbox", "claude", "", true, streamSandboxArgv("", claudePrompt)},
-		{"codex/host", "codex", "", false, []string{"codex", "exec", codexPrompt}},
-		{"codex/sandbox", "codex", "", true, []string{"cenci", "open", "--agent", "codex", "--", "exec", codexPrompt}},
+		{"codex/host", "codex", "", false, streamCodexHostArgv("", codexPrompt)},
+		{"codex/sandbox", "codex", "", true, streamCodexSandboxArgv("", codexPrompt)},
 		{"claude/host/model", "claude", "m", false, streamHostArgv("m", claudePrompt)},
 		{"claude/sandbox/model", "claude", "m", true, streamSandboxArgv("m", claudePrompt)},
-		{"codex/host/model", "codex", "m", false, []string{"codex", "exec", "--model", "m", codexPrompt}},
-		{"codex/sandbox/model", "codex", "m", true, []string{"cenci", "open", "--model", "m", "--agent", "codex", "--", "exec", codexPrompt}},
+		{"codex/host/model", "codex", "m", false, streamCodexHostArgv("m", codexPrompt)},
+		{"codex/sandbox/model", "codex", "m", true, streamCodexSandboxArgv("m", codexPrompt)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			argv, err := builtinConfig().BuildCommand(tc.agent, "ci-repair", ticket, tc.model, tc.sandbox)
@@ -284,9 +308,10 @@ const babysitReviewTicket = "42 --receipt-nonce 0123456789abcdef0123456789abcdef
 	"discussion:1002=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 // #1472 AC 75 (argv half): the supervisor-only babysit-review templates are
-// one-shot -- Claude print mode and `codex exec` -- on host and through
-// `cenci open`, so a finished review worker never leaves an interactive prompt
-// (address-review's Phase 3F) behind. The key registers the address-review
+// one-shot -- Claude print mode and `codex exec --json`, both under `cenci
+// format-stream` (#2101) -- on host and through `cenci open`, so a finished
+// review worker never leaves an interactive prompt (address-review's Phase 3F)
+// behind. The key registers the address-review
 // skill, so the prompt names address-review while the template key stays
 // babysit-review. The arguments (PR, nonce, per-key revisions) pass through
 // intact as the tail of the single prompt element.
@@ -300,11 +325,12 @@ func TestBuiltinBabysitReviewTemplatesAreFinite(t *testing.T) {
 	}{
 		{"claude/host", "claude", "", false, streamHostArgv("", claudePrompt)},
 		{"claude/sandbox", "claude", "", true, streamSandboxArgv("", claudePrompt)},
-		{"codex/host", "codex", "", false, []string{"codex", "exec", codexPrompt}},
-		{"codex/sandbox", "codex", "", true, []string{"cenci", "open", "--agent", "codex", "--", "exec", codexPrompt}},
+		{"codex/host", "codex", "", false, streamCodexHostArgv("", codexPrompt)},
+		{"codex/sandbox", "codex", "", true, streamCodexSandboxArgv("", codexPrompt)},
 		{"claude/host/model", "claude", "m", false, streamHostArgv("m", claudePrompt)},
 		{"claude/sandbox/model", "claude", "m", true, streamSandboxArgv("m", claudePrompt)},
-		{"codex/host/model", "codex", "m", false, []string{"codex", "exec", "--model", "m", codexPrompt}},
+		{"codex/host/model", "codex", "m", false, streamCodexHostArgv("m", codexPrompt)},
+		{"codex/sandbox/model", "codex", "m", true, streamCodexSandboxArgv("m", codexPrompt)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			argv, err := builtinConfig().BuildCommand(tc.agent, "babysit-review", babysitReviewTicket, tc.model, tc.sandbox)
@@ -498,13 +524,55 @@ func TestFormatStreamSurvivesNonArgsOverrides(t *testing.T) {
 	}
 }
 
-// #1604: only the three finite Claude workflows are wrapped. Every other
-// built-in Claude workflow and every Codex workflow, `execMode` ci-repair and
-// babysit-review included, keeps its argv with no formatter prefix.
-func TestFormatStreamWrapsOnlyFiniteClaudeWorkflows(t *testing.T) {
-	finite := map[string]bool{}
+// #2101: a file that sets args (or sandboxArgs) for a finite Codex workflow gets
+// exactly those args on that side -- no formatter, no --json -- while the other
+// side keeps its built-in argv and its formatter.
+func TestFormatStreamCodexPerSideOverrideIsVerbatim(t *testing.T) {
+	for _, wf := range []struct{ workflow, prompt string }{
+		{"ci-repair", "$cenci:ci-repair 42"},
+		{"babysit-review", "$cenci:address-review 42"},
+	} {
+		t.Run(wf.workflow, func(t *testing.T) {
+			load := func(body string) FileConfig {
+				cfg, err := Load(writeConfigFile(t, `{"agents":{"codex":{"workflows":{"`+wf.workflow+`":`+body+`}}}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return cfg
+			}
+			hostOnly := load(`{"args":["exec","own {ticket}"]}`)
+			if got, want := buildOrFatal(t, hostOnly, "codex", wf.workflow, "", false), []string{"codex", "exec", "own 42"}; !equalArgs(got, want) {
+				t.Errorf("args-only host argv = %q, want verbatim %q", got, want)
+			}
+			if got, want := buildOrFatal(t, hostOnly, "codex", wf.workflow, "", true), streamCodexSandboxArgv("", wf.prompt); !equalArgs(got, want) {
+				t.Errorf("args-only sandbox argv = %q, want built-in %q", got, want)
+			}
+
+			sandboxOnly := load(`{"sandboxArgs":["--agent","codex","--","exec","own {ticket}"]}`)
+			if got, want := buildOrFatal(t, sandboxOnly, "codex", wf.workflow, "", true), []string{"cenci", "open", "--agent", "codex", "--", "exec", "own 42"}; !equalArgs(got, want) {
+				t.Errorf("sandboxArgs-only sandbox argv = %q, want verbatim %q", got, want)
+			}
+			if got, want := buildOrFatal(t, sandboxOnly, "codex", wf.workflow, "", false), streamCodexHostArgv("", wf.prompt); !equalArgs(got, want) {
+				t.Errorf("sandboxArgs-only host argv = %q, want built-in %q", got, want)
+			}
+		})
+	}
+}
+
+// #1604, #2101: only the finite workflows are wrapped -- ci-repair and
+// babysit-review for both clients, and merge-repair for Claude, the only client
+// with that template. Every other built-in workflow keeps its argv with no
+// formatter prefix.
+func TestFormatStreamWrapsOnlyFiniteWorkflows(t *testing.T) {
+	finite := map[Capability]bool{
+		{Agent: "codex", Workflow: "ci-repair"}:      true,
+		{Agent: "codex", Workflow: "babysit-review"}: true,
+	}
 	for _, wf := range finiteClaudeWorkflows {
-		finite[wf.workflow] = true
+		finite[Capability{Agent: "claude", Workflow: wf.workflow}] = true
+	}
+	if BuiltinCapability("codex", "merge-repair") {
+		t.Fatal("codex gained a merge-repair template: it must be wrapped and listed here")
 	}
 	cfg := builtinConfig()
 	for _, c := range BuiltinCapabilities() {
@@ -512,11 +580,18 @@ func TestFormatStreamWrapsOnlyFiniteClaudeWorkflows(t *testing.T) {
 			t.Run(c.Agent+"/"+c.Workflow+"/sandbox="+strconv.FormatBool(sandbox), func(t *testing.T) {
 				argv := buildOrFatal(t, cfg, c.Agent, c.Workflow, "m", sandbox)
 				wrapped := len(argv) > 1 && argv[0] == "cenci" && argv[1] == "format-stream"
-				if want := c.Agent == "claude" && finite[c.Workflow]; wrapped != want {
+				if want := finite[c]; wrapped != want {
 					t.Errorf("argv = %q, formatter-wrapped = %v, want %v", argv, wrapped, want)
 				}
-				if wrapped && (argv[2] == "--sandbox") != sandbox {
+				if !wrapped {
+					return
+				}
+				prefix := argv[:max(slices.Index(argv, "--"), 0)]
+				if slices.Contains(prefix, "--sandbox") != sandbox {
 					t.Errorf("argv = %q: --sandbox must be present exactly for a sandbox launch", argv)
+				}
+				if slices.Contains(prefix, "codex") != (c.Agent == "codex") {
+					t.Errorf("argv = %q: --agent codex must be present exactly for a Codex launch", argv)
 				}
 			})
 		}

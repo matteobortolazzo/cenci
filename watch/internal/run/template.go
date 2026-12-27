@@ -40,13 +40,13 @@ type WorkflowTemplate struct {
 	// file, so no config can change or invent an adapter (#1237).
 	adapter string
 
-	// streamHost and streamSandbox mark a finite Claude worker whose host or
-	// sandbox argv BuildCommand wraps in `cenci format-stream [--sandbox] --`
-	// (#1604). They are set only by builtinConfig() (printMode and the
-	// merge-repair entry). Unexported like adapter, so encoding/json skips them
-	// and no config can switch the formatter on. merge() clears the marker of
-	// each side whose args or sandboxArgs the file overrides: a custom template
-	// is used verbatim, per side.
+	// streamHost and streamSandbox mark a finite worker whose host or sandbox
+	// argv BuildCommand wraps in `cenci format-stream [--agent codex]
+	// [--sandbox] --` (#1604, #2101). They are set only by builtinConfig()
+	// (printMode, execMode and the merge-repair entry). Unexported like adapter,
+	// so encoding/json skips them and no config can switch the formatter on.
+	// merge() clears the marker of each side whose args or sandboxArgs the file
+	// overrides: a custom template is used verbatim, per side.
 	streamHost, streamSandbox bool
 }
 
@@ -75,14 +75,18 @@ func (t WorkflowTemplate) printMode() WorkflowTemplate {
 	return t
 }
 
-// execMode makes a Codex workflow one-shot (#1455): `codex exec <prompt>` on
-// host and `cenci open --agent codex -- exec <prompt>` in the sandbox, where
-// the launcher places its agent flags after the leading `exec`. Used only as
-// `codexWF("<wf>").execMode()`, keeping the parsed call shape intact.
+// execMode makes a Codex workflow one-shot (#1455): `codex exec --json <prompt>`
+// on host and `cenci open --agent codex -- exec --json <prompt>` in the sandbox,
+// where the launcher places its agent flags after the leading `exec`. Both sides
+// carry the stream marker, so BuildCommand runs them under `cenci format-stream
+// --agent codex` (#2101), which renders the events and reports the run's status.
+// Used only as `codexWF("<wf>").execMode()`, keeping the parsed call shape
+// intact.
 func (t WorkflowTemplate) execMode() WorkflowTemplate {
 	prompt := t.Args[len(t.Args)-1]
-	t.Args = []string{"exec", prompt}
-	t.SandboxArgs = []string{"--agent", "codex", "--", "exec", prompt}
+	t.Args = []string{"exec", "--json", prompt}
+	t.SandboxArgs = []string{"--agent", "codex", "--", "exec", "--json", prompt}
+	t.streamHost, t.streamSandbox = true, true
 	return t
 }
 
@@ -367,8 +371,8 @@ func CapabilityTableMarkdown() string {
 // codex -- <prompt>` (its SandboxArgs), since `cenci open` defaults to Claude.
 // ci-repair and babysit-review (printMode/execMode) and merge-repair are the
 // one-shot exceptions: Claude print mode and `codex exec`, which exit once the
-// procedure ends. The Claude ones also stream JSON through `cenci format-stream`
-// (#1604, see printMode); the Codex ones keep their plain argv.
+// procedure ends. All of them stream JSON through `cenci format-stream` (#1604,
+// #2101, see printMode and execMode).
 // Fresh maps are constructed on each call so callers may mutate the result freely.
 func builtinConfig() FileConfig {
 	claudeWF := func(wf string) WorkflowTemplate {
@@ -558,9 +562,9 @@ func merge(base, over FileConfig) FileConfig {
 // it never falls back to the host command), and an empty command. When sandbox
 // is true, the agent's sandboxCommand replaces the host command. model
 // overrides the agent's configured model when non-empty. A built-in finite
-// Claude worker (see WorkflowTemplate.streamHost) comes back wrapped in
-// `cenci format-stream [--sandbox] --` after the model is injected, so --model
-// stays after the agent command (#1604).
+// worker (see WorkflowTemplate.streamHost) comes back wrapped in
+// `cenci format-stream [--agent codex] [--sandbox] --` after the model is
+// injected, so --model stays after the agent command (#1604, #2101).
 func (fc FileConfig) BuildCommand(agent, workflow, ticket, model string, sandbox bool) ([]string, error) {
 	if err := checkAgentEnabled(agent); err != nil {
 		return nil, err
@@ -624,6 +628,10 @@ func (fc FileConfig) BuildCommand(agent, workflow, ticket, model string, sandbox
 	argv = append(argv, rest...)
 	if stream {
 		prefix := []string{"cenci", "format-stream"}
+		if agent == setupdefaults.AgentCodex {
+			// The formatter reads a Claude stream unless told otherwise.
+			prefix = append(prefix, "--agent", agent)
+		}
 		if sandbox {
 			prefix = append(prefix, "--sandbox")
 		}

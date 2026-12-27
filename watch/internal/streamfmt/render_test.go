@@ -406,7 +406,7 @@ func TestConsumeRendersEveryLineAndReportsResultsInOrder(t *testing.T) {
 
 	var out bytes.Buffer
 	var results []resultEvent
-	if err := consume(strings.NewReader(stream), &out, func(r resultEvent) { results = append(results, r) }); err != nil {
+	if err := consume(strings.NewReader(stream), &out, render, func(r resultEvent) { results = append(results, r) }); err != nil {
 		t.Fatalf("consume error = %v", err)
 	}
 
@@ -421,7 +421,7 @@ func TestConsumeRendersEveryLineAndReportsResultsInOrder(t *testing.T) {
 
 func TestConsumeRendersAFinalLineWithoutTrailingNewline(t *testing.T) {
 	var out bytes.Buffer
-	if err := consume(strings.NewReader("first\n"+`{"type":"result","subtype":"success"}`), &out, func(resultEvent) {}); err != nil {
+	if err := consume(strings.NewReader("first\n"+`{"type":"result","subtype":"success"}`), &out, render, func(resultEvent) {}); err != nil {
 		t.Fatalf("consume error = %v", err)
 	}
 	if got, want := out.String(), "[raw] first\n[result] success\n"; got != want {
@@ -442,7 +442,7 @@ func TestConsumeHandlesLinesLongerThan64KiBAndKeepsReading(t *testing.T) {
 
 	var out bytes.Buffer
 	var results int
-	if err := consume(strings.NewReader(stream), &out, func(resultEvent) { results++ }); err != nil {
+	if err := consume(strings.NewReader(stream), &out, render, func(resultEvent) { results++ }); err != nil {
 		t.Fatalf("consume error = %v", err)
 	}
 
@@ -528,7 +528,7 @@ func TestConsumeReportsAnOverCapLineBeforeItEndsAndDiscardsTheRest(t *testing.T)
 	}()
 
 	var results int
-	err := consume(pr, out, func(resultEvent) { results++ })
+	err := consume(pr, out, render, func(resultEvent) { results++ })
 
 	if err != nil {
 		t.Fatalf("consume error = %v, want nil at EOF", err)
@@ -552,7 +552,7 @@ func TestConsumeReportsAnOverCapLineAtEOFWithoutANewlineOnce(t *testing.T) {
 	)
 	var out bytes.Buffer
 
-	err := consume(stream, &out, func(resultEvent) { t.Errorf("an over-cap line reported a result") })
+	err := consume(stream, &out, render, func(resultEvent) { t.Errorf("an over-cap line reported a result") })
 
 	if err != nil {
 		t.Fatalf("consume error = %v, want nil at EOF", err)
@@ -573,7 +573,7 @@ func TestConsumeCapBoundaryIsExactlyMaxLineBytes(t *testing.T) {
 	t.Run("at the cap", func(t *testing.T) {
 		pad := padFor(maxLineBytes)
 		var out bytes.Buffer
-		err := consume(strings.NewReader(head+pad+tail+"\n"), &out, func(resultEvent) {})
+		err := consume(strings.NewReader(head+pad+tail+"\n"), &out, render, func(resultEvent) {})
 		if err != nil {
 			t.Fatalf("consume error = %v", err)
 		}
@@ -584,7 +584,7 @@ func TestConsumeCapBoundaryIsExactlyMaxLineBytes(t *testing.T) {
 	t.Run("one byte over the cap", func(t *testing.T) {
 		pad := padFor(maxLineBytes + 1)
 		var out bytes.Buffer
-		err := consume(strings.NewReader(head+pad+tail+"\n"), &out, func(resultEvent) {})
+		err := consume(strings.NewReader(head+pad+tail+"\n"), &out, render, func(resultEvent) {})
 		if err != nil {
 			t.Fatalf("consume error = %v", err)
 		}
@@ -600,7 +600,7 @@ func TestConsumeStopsOnReadErrorAndReturnsIt(t *testing.T) {
 	done := make(chan error, 1)
 	var out bytes.Buffer
 	go func() {
-		done <- consume(pr, &out, func(resultEvent) {})
+		done <- consume(pr, &out, render, func(resultEvent) {})
 	}()
 	_, _ = fmt.Fprint(pw, "earlier line\npartial line with no newline")
 	_ = pw.CloseWithError(io.ErrClosedPipe)
@@ -615,7 +615,7 @@ func TestConsumeStopsOnReadErrorAndReturnsIt(t *testing.T) {
 
 func TestConsumeReturnsNilAtEOF(t *testing.T) {
 	var out bytes.Buffer
-	if err := consume(strings.NewReader("one\ntwo"), &out, func(resultEvent) {}); err != nil {
+	if err := consume(strings.NewReader("one\ntwo"), &out, render, func(resultEvent) {}); err != nil {
 		t.Fatalf("consume error = %v, want nil at EOF", err)
 	}
 	if got, want := out.String(), "[raw] one\n[raw] two\n"; got != want {
@@ -634,7 +634,7 @@ func TestConsumeReturnsNilWhenTheReadEndWasClosedOnPurpose(t *testing.T) {
 	_ = pr.Close()
 
 	var out bytes.Buffer
-	if err := consume(pr, &out, func(resultEvent) {}); err != nil {
+	if err := consume(pr, &out, render, func(resultEvent) {}); err != nil {
 		t.Fatalf("consume error = %v, want nil for a read end closed on purpose (%v)", err, os.ErrClosed)
 	}
 }

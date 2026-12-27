@@ -67,6 +67,9 @@ var formatStreamUsageErrors = []struct {
 	{"unknown flag", []string{"--bogus", "--", "claude"}},
 	{"unknown flag without separator", []string{"--bogus"}},
 	{"positional before the separator", []string{"claude", "--", "claude"}},
+	{"unknown agent", []string{"--agent", "gemini", "--", "claude"}},
+	{"empty agent", []string{"--agent=", "--", "claude"}},
+	{"agent without a value", []string{"--agent", "--", "claude"}},
 }
 
 func TestFormatStreamUsageErrorsExitTwoWithOneLineHint(t *testing.T) {
@@ -83,7 +86,7 @@ func TestFormatStreamUsageErrorsExitTwoWithOneLineHint(t *testing.T) {
 			if !strings.HasPrefix(hint, "cenci format-stream: ") || strings.Count(hint, "\n") != 1 || !strings.HasSuffix(hint, "\n") {
 				t.Errorf("stderr = %q, want exactly one line starting with %q", hint, "cenci format-stream: ")
 			}
-			if !strings.Contains(hint, "usage: cenci format-stream [--sandbox] -- <command>") {
+			if !strings.Contains(hint, "usage: cenci format-stream [--sandbox] [--agent claude|codex] -- <command>") {
 				t.Errorf("stderr = %q, want the usage line", hint)
 			}
 		})
@@ -100,7 +103,7 @@ func TestFormatStreamHelpPrintsToStdoutAndExitsZero(t *testing.T) {
 			if stderr.Len() != 0 {
 				t.Errorf("stderr = %q, want empty", stderr.String())
 			}
-			if !strings.Contains(stdout.String(), "usage: cenci format-stream [--sandbox] -- <command>") {
+			if !strings.Contains(stdout.String(), "usage: cenci format-stream [--sandbox] [--agent claude|codex] -- <command>") {
 				t.Errorf("stdout = %q, want the help text", stdout.String())
 			}
 		})
@@ -120,6 +123,18 @@ func TestFormatStreamFlagsAfterSeparatorBelongToTheAgent(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), "usage:") {
 		t.Errorf("stdout = %q, must not print help for a flag after the separator", stdout.String())
+	}
+}
+
+func TestFormatStreamAgentCodexReadsCodexEvents(t *testing.T) {
+	const events = `printf '%s\n' '{"type":"thread.started","thread_id":"t-1"}' '{"type":"turn.completed"}'`
+	var stdout, stderr bytes.Buffer
+	code := formatStream([]string{"--agent", "codex", "--", "sh", "-c", events}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stdout %q, stderr %q)", code, stdout.String(), stderr.String())
+	}
+	if want := "[start] session t-1\n[result] completed\n"; stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", stdout.String(), want)
 	}
 }
 

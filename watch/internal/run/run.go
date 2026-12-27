@@ -285,6 +285,24 @@ func RunResult(opts Opts, ctrl Controller) (RemoteResult, error) {
 	return result, err
 }
 
+// lookLauncher resolves command as the terminal will: a relative path is read
+// from the launch directory, because the terminal runs it after its cd.
+func lookLauncher(command, dir string) (string, error) {
+	lookup := command
+	if strings.ContainsRune(lookup, filepath.Separator) && !filepath.IsAbs(lookup) {
+		abs, err := filepath.Abs(filepath.Join(strings.TrimSpace(dir), lookup))
+		if err != nil {
+			return "", err
+		}
+		lookup = abs
+	}
+	path, err := exec.LookPath(lookup)
+	if err != nil {
+		return "", fmt.Errorf("launcher %q unavailable: %w", command, err)
+	}
+	return path, nil
+}
+
 func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	out := opts.Out
 	if out == nil {
@@ -360,25 +378,27 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 			return errors.New("a tracked fleet launch requires the built-in sandbox workflow")
 		}
 	}
+	// agentAt is the argv element that names the host agent: the first, or the one
+	// after the formatter's `--` on a wrapped host Codex launch (#2101), which
+	// then names two executables, the formatter and Codex.
+	agentAt := 0
+	if !sandbox && agent == setupdefaults.AgentCodex && cfg.Agents[agent].Workflows[opts.Workflow].streamHost {
+		agentAt = slices.Index(argv, "--") + 1
+	}
 	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
-		command := argv[0]
-		if strings.ContainsRune(command, filepath.Separator) && !filepath.IsAbs(command) {
-			// Relative command paths are resolved after the terminal's cd.
-			command, err = filepath.Abs(filepath.Join(strings.TrimSpace(opts.Dir), command))
+		// Compact leaves one index when the first element is the agent itself.
+		for _, i := range slices.Compact([]int{0, agentAt}) {
+			path, err := lookLauncher(argv[i], opts.Dir)
 			if err != nil {
 				return err
 			}
-		}
-		path, err := exec.LookPath(command)
-		if err != nil {
-			return fmt.Errorf("launcher %q unavailable: %w", argv[0], err)
-		}
-		if opts.Backend == "herdr" {
-			// The long-running Core has its own PATH. Launch the same executable
-			// the caller selected and that the host adapter probe inspects.
-			argv[0], err = filepath.Abs(path)
-			if err != nil {
-				return err
+			if opts.Backend == "herdr" {
+				// The long-running Core has its own PATH. Launch the same executable
+				// the caller selected and that the host adapter probe inspects.
+				argv[i], err = filepath.Abs(path)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -392,7 +412,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	var hostProfile string
 	if !sandbox && agent == setupdefaults.AgentCodex && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
-			hostProfile, err = opts.hostCodexProfile(argv[0], adapter)
+			hostProfile, err = opts.hostCodexProfile(argv[agentAt], adapter)
 			if err != nil {
 				return err
 			}

@@ -39,6 +39,16 @@ show `working` then `done` with the adapter
 The other batch rows run `claude -p` directly, without the formatter, so the
 verdict above still describes the client without it.
 
+Since [#2101](https://github.com/matteobortolazzo/cenci/issues/2101),
+`cenci format-stream --agent codex` reports a Codex batch run's state from its
+`codex exec --json` events
+([the adapter](status-hook-cutover.md#codex-batch-adapter)). The two Codex
+`ci-repair` rows below run that command, on the host and in a container, and
+show `working` then `done` with the adapter
+([`watch-integration` run](https://github.com/matteobortolazzo/cenci/actions/runs/52077483749/job/161026205001)).
+The other batch rows run `codex exec` directly, without the formatter, so the
+verdict above still describes the client without it.
+
 ### Failed checks in attended runs
 
 In both placements, Claude Code passed every attended check. Codex failed three, and no ticket in the [#1677](https://github.com/matteobortolazzo/cenci/issues/1677) series budgets a fix for it reporting `done` while work runs or a question is open:
@@ -69,7 +79,7 @@ does not fail the test.
 
 ### Result rows
 
-Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). The two Claude `ci-repair` rows, host and container, are the exception: they come from the 2026-12-27 run linked under [Batch verdict](#batch-verdict). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
+Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container rows, `watch-integration` in [CI run 52028215399](https://github.com/matteobortolazzo/cenci/actions/runs/52028215399/job/160868185450), whose host rows match). The Claude and Codex `ci-repair` rows, host and container, are the exception: they come from the two 2026-12-27 runs linked under [Batch verdict](#batch-verdict). CI fails if a pinned client does not start, send a model request or exit as expected, but never compares the printed rows with this document, so a changed result stays green. Sandboxes install the latest clients, which these pinned runs do not cover.
 
 | Client | Mode | Placement | Check | Versions | Result |
 |---|---|---|---|---|---|
@@ -114,7 +124,7 @@ Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container row
 | Codex | batch | host | background | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | failure | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Codex | batch | host | ci-repair | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | host | ci-repair | Codex 0.180.0, Core 0.1.23 | observed pass |
 | Claude Code | attended | container | session-start | Claude Code 2.1.358, Core 0.1.23 | observed pass |
 | Claude Code | attended | container | active | Claude Code 2.1.358, Core 0.1.23 | observed pass |
 | Claude Code | attended | container | idle-without-completion | Claude Code 2.1.358, Core 0.1.23 | observed pass |
@@ -156,7 +166,7 @@ Observed 2026-12-26 (local sandbox run, host rows) and 2026-12-27 (container row
 | Codex | batch | container | background | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | container | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | container | failure | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Codex | batch | container | ci-repair | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | ci-repair | Codex 0.180.0, Core 0.1.23 | observed pass |
 
 [^codex-choice]: The run enables `default_mode_request_user_input`, which
     Codex labels as under development. With `gpt-6.1-terra`, Codex 0.180.0
@@ -249,10 +259,11 @@ come from fake agents and reports in the
 step of the [owned-run test](../herdr_observation_test.go), not from native
 clients. Native mixed-version verification is still pending.
 
-A Claude batch run reports to Core only through the
-[formatter's adapter](status-hook-cutover.md#claude-batch-adapter), which
-`cenci run` puts around its built-in Claude `ci-repair`, `babysit-review` and
-`merge-repair` workers.
+A batch run reports to Core only through the formatter's adapter
+([Claude](status-hook-cutover.md#claude-batch-adapter),
+[Codex](status-hook-cutover.md#codex-batch-adapter)), which `cenci run` puts
+around its built-in `ci-repair` and `babysit-review` workers and, for Claude,
+`merge-repair`. No row below covers a Codex batch run with the adapter.
 
 | Client | Mode | Status from | Result | Evidence |
 |---|---|---|---|---|
@@ -260,7 +271,7 @@ A Claude batch run reports to Core only through the
 | Claude Code | batch, with the adapter | hooks and Core | One row with one status: `working` until the result, then `turn complete` for Core's `done` or `failed` for its `error` | simulated |
 | Claude Code | batch, without it | hooks alone | The hook's status. Core gets no client report ([batch verdict](#batch-verdict)) | simulated |
 | Codex | attended | hooks and Core | As Claude Code attended. For `choice`, the question is known only from the hook, and Core's `done` does not clear it | simulated |
-| Codex | batch | hooks alone | The hook's status. Core gets no client report | simulated |
+| Codex | batch, without the adapter | hooks alone | The hook's status. Core gets no client report | simulated |
 
 Two Codex gaps remain. In `background` and `child`, Core's `done` can still read
 `turn complete` while work runs, unless a hook reports background tasks or a

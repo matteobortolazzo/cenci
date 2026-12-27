@@ -150,19 +150,19 @@ func TestFormatStreamRunsNoSttyWithoutATerminalStdin(t *testing.T) {
 // The command reports to Herdr Core only when its stdout is a terminal and it
 // runs in a Core terminal (#2100). A tmux pane inherits Core's terminal ID and
 // gets nothing; TERM_PROGRAM is empty so cenci keeps the TMUX it was given.
+// The reports name the client whose stream --agent selects (#2101).
 func TestFormatStreamReportsStatusOnlyOnACoreTerminal(t *testing.T) {
-	const (
-		working = "\x1b]7501;state=working:app=claude-code\x07"
-		done    = "\x1b]7501;state=done:app=claude-code\x07"
-	)
+	const codexResult = `printf '%s\n' '{"type":"turn.completed"}'`
 	cases := []struct {
 		name       string
 		pty        bool
 		terminalID string
 		tmux       string
+		agent      string // empty means no --agent flag
 		want       bool
 	}{
 		{name: "Core terminal", pty: true, terminalID: "t1", want: true},
+		{name: "Codex on a Core terminal", pty: true, terminalID: "t1", agent: "codex", want: true},
 		{name: "piped stdout in a Core terminal", terminalID: "t1"},
 		{name: "tmux inside a Core terminal", pty: true, terminalID: "t1", tmux: "/tmp/cenci-test-no-tmux,1,0"},
 		{name: "terminal outside Core", pty: true},
@@ -171,7 +171,13 @@ func TestFormatStreamReportsStatusOnlyOnACoreTerminal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, binaryPath, "format-stream", "--", "/bin/sh", "-c", streamResult)
+			args, fixture, rendered, app := []string{"format-stream"}, streamResult, "[result] success", "claude-code"
+			if tc.agent == "codex" {
+				args, fixture, rendered, app = append(args, "--agent", tc.agent), codexResult, "[result] completed", "codex"
+			}
+			working := "\x1b]7501;state=working:app=" + app + "\x07"
+			done := "\x1b]7501;state=done:app=" + app + "\x07"
+			cmd := exec.CommandContext(ctx, binaryPath, append(args, "--", "/bin/sh", "-c", fixture)...)
 			cmd.Env = append(os.Environ(), "HC_TERMINAL_ID="+tc.terminalID, "HC_TERMINAL_SOCKET=",
 				"TERM_PROGRAM=", "TMUX="+tc.tmux, "TMUX_PANE=")
 
@@ -202,7 +208,7 @@ func TestFormatStreamReportsStatusOnlyOnACoreTerminal(t *testing.T) {
 				out = string(raw)
 			}
 
-			if !strings.Contains(out, "[result] success") {
+			if !strings.Contains(out, rendered) {
 				t.Fatalf("stdout = %q, want the rendered result", out)
 			}
 			if !tc.want {

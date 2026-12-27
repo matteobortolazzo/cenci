@@ -1555,25 +1555,118 @@ func TestAddDirAttachArgv_PositionalPromptFollowsTheLastTokenSoItIsNotReadAsADir
 // #1455 AC4: a Codex passthrough that starts with `exec` (the finite ci-repair
 // template) gets the sandbox permission flags and the model after `exec`, the
 // position `codex exec` accepts; the flag set itself is unchanged. Any
-// --add-dir tokens are agent flags too, so they follow `exec` as well.
+// --add-dir tokens are agent flags too, so they follow `exec` as well. #2101:
+// with a /dev/null stdin, which the stream formatter gives its child, it
+// attaches with neither -i nor -t.
 func TestCodexExecPassthroughPlacesAgentFlagsAfterExec(t *testing.T) {
+	setLauncherStdin(t, stdinOther)
 	const bin = "/opt/cenci-agent/current/node_modules/.bin/codex"
 	const prompt = "$cenci:ci-repair 42 PR #42 (b) has failing CI checks: lint."
-	opts := Options{Agent: "codex", AgentArgs: []string{"exec", prompt}}
+	opts := Options{Agent: "codex", AgentArgs: []string{"exec", "--json", prompt}}
 
 	argv := buildAgentExecArgv("c", "codex", agentCmdArgsFor(launchCtx{Agent: "codex", Model: "gpt-x"}), nil, opts)
-	want := []string{"exec", "-it", "c", bin, "exec",
-		"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "gpt-x", prompt}
+	want := []string{"exec", "c", bin, "exec",
+		"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "gpt-x", "--json", prompt}
 	if !slices.Equal(argv, want) {
 		t.Errorf("codex exec argv = %q, want %q", argv, want)
 	}
 
 	argv = buildAgentExecArgv("c", "codex", agentCmdArgsFor(launchCtx{Agent: "codex", Model: "gpt-x", AddDirs: addDirTestMounts}), nil, opts)
-	want = []string{"exec", "-it", "c", bin, "exec",
+	want = []string{"exec", "c", bin, "exec",
 		"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "gpt-x",
-		"--add-dir=/repos/alpha", "--add-dir=/repos/beta-repo", prompt}
+		"--add-dir=/repos/alpha", "--add-dir=/repos/beta-repo", "--json", prompt}
 	if !slices.Equal(argv, want) {
 		t.Errorf("codex exec argv with --add-dir = %q, want %q", argv, want)
+	}
+}
+
+// setLauncherStdin makes the launcher see kind as its own stdin for one test.
+func setLauncherStdin(t *testing.T, kind stdinKind) {
+	t.Helper()
+	old := launcherStdin
+	launcherStdin = func() stdinKind { return kind }
+	t.Cleanup(func() { launcherStdin = old })
+}
+
+// #2101: the attach flags of a Codex `exec` passthrough follow the launcher's own
+// stdin. A terminal keeps Ctrl+C for a hand-typed run, a pipe or file has input
+// to forward, and anything else gets neither: `codex exec` waits for an open
+// stdin to close before it starts. No other attach consults stdin.
+func TestCodexExecPassthroughAttachFlagFollowsTheLauncherStdin(t *testing.T) {
+	const codexBin = "/opt/cenci-agent/current/node_modules/.bin/codex"
+	const claudeBin = "/opt/cenci-agent/current/node_modules/.bin/claude"
+	for _, tc := range []struct {
+		name  string
+		stdin stdinKind
+		flags []string
+	}{
+		{"terminal", stdinTerminal, []string{"-it"}},
+		{"pipe or file", stdinData, []string{"-i"}},
+		{"anything else", stdinOther, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setLauncherStdin(t, tc.stdin)
+
+			argv := buildAgentExecArgv("c", "codex", nil, nil, Options{Agent: "codex", AgentArgs: []string{"exec", "p"}})
+			want := append(append([]string{"exec"}, tc.flags...), "c", codexBin, "exec", "p")
+			if !slices.Equal(argv, want) {
+				t.Errorf("codex exec argv = %q, want %q", argv, want)
+			}
+
+			argv = buildAgentExecArgv("c", "codex", nil, nil, Options{Agent: "codex"})
+			if want := []string{"exec", "-it", "c", codexBin}; !slices.Equal(argv, want) {
+				t.Errorf("interactive codex argv = %q, want %q", argv, want)
+			}
+
+			argv = buildAgentExecArgv("c", "claude", nil, nil, Options{Agent: "claude", AgentArgs: []string{"-p", "p"}})
+			if want := []string{"exec", "-i", "-e", "DISABLE_UPDATES=1", "c", claudeBin, "-p", "p"}; !slices.Equal(argv, want) {
+				t.Errorf("claude print argv = %q, want %q", argv, want)
+			}
+		})
+	}
+}
+
+// #2101: only a pipe or a regular file counts as input to forward. /dev/null,
+// which the stream formatter gives its child, is a character device, and a stdin
+// whose mode cannot be read counts as nothing.
+func TestClassifyStdinTellsInputFromNullAndUnreadable(t *testing.T) {
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = null.Close() }()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr.Close() }()
+	defer func() { _ = pw.Close() }()
+	file, err := os.Create(filepath.Join(t.TempDir(), "input"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	closed, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		file *os.File
+		want stdinKind
+	}{
+		{"dev null", null, stdinOther},
+		{"pipe", pr, stdinData},
+		{"regular file", file, stdinData},
+		{"unreadable mode", closed, stdinOther},
+	} {
+		if got := classifyStdin(tc.file); got != tc.want {
+			t.Errorf("classifyStdin(%s) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -1581,9 +1674,10 @@ func TestCodexExecPassthroughPlacesAgentFlagsAfterExec(t *testing.T) {
 // interactive Codex prompt, and Claude even when its passthrough is print mode
 // (the finite Claude ci-repair template) or happens to start with `exec`.
 //
-// #1604: only a Claude print passthrough (`--print`/`-p` before any `--`)
-// attaches with `-i`, because print-mode Claude never reads the TTY and the
-// stream formatter's piped stdin is not one; every other attach keeps `-it`.
+// #1604: a Claude print passthrough (`--print`/`-p` before any `--`) attaches
+// with `-i`, because print-mode Claude never reads the TTY and the stream
+// formatter's piped stdin is not one. #2101: a Codex `exec` passthrough picks its
+// flags from the launcher's own stdin. Every other attach keeps `-it`.
 func TestNonCodexExecPassthroughKeepsAgentFlagsAfterBinary(t *testing.T) {
 	const prompt = "/cenci:ci-repair 42 PR #42 (b) has failing CI checks: lint."
 	const claudeBin = "/opt/cenci-agent/current/node_modules/.bin/claude"
@@ -1599,6 +1693,10 @@ func TestNonCodexExecPassthroughKeepsAgentFlagsAfterBinary(t *testing.T) {
 		{"codex/print-flag-stays-tty", "codex", false, []string{"--print", prompt}, []string{"exec", "-it", "c",
 			codexBin,
 			"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "m", "--print", prompt}},
+		{"codex/later-exec-word-stays-tty", "codex", false, []string{"resume", "exec"}, []string{"exec", "-it", "c",
+			codexBin,
+			"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "m", "resume", "exec"}},
+		{"codex/shell-with-exec-stays-tty", "codex", true, []string{"exec", prompt}, []string{"exec", "-it", "c", "/bin/bash"}},
 		{"claude/interactive", "claude", false, []string{"/cenci:implement 42"}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
 			claudeBin,
 			"--dangerously-skip-permissions", "--model", "m", "/cenci:implement 42"}},

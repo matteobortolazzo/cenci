@@ -587,13 +587,13 @@ func (c *coreOnly) call() coreOnlyResult {
 	return c.callRun("refine", "42")
 }
 
-// callRun is one `cenci run <workflow> <number>` on the host. It exits 1 exactly
-// when the state is unknown.
-func (c *coreOnly) callRun(workflow, number string) coreOnlyResult {
+// callRun is one `cenci run <workflow> <number> [flags]` on the host. It exits 1
+// exactly when the state is unknown.
+func (c *coreOnly) callRun(workflow, number string, flags ...string) coreOnlyResult {
 	c.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.cenci, "run", workflow, number, "--no-sandbox", "--json")
+	cmd := exec.CommandContext(ctx, c.cenci, append([]string{"run", workflow, number, "--no-sandbox", "--json"}, flags...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = c.repo, &stdout, &stderr, time.Second
 	code := exitCodeOf(c.t, "cenci run", cmd.Run())
@@ -818,15 +818,34 @@ func TestHerdrCoreOnlyKeptTerminalRestart(t *testing.T) {
 
 // requireStatus waits until Core holds state for address and asserts that the
 // status carries the client name and nothing else.
-func (c *coreOnly) requireStatus(address, state string) {
+func (c *coreOnly) requireStatus(address, app, state string) {
 	c.t.Helper()
 	var got coreTerminal
 	c.waitFor("the terminal at "+address+" to show "+state, func() bool {
 		got, _ = c.terminal(address)
 		return got.Status["state"] == state
 	})
-	if want := map[string]any{"app": "claude-code", "state": state}; !maps.Equal(got.Status, want) {
+	if want := map[string]any{"app": app, "state": state}; !maps.Equal(got.Status, want) {
 		c.t.Errorf("status of %s = %v, want %v", address, got.Status, want)
+	}
+}
+
+// requireBatchStatus launches ci-repair for PR 43, whose fake agent ends its turn
+// well, and 44, whose turn fails, and requires working and then the outcome. The
+// fake agent waits for the gate named after the PR before it ends its turn.
+func (c *coreOnly) requireBatchStatus(app string, flags ...string) {
+	c.t.Helper()
+	for _, tc := range []struct{ pr, outcome string }{{"43", "done"}, {"44", "error"}} {
+		res := c.callRun("ci-repair", tc.pr, flags...)
+		if res.State != "launched" || res.Terminal.Backend != "herdr" || !herdrLocalAddress.MatchString(res.Terminal.Address) {
+			c.t.Fatalf("cenci run ci-repair %s = %+v, want a launched Herdr terminal", tc.pr, res)
+		}
+		address := res.Terminal.Address
+		c.requireStatus(address, app, "working")
+		if err := os.WriteFile(filepath.Join(c.dir, "gate-"+tc.pr), nil, 0o600); err != nil {
+			c.t.Fatal(err)
+		}
+		c.requireStatus(address, app, tc.outcome)
 	}
 }
 
@@ -854,18 +873,42 @@ esac
 exec sleep 60
 `)
 
-	for _, tc := range []struct{ pr, outcome string }{{"43", "done"}, {"44", "error"}} {
-		res := c.callRun("ci-repair", tc.pr)
-		if res.State != "launched" || res.Terminal.Backend != "herdr" || !herdrLocalAddress.MatchString(res.Terminal.Address) {
-			t.Fatalf("cenci run ci-repair %s = %+v, want a launched Herdr terminal", tc.pr, res)
-		}
-		address := res.Terminal.Address
-		c.requireStatus(address, "working")
-		if err := os.WriteFile(filepath.Join(c.dir, "gate-"+tc.pr), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		c.requireStatus(address, tc.outcome)
+	c.requireBatchStatus("claude-code")
+}
+
+// #2101: the same for Codex, from the events of `codex exec --json`.
+func TestHerdrCoreOnlyCodexBatchStatus(t *testing.T) {
+	c := newCoreOnly(t)
+	if err := os.Symlink(c.cenci, filepath.Join(c.bin, "cenci")); err != nil {
+		t.Fatal(err)
 	}
+	// The host launch probes the installed plugin for the ci-repair adapter.
+	home := filepath.Join(c.dir, "codex-home")
+	adapter := filepath.Join(home, "plugins", "cache", "cenci", "cenci", "1", "skills", "ci-repair", "codex.md")
+	if err := os.MkdirAll(filepath.Dir(adapter), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adapter, []byte("procedure"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", home)
+	// The fake agent starts its turn, waits for the gate named after the PR in
+	// its prompt, ends that PR's turn and lingers.
+	exectest.WriteExecutable(t, filepath.Join(c.bin, "codex"), `#!/bin/sh
+if [ "$1" = plugin ]; then echo '{"installed":[{"pluginId":"cenci@cenci","version":"1","installed":true,"enabled":true}]}'; exit 0; fi
+dir=`+exectest.ShellQuote(c.dir)+`
+for prompt; do :; done
+pr=${prompt##* }
+printf '%s\n' '{"type":"thread.started","thread_id":"t"}' '{"type":"turn.started"}'
+while [ -d "$dir" ] && [ ! -e "$dir/gate-$pr" ]; do sleep 0.1; done
+case $pr in
+43) printf '%s\n' '{"type":"turn.completed"}' ;;
+*) printf '%s\n' '{"type":"turn.failed","error":{"message":"refused"}}' ;;
+esac
+exec sleep 60
+`)
+
+	c.requireBatchStatus("codex", "--agent", "codex")
 }
 
 // hangupScript attaches to a terminal on its own pty, waits for the terminal's
