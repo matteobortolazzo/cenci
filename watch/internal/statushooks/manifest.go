@@ -52,7 +52,20 @@ func Generate(client string, src io.Reader, dst io.Writer) error {
 	return reviewed.generate(client, src, dst)
 }
 
+// GeneratePilot writes the manifest an approved release would ship, without
+// the routine status hooks, for a pilot session. It approves no release, so
+// Generate still keeps the hooks.
+func GeneratePilot(client string, src io.Reader, dst io.Writer) error {
+	return transform(client, true, src, dst)
+}
+
 func (r release) generate(client string, src io.Reader, dst io.Writer) error {
+	return transform(client, r.covered(client), src, dst)
+}
+
+// transform reconciles one client's manifest. covered drops the routine
+// status hooks and keeps only the retained registrations.
+func transform(client string, covered bool, src io.Reader, dst io.Writer) error {
 	if _, ok := events[client]; !ok {
 		return errors.New("unknown Watch client")
 	}
@@ -75,7 +88,7 @@ func (r release) generate(client string, src io.Reader, dst io.Writer) error {
 	if !ok {
 		return errors.New("missing or invalid hooks object")
 	}
-	covered, changed := r.covered(client), false
+	changed := false
 	for _, event := range strings.Fields(events[client]) {
 		groups, ok := hooks[event].([]any)
 		if _, exists := hooks[event]; exists && !ok {

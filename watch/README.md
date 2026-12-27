@@ -7192,7 +7192,9 @@ cenci daemon hook-health --registrations codex < plugin/codex/hooks.json
 ```
 
 This mode prints `registrations: watch` for the current publisher or
-`registrations: core` for a release with verified Core coverage. A bundle
+`registrations: core` for a release with verified Core coverage. A
+[pilot bundle](docs/status-hook-cutover.md#pilot-without-status-hooks)
+without status hooks gives `registrations: pilot`. A bundle
 that needs reconciliation gives `registrations: drift`. Missing, malformed,
 ambiguous or oversized input gives `registrations: unknown`. Each rendered
 state exits 0. Check the state itself. An invalid client is a usage error
