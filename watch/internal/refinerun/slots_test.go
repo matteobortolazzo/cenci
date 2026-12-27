@@ -200,9 +200,9 @@ func TestCapacityInventory_AMarkedReservationOfAGoneLauncherKeepsItsSlotForTheGr
 	}
 }
 
-// A run's record is read through the endpoint it stores, and an entry with no
-// record through the endpoint the reader is given. A stored Core that does not
-// answer keeps the slot, whatever the ambient Core says.
+// A run's record is read through the endpoint it stores, and an entry that names
+// no Core and has no record through the endpoint the reader is given. A Core that
+// does not answer keeps the slot, whatever the ambient Core says.
 func TestCapacityInventory_AnUnreachableStoredCoreKeepsTheSlot(t *testing.T) {
 	name := slotKey.TerminalName()
 	cases := []struct {
@@ -247,17 +247,7 @@ func TestCapacityInventory_AnUnreachableStoredCoreKeepsTheSlot(t *testing.T) {
 				si, err = s.CapacityInventory(context.Background(), entries)
 			}
 
-			if err != nil || !si.Complete {
-				t.Fatalf("inventory = %+v, %v", si, err)
-			}
-			got := "gone"
-			for _, w := range si.Windows {
-				got = "kept"
-				if w.AllDead {
-					got = "dead"
-				}
-			}
-			if got != tc.want {
+			if got := slotOf(t, si, err); got != tc.want {
 				t.Errorf("slot = %s, want %s (rows %+v)", got, tc.want, si.Windows)
 			}
 			assertReadCore(t, calls, storedSocket)
@@ -291,6 +281,174 @@ func TestReadCapacityInventoryAt_ProbesAnEntryWithNoRecordOnTheGivenEndpoint(t *
 				t.Errorf("probed endpoints = %q, %v; want %q once", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// slotOf is what an inventory of one entry says about its slot.
+func slotOf(t *testing.T, si capacity.SocketInventory, err error) string {
+	t.Helper()
+	if err != nil || !si.Complete {
+		t.Fatalf("inventory = %+v, %v", si, err)
+	}
+	got := "gone"
+	for _, w := range si.Windows {
+		got = "kept"
+		if w.AllDead {
+			got = "dead"
+		}
+	}
+	return got
+}
+
+// namedCoreSlot is coreSlot of an entry that names the Core at endpoint.
+func namedCoreSlot(launchID, endpoint string) capacity.Entry {
+	e := coreSlot(launchID)
+	e.CoreEndpoint = endpoint
+	return e
+}
+
+// An entry with no record is judged by the Core it names, whichever Core the
+// reader uses (#2130).
+func TestCapacityInventory_AnEntryWithNoRecordAsksTheCoreItNames(t *testing.T) {
+	name := slotKey.TerminalName()
+	answers := func(r herdr.Result) world { return world{herdr: map[string]herdr.Result{name: r}} }
+	cases := []struct {
+		label        string
+		reader       string
+		named, other herdr.Result
+		want         string
+	}{
+		{"reader on another Core, named Core has it", ambientSocket, herdr.Present, herdr.Absent, "kept"},
+		{"reader on another Core, named Core does not", ambientSocket, herdr.Absent, herdr.Present, "gone"},
+		{"ambient reader, named Core has it", "", herdr.Present, herdr.Absent, "kept"},
+		{"ambient reader, named Core does not", "", herdr.Absent, herdr.Present, "gone"},
+		// twoCores is silent for any pinned socket but the stored one, so only the
+		// ambient reader can say its own Core reports the terminal absent.
+		{"named Core silent, reader's own Core says absent", "", herdr.Unreachable, herdr.Absent, "kept"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			seams, calls := twoCores(answers(tc.named), answers(tc.other))
+			s, _ := newTestStore(t, seams)
+
+			si, err := s.CapacityInventoryAt(context.Background(), tc.reader, []capacity.Entry{namedCoreSlot(testLaunchID, storedSocket)})
+
+			if got := slotOf(t, si, err); got != tc.want {
+				t.Errorf("slot = %s, want %s", got, tc.want)
+			}
+			assertReadCore(t, calls, storedSocket)
+		})
+	}
+}
+
+// An entry that names no Core is judged by the Core the reader is given, or by
+// the ambient one.
+func TestCapacityInventory_AnEntryNamingNoCoreAsksTheReadersCore(t *testing.T) {
+	name := slotKey.TerminalName()
+	absent := world{herdr: map[string]herdr.Result{name: herdr.Absent}}
+	for _, tc := range []struct{ label, reader string }{
+		{"given endpoint", storedSocket},
+		{"ambient reader", ""},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			seams, calls := twoCores(absent, absent)
+			s, _ := newTestStore(t, seams)
+
+			si, err := s.CapacityInventoryAt(context.Background(), tc.reader, []capacity.Entry{coreSlot(testLaunchID)})
+
+			if got := slotOf(t, si, err); got != "gone" {
+				t.Errorf("slot = %s, want gone", got)
+			}
+			assertReadCore(t, calls, tc.reader)
+		})
+	}
+}
+
+// confirmedRunOn writes a confirmed record of testLaunchID that stores socket.
+func confirmedRunOn(t *testing.T, dir, socket string) {
+	t.Helper()
+	setup, _ := twoCores(slotWorld(), slotWorld())
+	s := New(dir, Options{Seams: setup})
+	gen := mustReserve(t, s, slotKey, coreLaunch(socket)).Record.Generation
+	if err := s.Confirm(slotKey, testLaunchID, gen, containerPlacement); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A same-name record of another launch frees an entry only when the two do not
+// name different Cores: a name on Core B says nothing about Core A.
+func TestCapacityInventory_ASameNameRecordCountsOnlyOnTheSameCore(t *testing.T) {
+	name := slotKey.TerminalName()
+	cases := []struct {
+		label         string
+		record, entry string
+		named         herdr.Result
+		want          string
+		probes        bool // the entry's Core is asked
+	}{
+		{"another Core, the entry's Core has it", ambientSocket, storedSocket, herdr.Present, "kept", true},
+		{"another Core, the entry's Core does not", ambientSocket, storedSocket, herdr.Absent, "gone", true},
+		{"the same Core", storedSocket, storedSocket, herdr.Present, "gone", false},
+		{"the record names none", "", storedSocket, herdr.Present, "gone", false},
+		{"the entry names none", ambientSocket, "", herdr.Present, "gone", false},
+		{"neither names one", "", "", herdr.Present, "gone", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			named := world{herdr: map[string]herdr.Result{name: tc.named}}
+			seams, calls := twoCores(named, named)
+			s, dir := newTestStore(t, seams)
+			confirmedRunOn(t, dir, tc.record)
+
+			si, err := s.CapacityInventory(context.Background(), []capacity.Entry{namedCoreSlot(otherLaunchID, tc.entry)})
+
+			if got := slotOf(t, si, err); got != tc.want {
+				t.Errorf("slot = %s, want %s", got, tc.want)
+			}
+			if tc.probes {
+				assertReadCore(t, calls, tc.entry)
+			} else if calls.ambient != 0 || len(calls.pinned) != 0 {
+				t.Errorf("ambient reads %d, pinned reads %q; want no Core asked", calls.ambient, calls.pinned)
+			}
+		})
+	}
+}
+
+// The record names the Core the launch really used, so it wins over the entry.
+func TestCapacityInventory_TheRunRecordsEndpointWinsOverTheEntrys(t *testing.T) {
+	exited := slotWorld()
+	exited.core, exited.procs = herdr.Absent, 0
+	seams, calls := twoCores(exited, slotWorld())
+	s, dir := newTestStore(t, seams)
+	confirmedRunOn(t, dir, storedSocket)
+
+	si, err := s.CapacityInventoryAt(context.Background(), ambientSocket, []capacity.Entry{namedCoreSlot(testLaunchID, ambientSocket)})
+
+	if got := slotOf(t, si, err); got != "dead" {
+		t.Errorf("slot = %s, want dead from the record's Core", got)
+	}
+	assertReadCore(t, calls, storedSocket)
+}
+
+// The exported reader that dispatch and `cenci dispatch status` use reaches the
+// entry's Core with `herdr-core get`, while HC_SOCKET names another.
+func TestReadCapacityInventory_ProbesTheCoreTheEntryNames(t *testing.T) {
+	bin := t.TempDir()
+	probed := filepath.Join(bin, "socket.log")
+	exectest.WriteExecutable(t, filepath.Join(bin, "herdr-core"),
+		"#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$HC_SOCKET\" >> "+exectest.ShellQuote(probed)+"\nexit 3\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HC_SOCKET", ambientSocket)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	si, err := ReadCapacityInventory([]capacity.Entry{namedCoreSlot(testLaunchID, storedSocket)})
+
+	if got := slotOf(t, si, err); got != "gone" {
+		t.Errorf("slot = %s, want gone", got)
+	}
+	got, err := os.ReadFile(probed)
+	if want := "get " + storedSocket + "\n"; err != nil || string(got) != want {
+		t.Errorf("herdr-core calls = %q, %v; want %q", got, err, want)
 	}
 }
 

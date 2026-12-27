@@ -1145,7 +1145,7 @@ func TestConfirmAndReleaseLeaveADeadOwnersWaitAlone(t *testing.T) {
 	}
 }
 
-func TestNewLedgerWritesSchemaThreeWithItsExactKeys(t *testing.T) {
+func TestNewLedgerWritesSchemaFourWithItsExactKeys(t *testing.T) {
 	e := newEnv(t)
 	e.mustAdmit(e.req(KindImplement, "o/a", 1))
 	e.wait(KindCIRepair, "o/a", 90, "concurrency cap reached")
@@ -1158,8 +1158,8 @@ func TestNewLedgerWritesSchemaThreeWithItsExactKeys(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.readLedger()), &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != 3 {
-		t.Errorf("schema = %d, want 3", file.Schema)
+	if file.Schema != 4 {
+		t.Errorf("schema = %d, want 4", file.Schema)
 	}
 	if !strings.Contains(e.readLedger(), `"quota":{"imported":false,"day":"","used":0},"handoffs":[]`) {
 		t.Errorf("ledger = %s, want a quota not imported and no handoffs", e.readLedger())
@@ -1176,8 +1176,15 @@ func TestNewLedgerWritesSchemaThreeWithItsExactKeys(t *testing.T) {
 	if string(file.Waits[0]["ownerPid"]) != strconv.Itoa(testLauncher) || string(file.Waits[0]["ownerStart"]) != `"`+launcherBoot+`"` {
 		t.Errorf("owner keys = %s/%s, want %d/%q", file.Waits[0]["ownerPid"], file.Waits[0]["ownerStart"], testLauncher, launcherBoot)
 	}
-	if len(file.Entries) != 1 || len(file.Entries[0]) != 17 {
-		t.Errorf("entries = %v, want one entry with its 17 keys", file.Entries)
+	wantEntry := []string{"holderId", "kind", "repo", "ticket", "branch", "launcherPid", "launcherStart", "socket", "window", "dir",
+		"launchId", "state", "createdAt", "updatedAt", "unitDay", "launchMarked", "runHandle", "coreEndpoint"}
+	if len(file.Entries) != 1 || len(file.Entries[0]) != len(wantEntry) {
+		t.Fatalf("entries = %v, want one entry with exactly its %d keys", file.Entries, len(wantEntry))
+	}
+	for _, k := range wantEntry {
+		if _, ok := file.Entries[0][k]; !ok {
+			t.Errorf("entry has no %q key", k)
+		}
 	}
 }
 
@@ -1201,8 +1208,8 @@ func TestSchemaOneLedgerIsReadAsIsAndUpgradedByTheNextWrite(t *testing.T) {
 	e.mustAdmit(e.req(KindImplement, "o/c", 1)) // the next write
 
 	upgraded := e.readLedger()
-	if !strings.HasPrefix(upgraded, `{"schema":3,`) {
-		t.Fatalf("ledger after the write = %s, want schema 3", upgraded)
+	if !strings.HasPrefix(upgraded, `{"schema":4,`) {
+		t.Fatalf("ledger after the write = %s, want schema 4", upgraded)
 	}
 	after := e.snapshot()
 	if len(after.Entries) != 2 || after.Entries[0] != snap.Entries[0] {
@@ -1216,7 +1223,7 @@ func TestSchemaOneLedgerIsReadAsIsAndUpgradedByTheNextWrite(t *testing.T) {
 	}
 }
 
-func TestSchemaTwoLedgerKeepsEveryTmuxEntryAndIsStoredAsSchemaThree(t *testing.T) {
+func TestSchemaTwoLedgerKeepsEveryTmuxEntryAndIsStoredAsSchemaFour(t *testing.T) {
 	e := newEnv(t)
 	second := strings.Replace(entryV1, `"holderId":"h"`, `"holderId":"i"`, 1)
 	original := `{"schema":2,"entries":[` + entryV1 + `,` + second + `],"waits":[]}`
@@ -1232,8 +1239,8 @@ func TestSchemaTwoLedgerKeepsEveryTmuxEntryAndIsStoredAsSchemaThree(t *testing.T
 	if len(after.Entries) != 3 || !slices.Equal(after.Entries[:2], before) {
 		t.Fatalf("entries = %+v, want both schema 2 entries kept", after.Entries)
 	}
-	if after.Quota != (LedgerQuota{}) || !strings.HasPrefix(e.readLedger(), `{"schema":3,`) {
-		t.Fatalf("ledger = %s, want schema 3 with the quota not imported", e.readLedger())
+	if after.Quota != (LedgerQuota{}) || !strings.HasPrefix(e.readLedger(), `{"schema":4,`) {
+		t.Fatalf("ledger = %s, want schema 4 with the quota not imported", e.readLedger())
 	}
 }
 
@@ -1751,7 +1758,7 @@ func TestUnreadableLedgerAdmitsNothingAndIsNeverReset(t *testing.T) {
 		"missing schema":            {`{"entries":[],"waits":[]}`, ErrCorrupt},
 		"null schema":               {`{"schema":null,"entries":[],"waits":[]}`, ErrCorrupt},
 		"string schema":             {`{"schema":"1","entries":[],"waits":[]}`, ErrCorrupt},
-		"unknown schema":            {`{"schema":4,"entries":[],"waits":[]}`, ErrUnknownSchema},
+		"unknown schema":            {`{"schema":5,"entries":[],"waits":[]}`, ErrUnknownSchema},
 		"schema zero":               {`{"schema":0,"entries":[],"waits":[]}`, ErrUnknownSchema},
 		"negative schema":           {`{"schema":-1,"entries":[],"waits":[]}`, ErrUnknownSchema},
 		"unknown schema other keys": {`{"schema":9,"slots":[]}`, ErrUnknownSchema},
@@ -3607,6 +3614,193 @@ func TestReleaseAfterAFailedSyncOfTheLaunchMarkReturnsTheUnit(t *testing.T) {
 	}
 	e.release(p)
 	e.wantCounts(0, 0)
+}
+
+// -- the Core an entry names (#2130) -----------------------------------------
+
+// testEndpoint is the Core a test worker runs on. It holds "secret" so a test can
+// tell that no error repeats it.
+const testEndpoint = "/run/secret/herdr-a.sock"
+
+// endpointRequest is a Core dispatch request that names its Core.
+func endpointRequest(e *testEnv, ticket int, endpoint string) Request {
+	r := coreRequest(e, ticket, coreLaunch)
+	r.Kind = KindImplement
+	r.Window, r.CoreEndpoint = coreWindow(r), endpoint
+	return r
+}
+
+func TestCoreEndpointIsStoredAndSurvivesMarkLaunchAndConfirm(t *testing.T) {
+	e := newEnv(t)
+	req := endpointRequest(e, 1, testEndpoint)
+	req.DailyLimit = dailyLimit(10)
+	p := e.mustAdmit(req)
+
+	check := func(step string) {
+		t.Helper()
+		if got := e.held()[0].CoreEndpoint; got != testEndpoint {
+			t.Fatalf("after %s: coreEndpoint = %q, want %q", step, got, testEndpoint)
+		}
+	}
+	check("Admit")
+	e.mark(p)
+	check("MarkLaunch")
+	e.advance(time.Second)
+	if err := e.confirmHandle(p, testHandle); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	check("Confirm")
+}
+
+func TestCoreEndpointAtTheByteBoundIsStored(t *testing.T) {
+	e := newEnv(t)
+	endpoint := "/" + strings.Repeat("a", 511)
+	e.mustAdmit(endpointRequest(e, 1, endpoint))
+	if got := e.held()[0].CoreEndpoint; got != endpoint {
+		t.Fatalf("coreEndpoint = %d bytes, want the %d byte endpoint read back", len(got), len(endpoint))
+	}
+}
+
+func TestAdmitRefusesACoreEndpointTheLedgerCouldNotTrust(t *testing.T) {
+	cases := map[string]func(e *testEnv) Request{
+		"relative":           func(e *testEnv) Request { return endpointRequest(e, 1, "secret/herdr.sock") },
+		"doubled separator":  func(e *testEnv) Request { return endpointRequest(e, 1, "/run//secret.sock") },
+		"parent element":     func(e *testEnv) Request { return endpointRequest(e, 1, "/run/x/../secret.sock") },
+		"trailing separator": func(e *testEnv) Request { return endpointRequest(e, 1, "/run/secret.sock/") },
+		"over 512 bytes":     func(e *testEnv) Request { return endpointRequest(e, 1, "/secret/"+strings.Repeat("a", 505)) },
+		"control character":  func(e *testEnv) Request { return endpointRequest(e, 1, "/run/secret\n.sock") },
+		"given for a tmux worker": func(e *testEnv) Request {
+			r := e.req(KindImplement, "o/a", 1)
+			r.CoreEndpoint = testEndpoint
+			return r
+		},
+	}
+	for name, request := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			_, err := e.ledger.Admit(request(e))
+			if !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("Admit = %v, want ErrInvalidRequest", err)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Errorf("error %q repeats the endpoint", err)
+			}
+			if got := listDir(t, e.dir); len(got) != 0 {
+				t.Fatalf("a refused request created %v", got)
+			}
+		})
+	}
+}
+
+func TestSchemaThreeLedgerKeepsItsEntryMarkAndQuota(t *testing.T) {
+	e := newEnv(t)
+	const entry = `{"holderId":"h","kind":"implement","repo":"o/b","ticket":5,"branch":"","launcherPid":7,"launcherStart":"12","socket":"herdr-core","window":"w","dir":"/d","launchId":"` + coreLaunch + `","state":"confirmed","createdAt":"2026-11-20T09:00:00Z","updatedAt":"2026-11-20T09:00:01Z","unitDay":"2026-11-20","launchMarked":true,"runHandle":"` + testHandle + `"}`
+	const mark = `{"repo":"o/a","ticket":8,"kind":"implement","runHandle":"` + testHandle + `","handedOffAt":"2026-11-20T09:00:00Z"}`
+	original := `{"schema":3,"entries":[` + entry + `],"waits":[],"quota":{"imported":true,"day":"2026-11-20","used":2},"handoffs":[` + mark + `]}`
+	path := e.writeLedger(original)
+
+	before := e.snapshot()
+	if len(before.Entries) != 1 || before.Entries[0].CoreEndpoint != "" || len(before.Handoffs) != 1 || before.Handoffs[0].CoreEndpoint != "" {
+		t.Fatalf("read = %+v, want one entry and one mark, both naming no Core", before)
+	}
+	if data, _ := os.ReadFile(path); string(data) != original {
+		t.Fatalf("a read rewrote the schema 3 file: %s", data)
+	}
+
+	e.mustAdmit(e.req(KindImplement, "o/c", 1)) // the next write
+
+	upgraded := e.readLedger()
+	if !strings.HasPrefix(upgraded, `{"schema":4,`) {
+		t.Fatalf("ledger after the write = %s, want schema 4", upgraded)
+	}
+	after := e.snapshot()
+	if len(after.Entries) != 2 || after.Entries[0] != before.Entries[0] {
+		t.Errorf("entries = %+v, want the schema 3 entry kept unchanged beside the new one", after.Entries)
+	}
+	if !slices.Equal(after.Handoffs, before.Handoffs) {
+		t.Errorf("handoffs = %+v, want %+v kept", after.Handoffs, before.Handoffs)
+	}
+	if want := (LedgerQuota{Imported: true, Day: "2026-11-20", Used: 2}); after.Quota != want {
+		t.Errorf("quota = %+v, want %+v kept", after.Quota, want)
+	}
+	if got := strings.Count(upgraded, `"coreEndpoint":""`); got != 3 {
+		t.Errorf("ledger = %s, want an empty coreEndpoint on both entries and the mark", upgraded)
+	}
+}
+
+func TestHandOffCopiesTheCoreEndpointToTheMark(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(endpointRequest(e, 1, testEndpoint))
+	if err := e.confirmHandle(p, testHandle); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	e.advance(time.Second)
+
+	if moved, err := e.ledger.HandOff(p.HolderID, e.clock()); err != nil || !moved {
+		t.Fatalf("HandOff = %v, %v; want moved", moved, err)
+	}
+	want := Handoff{Repo: "o/a", Ticket: 1, Kind: KindImplement, RunHandle: testHandle, HandedOffAt: e.clock(), CoreEndpoint: testEndpoint}
+	if got := e.snapshot().Handoffs; len(got) != 1 || got[0] != want {
+		t.Fatalf("handoffs = %+v, want %+v", got, want)
+	}
+}
+
+func TestMalformedCoreEndpointMakesTheLedgerCorrupt(t *testing.T) {
+	const key = `,"coreEndpoint":"` + testEndpoint + `"`
+	const entry = `{"holderId":"h","kind":"implement","repo":"o/b","ticket":5,"branch":"","launcherPid":7,"launcherStart":"12","socket":"herdr-core","window":"w","dir":"/d","launchId":"` + coreLaunch + `","state":"confirmed","createdAt":"2026-11-20T09:00:00Z","updatedAt":"2026-11-20T09:00:01Z","unitDay":"","launchMarked":false,"runHandle":""` + key + `}`
+	const mark = `{"repo":"o/a","ticket":8,"kind":"implement","runHandle":"` + testHandle + `","handedOffAt":"2026-11-20T09:00:00Z"` + key + `}`
+	file := func(schema int, entries, marks string) string {
+		return fmt.Sprintf(`{"schema":%d,"entries":[%s],"waits":[],"quota":{"imported":false,"day":"","used":0},"handoffs":[%s]}`, schema, entries, marks)
+	}
+	// The unedited file is valid, so each case below fails for its own edit.
+	t.Run("control", func(t *testing.T) {
+		e := newEnv(t)
+		e.writeLedger(file(4, entry, mark))
+		snap := e.snapshot()
+		if len(snap.Entries) != 1 || snap.Entries[0].CoreEndpoint != testEndpoint || len(snap.Handoffs) != 1 || snap.Handoffs[0].CoreEndpoint != testEndpoint {
+			t.Fatalf("read = %+v, want the entry and the mark naming %q", snap, testEndpoint)
+		}
+	})
+
+	edits := map[string]string{
+		"missing":           ``,
+		"null":              `,"coreEndpoint":null`,
+		"a number":          `,"coreEndpoint":7`,
+		"relative":          `,"coreEndpoint":"secret/herdr.sock"`,
+		"doubled separator": `,"coreEndpoint":"/run//secret.sock"`,
+		"parent element":    `,"coreEndpoint":"/run/x/../secret.sock"`,
+		"over 512 bytes":    `,"coreEndpoint":"/secret/` + strings.Repeat("a", 505) + `"`,
+		"control character": `,"coreEndpoint":"/run/secret\n.sock"`,
+	}
+	cases := map[string]string{
+		"tmux entry with an endpoint":      file(4, strings.Replace(entry, `"socket":"herdr-core"`, `"socket":"s"`, 1), ""),
+		"schema 3 entry with the endpoint": file(3, entry, ""),
+		"schema 3 mark with the endpoint":  file(3, "", mark),
+	}
+	for name, edit := range edits {
+		cases["entry: "+name] = file(4, strings.Replace(entry, key, edit, 1), "")
+		cases["mark: "+name] = file(4, "", strings.Replace(mark, key, edit, 1))
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			path := e.writeLedger(content)
+			_, err := e.ledger.Admit(e.req(KindImplement, "o/a", 1))
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("Admit error = %v, want ErrCorrupt", err)
+			}
+			assertPathFree(t, err, e.dir)
+			if strings.Contains(err.Error(), "secret") {
+				t.Errorf("error %q repeats the endpoint", err)
+			}
+			if _, err := e.ledger.Peek(); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("Peek error = %v, want ErrCorrupt", err)
+			}
+			if data, rerr := os.ReadFile(path); rerr != nil || string(data) != content {
+				t.Fatalf("the unreadable ledger was rewritten: %q (%v), want it untouched", data, rerr)
+			}
+		})
+	}
 }
 
 func TestValidHolderID(t *testing.T) {

@@ -340,8 +340,11 @@ for the next tick. A Core entry is never adopted, and it
 absorbs at most one joined daemon session (matched by terminal address). Reading the evidence
 takes no lock. A run is read through the Core its record stores
 ([which Core is read](herdr-run-identity.md#which-core-a-run-is-read-from)); an entry with no
-record is asked of the reader's own Core. Either probe (`herdr-core get`) can start Core,
-from `cenci dispatch status` too.
+record is read through the Core the entry names in `coreEndpoint`, which a repair sets from the
+supervisor's recorded endpoint, and only an entry that names none is asked of the reader's own
+Core. The exception: a confirmed record of another launch in the same repository with the
+same terminal name and an empty `socket` frees the slot without a probe. Either probe
+(`herdr-core get`) can start Core, from `cenci dispatch status` too.
 
 A refused repair is a **capacity wait**. The supervisor prints `PR #<pr>: <reason>; <kind>
 waits for capacity, no window opened` (the reason is `concurrency cap reached` when the host
@@ -372,7 +375,8 @@ free slot is then admitted. Where the start time cannot be read (`ownerStart` em
 is dropped only when its owner pid is not alive, and otherwise expires by time. A wait of a
 schema 1 ledger (`ownerPid` 0) has no owner: it is never dropped by the owner check, only at
 `expiresAt` or by `DropWait`. A live owner's wait keeps the priority rule above unchanged.
-`ledger.json` is schema 3 (the owner keys arrived with schema 2). An older binary, or an older
+`ledger.json` is schema 4 (the owner keys arrived with schema 2, `coreEndpoint` with schema 4;
+schemas 1 to 3 are still read). An older binary, or an older
 supervisor that is still running, reads it as unreadable and admits nothing until upgraded or
 restarted (`watch/README.md`).
 

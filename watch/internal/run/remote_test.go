@@ -2173,6 +2173,52 @@ func TestRemoteHerdrDispatchReservationForAnotherRunLaunchesNothing(t *testing.T
 	}
 }
 
+// #2130: the reservation names the Core its slot is judged by, so a launch on
+// another one, or on one that did not resolve, is refused before the spawn.
+func TestRemoteHerdrReservationChecksTheCoreTheEntryNames(t *testing.T) {
+	const otherSocket = "/run/user/1000/herdr-core/other.sock"
+	for _, tc := range []struct {
+		name, hcSocket, entry string
+		launched              bool
+	}{
+		{"the entry names the launch's Core", rcCoreSocket, rcCoreSocket, true},
+		{"the entry names none", rcCoreSocket, "", true},
+		{"the entry names none and the launch resolves none", "relative.sock", "", true},
+		{"the entry names another Core", rcCoreSocket, otherSocket, false},
+		{"the launch resolves no endpoint", "relative.sock", rcCoreSocket, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			t.Setenv("HC_SOCKET", tc.hcSocket)
+			entry := rcReservedEntry(capacity.KindCIRepair, "acme/widgets", 42, "ci-repair")
+			entry.CoreEndpoint = tc.entry
+			h.ledger.snap.Entries = []capacity.Entry{entry}
+
+			res, err := h.runReserved("ci-repair", "42")
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			if tc.launched {
+				requireState(t, res, StateLaunched)
+				if calls := h.calls(); len(calls) != 1 {
+					t.Errorf("herdr-core calls = %v, want the one run", calls)
+				}
+				return
+			}
+			requireState(t, res, StateUnknown)
+			if res.Reason != reservationReason {
+				t.Errorf("reason = %q, want %q", res.Reason, reservationReason)
+			}
+			if calls := h.calls(); len(calls) != 0 || len(h.issued) != 0 {
+				t.Errorf("herdr-core calls = %v, minted %d; want nothing", calls, len(h.issued))
+			}
+			h.requireNoRecordFile()
+		})
+	}
+}
+
 // The classes of launch that are tracked, each under the repo-scoped name and with
 // the placement of the agent it runs: a host launch has no container (schema 3 allows
 // an empty one), a sandbox launch has its own agent's container.

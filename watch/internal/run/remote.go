@@ -391,12 +391,15 @@ const (
 
 // ownEntry is the ledger entry --reservation names. ok is true only for the open
 // reservation of a Core worker of this repository and number whose kind runs this
-// workflow, under this run's terminal name: the slot's evidence reader probes Core
-// by it.
+// workflow, under this run's terminal name and on this launch's Core: the slot's
+// evidence reader probes that Core by that name. An entry naming no Core is
+// accepted on any; one naming a Core is refused by a launch whose own endpoint did
+// not resolve (#2130).
 func (r *remoteRun) ownEntry(snap capacity.Snapshot) (capacity.Entry, bool) {
 	e, ok := snap.Holder(r.opts.Reservation)
 	return e, ok && e.Core() && e.State == capacity.StateReserved && e.Kind.Workflow() == r.key.Workflow &&
-		e.Ticket == r.key.Issue && strings.EqualFold(e.Repo, r.key.Repo) && e.Window == r.name
+		e.Ticket == r.key.Issue && strings.EqualFold(e.Repo, r.key.Repo) && e.Window == r.name &&
+		(e.CoreEndpoint == "" || e.CoreEndpoint == r.socket)
 }
 
 // stillReserved re-reads the ledger just before the spawn: the reservation must

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
@@ -497,6 +498,11 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 			return nil, "capacity request invalid: generating the launch ID: " + err.Error()
 		}
 		req.Socket, req.Window, req.LaunchID = capacity.CoreSocket, coreTerminalName(d.Ticket), launchID
+		// The endpoint `cenci run` will resolve and record (#2130). One that does
+		// not resolve is left empty, never guessed; filepath.Clean("") is ".".
+		if endpoint := herdr.Endpoint(); endpoint != "" {
+			req.CoreEndpoint = filepath.Clean(endpoint)
+		}
 	}
 	decision, err := a.admitInFlight(req)
 	switch {
