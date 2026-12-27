@@ -279,10 +279,15 @@ terminal, which never outdates a hook status. Such a wait clears only on:
 - the terminal ending, after which the run reads `interrupted` (`stopped`).
 
 A single-turn worker can therefore show a false wait until it exits, and counts
-toward the [need-input pause](dispatch-reconcile.md) until then. A subagent's
-question has the same list **without** newer `working`: it can stay after it was
-answered, until the main agent's next applied event, because the subagent's own
-later events are ignored.
+toward the [need-input pause](dispatch-reconcile.md) until then.
+
+A subagent's question has the same list **without** newer `working`. After it is
+answered, the wait lasts until the next applied main-agent event, because the
+subagent's own later events are ignored. That can be the subagent's whole
+remaining runtime, as before #2099. The run counts toward the need-input pickup
+pause meanwhile, and at the default `dispatch.needInputThreshold` of 1 it can stop
+all pickups. A main-agent question asked while that wait is still held inherits
+the subagent mark, so newer root `working` does not clear it either.
 
 Other limits:
 
@@ -363,8 +368,25 @@ keeps its slot until its run is proven exited.
 | `removed` (no terminal at the address) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
 | Missed event (a sequence gap) | the old status until the gap shows; then the view goes stale and rows are gone until the new subscription is verified | the lost change is not counted, and other waiting runs stop counting, until then | kept | automatic: a later event or Core's heartbeat (about 15 seconds on a quiet stream) exposes the gap |
 | No report and no hook hint | no owned row until the next epoch, then `unknown`. `herdr` lists the terminal only if Core names a client for it | not counted | kept | the next epoch, at most five minutes later |
-| Interrupted, client idle at its prompt | `interrupted`, `status` `unknown` | not counted | kept, and the ticket is not recovered | resume the client, or end it |
+| Interrupted, client idle at its prompt | `interrupted`, `status` `unknown` | not counted | kept | resume the client, or end it. The run [holds its ticket](#an-interrupted-run-holds-its-ticket) meanwhile |
 | Terminal lost, process survives (for example `herdr-core kill`) | a working or waiting run shows `interrupted` (`stopped`), an already interrupted one `interrupted` (`unknown`); `cenci runs ls` says `unknown` | not counted | kept, `in use (... run on #N; see cenci runs ls)` | end the process (`cenci runs ls` says `exited`), which releases the worktree; `herdr-core rm <address>` only removes the listed terminal |
+
+#### An interrupted run holds its ticket
+
+A run published as `interrupted` with `status` `unknown` counts as live, so
+reconcile does not recover its ticket. Either of these releases it:
+
+- its terminal is reported `finished`, so the row reads `stopped`, or
+- the ticket has a recorded sandbox launch ID and that launch is dead. This
+  releases the recovery of a `Working` ticket, whatever the row reads. The plan
+  heals read only the row.
+
+After either one, the usual grace period applies, and a dispatch Core entry or
+handoff mark still in the capacity ledger defers recovery until it is freed.
+
+**Residual:** a host launch has no recorded launch ID. If Core leaves its terminal
+`lost`, the run holds its ticket until `herdr-core rm <address>` removes the
+terminal, and the operator sees only `interrupted` (`unknown`).
 
 A `missed` notification is different from a sequence gap: it replaces the
 snapshot in place. The real-Core test recovered a dropped event in about one
