@@ -314,9 +314,11 @@ func (p Placement) DirsOf(repo string) []string {
 //
 // The checkout's cleaned path and its symlink-resolved path are each matched
 // against every enrolled directory, cleaned and resolved. For each form the
-// deepest directory wins. Two different repositories, at one depth or across
-// the two forms, are an error naming both, so replacing a checkout's directory
-// with a symlink never moves it out of its enrollment.
+// deepest directory wins, unless only resolved paths put it there and a
+// different repository's cleaned directory holds the form too. That, and two
+// different repositories at one depth or across the two forms, are an error
+// naming both, so replacing a checkout's directory with a symlink never moves it
+// out of its enrollment.
 //
 // A sandbox can replace anything inside the directory it is mounted at. An
 // enrolled directory's resolved path therefore stops counting when it is an
@@ -327,9 +329,12 @@ func (p Placement) DirsOf(repo string) []string {
 // none of this is an error.
 //
 // Known gap: the config cannot tell an operator's alias from a swapped link.
-// An enrolled directory under a sandbox mount that is not itself enrolled (an
-// unenrolled parent such as ~/Repos) can be replaced with a link, and the
-// link's target then counts.
+// An enrolled directory under a sandbox mount that is not itself enrolled can be
+// replaced with a link. Such a mount is all of ~/Repos for a sandbox opened
+// outside a git repository, or an unenrolled repository around an enrolled one.
+// The link's target then counts unless another repository's cleaned directory
+// holds it: a target that is not enrolled, or is enrolled only through an alias,
+// is still taken.
 //
 // A missing file enrolls nothing. Everything else that leaves the answer
 // unknown is an error: a file Load refuses, a dir that is neither blank nor an
@@ -386,7 +391,8 @@ func PlaceCheckout(path, checkout string) (Placement, error) {
 	cleaned := filepath.Clean(checkout)
 	for _, form := range []string{cleaned, resolved} {
 		var found []string // the repositories of the deepest directory holding form
-		depth := 0
+		var named []string // the repositories whose recorded path holds form
+		depth, byPath := 0, false
 		for _, e := range placed {
 			// An enrollment below the checkout does not hold it. Only the recorded
 			// path of the checkout rules one out for both forms: a checkout swapped
@@ -394,19 +400,28 @@ func PlaceCheckout(path, checkout string) (Placement, error) {
 			if strictlyWithin(cleaned, e.dir) || strictlyWithin(form, e.dir) {
 				continue
 			}
+			if within(e.dir, form) {
+				named = append(named, e.repo)
+			}
 			for _, dir := range []string{e.dir, e.resolved} {
 				// Every directory holding form is a prefix of it: longer is deeper.
 				if dir == "" || len(dir) < depth || !within(dir, form) {
 					continue
 				}
 				if len(dir) > depth {
-					found, depth = nil, len(dir)
+					found, depth, byPath = nil, len(dir), false
 				}
 				found = append(found, e.repo)
+				byPath = byPath || dir == e.dir
 			}
 		}
 		if form == cleaned && len(found) > 0 {
 			p.PathEnrolled = true
+		}
+		// A match known only by where a link leads cannot take form from another
+		// repository whose recorded path holds it: the two are ambiguous.
+		if !byPath {
+			found = append(found, named...)
 		}
 		for _, repo := range found {
 			switch {

@@ -424,6 +424,15 @@ func TestPlaceCheckoutSwappedNestedDirectory(t *testing.T) {
 		"a worktree swapped for the tree root stays in an alias enrollment": {
 			dirs: []string{"a/.worktrees"}, links: map[string]string{"a-link": "a", "a/.worktrees/x": "."},
 			enrolled: []string{"o/a", "a-link"}, checkout: "a/.worktrees/x", want: "o/a"},
+		"a swapped link reached through an alias cannot take a recorded directory's checkout": {
+			dirs: []string{"a/.worktrees/x"}, links: map[string]string{"alias": "a", "a/inner": "a/.worktrees/x"},
+			enrolled: []string{"o/a", "a", "o/b", "alias/inner"}, checkout: "a/.worktrees/x", wantAmb: []string{"o/a", "o/b"}},
+		"a swapped link under an unenrolled parent cannot take a recorded directory's checkout": {
+			dirs: []string{"a/.worktrees/x", "u"}, links: map[string]string{"u/inner": "a/.worktrees/x"},
+			enrolled: []string{"o/a", "a", "o/b", "u/inner"}, checkout: "a/.worktrees/x", wantAmb: []string{"o/a", "o/b"}},
+		"one repository's own link into its recorded directory is not ambiguous": {
+			dirs: []string{"a/.worktrees/x", "u"}, links: map[string]string{"u/inner": "a/.worktrees/x"},
+			enrolled: []string{"o/a", "a", "O/A", "u/inner"}, checkout: "a/.worktrees/x", want: "o/a"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := placeTree(t, tc.dirs...)
@@ -447,7 +456,7 @@ func TestPlaceCheckoutSwappedNestedDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PlaceCheckout: %v", err)
 			}
-			if p.Repo != tc.want {
+			if !strings.EqualFold(p.Repo, tc.want) {
 				t.Fatalf("Repo = %q, want %q", p.Repo, tc.want)
 			}
 			// A dropped link changes what a directory holds, never where a repository

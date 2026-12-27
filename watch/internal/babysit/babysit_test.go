@@ -5944,19 +5944,38 @@ func TestHostCommandsInAnEnrolledCheckoutUseTheEnrolledRepository(t *testing.T) 
 	}
 }
 
+// blockState replaces the state root with a regular file, so that reading or
+// listing any state fails with an error of its own.
+func (h hostRun) blockState(t *testing.T) {
+	t.Helper()
+	if err := os.RemoveAll(h.stateRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.stateRoot, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The refusal neither writes state (seeded) nor reads it (blocked: a read would
+// fail before the refusal does).
 func TestHostCommandsInAnUnenrolledCheckoutRefuseARepositoryEnrolledElsewhere(t *testing.T) {
 	for _, verb := range hostVerbs() {
-		t.Run(verb.name, func(t *testing.T) {
-			h := verb.seed(t)
-			enrolled := realTempDir(t)
-			withEnrollment(t, enrollment("O/R", enrolled))
-			t.Chdir(realTempDir(t))
-			calls := gitHubSays(t, "o/r")
+		for state, blocked := range map[string]bool{"seeded state": false, "blocked state": true} {
+			t.Run(verb.name+"/"+state, func(t *testing.T) {
+				h := verb.seed(t)
+				enrolled := realTempDir(t)
+				withEnrollment(t, enrollment("O/R", enrolled))
+				t.Chdir(realTempDir(t))
+				calls := gitHubSays(t, "o/r")
+				if blocked {
+					h.blockState(t)
+				}
 
-			h.refuse(t, "o/r", enrolled, "run the command there")
+				h.refuse(t, "o/r", enrolled, "run the command there")
 
-			requireRepoViews(t, *calls, bareRepoView)
-		})
+				requireRepoViews(t, *calls, bareRepoView)
+			})
+		}
 	}
 }
 

@@ -3850,6 +3850,19 @@ func TestHostArmSpawn_Enrollment_Refusals(t *testing.T) {
 			enrollRepos(t, hostEnrollment{"o/a", dir}, hostEnrollment{"o/b", dir})
 			return dir
 		}, ReasonArmHostRepoProbeFailed},
+		// o/b's directory under an unenrolled parent is swapped for a link to a
+		// worktree of o/a, whose origin is rewritten to o/b.
+		{"another repository's link into a recorded directory", "o/b", func(t *testing.T) string {
+			primary := newOriginCheckout(t, "https://github.com/o/b.git")
+			worktree := filepath.Join(primary, ".worktrees", "slug")
+			addWorktree(t, primary, worktree)
+			inner := filepath.Join(t.TempDir(), "inner")
+			if err := os.Symlink(worktree, inner); err != nil {
+				t.Fatal(err)
+			}
+			enrollRepos(t, hostEnrollment{"o/a", primary}, hostEnrollment{"o/b", inner})
+			return worktree
+		}, ReasonArmHostRepoProbeFailed},
 		{"config that is not JSON", "o/a", func(t *testing.T) string {
 			writeHostConfig(t, `{"dispatch":`)
 			return newOriginCheckout(t, "https://github.com/o/a.git")
