@@ -17,7 +17,7 @@ key, in `$XDG_STATE_HOME/cenci/refine-runs/`, named
 | Identifier | What it is | Who may see it |
 |---|---|---|
 | Terminal name | `<number>-<workflow>-<first 8 hex of SHA-256(lowercased owner/name)>`, what `cenci run` passes as `--name`. A Herdr `refine` or `implement` record may also carry the bare `<number>-<workflow>` | Anyone |
-| Address | Core's handle for the terminal, such as `t3`. It belongs to one Core, and the record stores no Core socket | Anyone on the host |
+| Address | Core's handle for the terminal, such as `t3`. It belongs to one Core, whose endpoint the record stores in `socket` ([which Core is read](#which-core-a-run-is-read-from)) | Anyone on the host |
 | Launch ID | 32 hex, exported into the agent environment, so the agent and its container can read it. It never authorizes confirm, release or stop: at most it selects a record, and the verified record authorizes a kill inside its own sandbox | `cenci run --json` returns it to its caller; `cenci runs` never prints it |
 | Generation | 32 hex, private to the host store and the reserving caller, always different from the launch ID. It authorizes confirm and release | Nobody: never printed, logged or exported |
 | Handle | First 16 hex of `SHA-256("cenci refine-run handle v1\x00" + generation)`. Changes with every new reservation | Anyone: this is what `cenci runs` takes |
@@ -47,7 +47,7 @@ and restart any `cenci dispatch --interval` loop.
 |---|---|
 | `schema`, `repo`, `issue`, `workflow`, `subject` | `3`, the key, and `issue` or `pr` derived from the workflow. `issue` holds the pull request number for a `pr` subject |
 | `launcherPid`, `launcherStart` | The reserving process and its start time |
-| `backend`, `socket`, `session` | `herdr` or `tmux`. `socket` and `session` (the bare name) are for tmux |
+| `backend`, `socket`, `session` | `herdr` or `tmux`. `session` (the bare name) is for tmux. `socket` is the tmux server socket, or for Herdr the Core endpoint |
 | `windowId`, `paneId`, `address` | Placement: the window and pane for tmux, the address for Herdr |
 | `launchId`, `generation` | See above |
 | `container`, `runtime` | The sandbox. Both empty for a Herdr host launch, otherwise both set |
@@ -72,6 +72,45 @@ Schemas 1 and 2 are read-only legacy records: `refine` or `implement` only, the 
 name, no subject and no evidence; schema 2 has a generation and schema 1 has none.
 They are classified, deleted only on a proven exit, and never confirmed, released or
 rewritten. An older binary reads schema 3 as unknown.
+
+## Which Core a run is read from
+
+A tracked Core launch resolves the Core endpoint once, cleans the path and stores
+it in the record's `socket`. The stored value is the one used: the `herdr-core run`
+child, the duplicate-name probe, the read at `Confirm`, every later classification
+(`cenci run`, `cenci runs ls|inspect|probe`, the capacity inventory) and `cenci
+runs stop` set `HC_SOCKET` to it, whatever the reader's environment names. It is
+host state: no output, reason or `--json` result shows it (`terminal.socket` is
+empty for Core).
+
+- An empty `socket` means the ambient Core of whoever reads. It is what records
+  from earlier releases carry, and what a launch stores when the endpoint does not
+  resolve (a relative `HC_SOCKET`, for one). Nothing is pinned, and `runs stop`
+  resolves the ambient endpoint once.
+- `Reserve` refuses a Core socket that is not a clean absolute path, since such a
+  run could never be verified. Reading existing records is unchanged, and an older
+  binary accepts a filled `socket` and keeps asking its ambient Core.
+- An untracked launch writes no record and is never pinned. Finding the caller's
+  app space and naming its tab use the calling terminal's Core.
+- An unreachable stored Core leaves the run `unknown` and keeps its slot. It never
+  proves an exit.
+- A pinned call starts a stopped Core, as an ambient one does. On Core 0.1.23,
+  `run` and `get` with `HC_SOCKET` naming the stopped session's socket, its default
+  or a custom one, started a server there, so a launch after a reboot should need
+  no `herdr-core server start` (a reboot itself was not tried). A launch releases
+  its reservation when `herdr-core` exits non-zero, and keeps it after a timeout or
+  a signal.
+- The `herdr-core attach <address>` line and the recovery line's `herdr-core rm
+  <address>` name no Core. For a run on another Core, set `HC_SOCKET` by hand: an
+  address is unique per Core only. For a record with a `socket`, the recovery line
+  says so, without the path.
+
+**An entry with no record is not pinned.** The capacity ledger names no Core, so
+dispatch, `cenci dispatch status` and supervisors ask their own Core for the
+terminal's name. On a host with two Cores such a reader can free the entry of a
+terminal on the other one. `cenci run` writes the record before it spawns, so this
+needs a record that was never written or was removed by hand. Closing it needs a
+ledger field (#2130).
 
 ## Generation and conditional updates
 
@@ -151,7 +190,7 @@ on a newer Core.
 | Event | What Core does | What cenci says |
 |---|---|---|
 | The program exits | The terminal stays listed as `finished` | `launched` with `previous: finished` once the exit is proven; no `herdr-core rm` is needed. Until then `unknown`, record unchanged, with a recovery line that names `herdr-core rm <address>` |
-| `get` cannot reach Core (`HC_SOCKET` names a missing socket) | `get` exits 5, kind `unavailable` | `unknown`, record kept. `active` again once Core answers |
+| `get` cannot reach Core (the server runs, but its socket is missing) | `get` exits 5, kind `unavailable` | `unknown`, record kept. `active` again once Core answers |
 | `server stop` | A later `get` restarts Core by itself, so it does not make Core unreachable. A terminal without `keep` reads `finished` | As for an exited program while Core still reports the recorded `pid`; otherwise `unknown`, record unchanged |
 | `server stop` and `server start` with `keep` set | Same address, name and `created_ms`, a new pid running `/bin/sh` | `unknown`, no second launch |
 | An attached operator hangs up | Same pid, still `live` | `active`, `verified` |
@@ -181,9 +220,10 @@ it (#2053): it blocks a close, not a handoff, and defers recovery. `Owned` rows 
 launch ID, so they stay in process: never log them or send that ID over the daemon socket.
 
 **A print worker's own sandbox stop (#2105)** is read-only on the store. Outside tmux,
-`cenci format-stream --sandbox` passes its `CENCI_RUN_LAUNCH_ID` to `LookupLaunch`, with
-`Terminal` pinned to the Core at `$HC_TERMINAL_SOCKET` (unset, the default Core is asked;
-the record's identity check still applies), and accepts only a Herdr match (a
+`cenci format-stream --sandbox` passes its `CENCI_RUN_LAUNCH_ID` to `LookupLaunch`, which
+asks the Core in the record's `socket`. For a record with an empty `socket`, `Terminal` is
+pinned to the Core at `$HC_TERMINAL_SOCKET` (unset, the default Core is asked; the
+record's identity check still applies). It accepts only a Herdr match (a
 tmux `active` is `unknown`). The match names the runtime and container whose processes of
 that launch ID it kills. It never stops the terminal, writes a record or touches
 `ledger.json`; on anything else it stops nothing in the sandbox
@@ -228,11 +268,14 @@ records (`Store.CapacityInventory`) and of Core. `active`, `starting` and `unkno
 the slot; `exited` frees it. With no record, only Core answering that no terminal has the
 name (or a confirmed record of another launch holding it) frees it. A store that cannot
 be read, or a Core that does not answer, keeps it. A `cenci run` that ended without an
-exit code keeps it too: a confirmed entry with no confirmed record is kept for a 2-minute
-grace (`CoreLaunchGrace`) from its confirmation. That is a heuristic: an orphaned child
-slower than that can still create an uncounted terminal. An entry absorbs at most one joined daemon session. The read
-takes no lock and never deletes or rewrites a record, but probing can start Core
-(`herdr-core get`), from `cenci dispatch status` too.
+exit code keeps it too, for a 2-minute grace (`CoreLaunchGrace`) from the entry's last
+change while it has no confirmed record: a confirmed entry, or a `reserved` one that
+carries a launch mark and whose launcher is gone. A marked reservation whose launcher
+lives gets none, and nor does an unmarked one. The grace is a heuristic: an orphaned child
+slower than that can still create an uncounted terminal. An entry absorbs at most one
+joined daemon session. The read takes no lock and never deletes or rewrites a record.
+A probe (`herdr-core get`, pinned to a record's `socket` or not) can start Core, from
+`cenci dispatch status` too.
 
 **Supervision (#1682)** keys a repair by the pull request number and the `pr`
 workflows, under the repo-scoped terminal name (there is no bare Herdr form for
@@ -241,7 +284,7 @@ declines around its tmux work as described under
 [Legacy tmux work](#legacy-tmux-work).
 
 **Cleanup (#1744)** acts only on a verified identity, the way `Store.Stop` does: one
-Core endpoint resolved once, the evidence re-read on it immediately before the
+Core endpoint (the record's, else the ambient one resolved once), the evidence re-read on it immediately before the
 action, and the record's owner re-checked last. It never deletes a record; the store
 does that on a proven exit. `unknown` permits neither closing a terminal nor removing
 a worktree. A kept shell at a run's address is not the run, and is not `active`.

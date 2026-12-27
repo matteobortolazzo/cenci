@@ -78,9 +78,10 @@ var (
 	bareVersion = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$`)
 )
 
-// coreOptions is what a test replaces: the account that must own the socket and
-// the two time bounds.
+// coreOptions is the socket to judge (empty means Endpoint) and what a test
+// replaces: the account that must own the socket and the two time bounds.
 type coreOptions struct {
+	socket         string
 	uid            uint32
 	socketTimeout  time.Duration
 	versionTimeout time.Duration
@@ -97,12 +98,27 @@ func defaultCoreOptions() coreOptions {
 // ordinary herdr-core client connection starts a stopped Core.
 func CheckCore(ctx context.Context) CoreReadiness { return checkCore(ctx, defaultCoreOptions()) }
 
+// CheckCoreAt is CheckCore for the Core at socket, which is the only one it
+// contacts. An empty socket means Endpoint; any other socket that is not a clean
+// absolute path is unusable and nothing is contacted.
+func CheckCoreAt(ctx context.Context, socket string) CoreReadiness {
+	opts := defaultCoreOptions()
+	opts.socket = socket
+	return checkCore(ctx, opts)
+}
+
 func checkCore(ctx context.Context, opts coreOptions) CoreReadiness {
 	binary, err := exec.LookPath("herdr-core")
 	if err != nil {
 		return unavailable("Herdr Core is not installed", nextInstallCore)
 	}
-	path := Endpoint()
+	path := opts.socket
+	switch {
+	case path == "":
+		path = Endpoint()
+	case TerminalScope(path) == "":
+		path = "" // classifies as unusable
+	}
 	switch classifySocket(path, opts.uid) {
 	case socketForeign:
 		return unavailable("the Herdr Core socket belongs to another account", nextOwnAccount)

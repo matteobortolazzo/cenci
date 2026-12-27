@@ -2,6 +2,7 @@ package herdr
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr/herdrtest"
 )
 
 // fakeCore installs a fake herdr-core first on PATH (the real PATH stays behind
@@ -23,6 +25,119 @@ func fakeCore(t *testing.T, body string) (argvLog string) {
 	exectest.WriteExecutable(t, filepath.Join(dir, "herdr-core"), script)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return argvLog
+}
+
+// ambientCoreSocket is the HC_SOCKET of the environment in the tests that pin
+// another endpoint.
+const ambientCoreSocket = "/run/user/1000/herdr-core/ambient.sock"
+
+func TestProbeAt_SendsTheNameProbeToThatEndpointOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       Result
+	}{
+		{"a terminal of that name", `printf '{"address":"t9z"}'`, Present},
+		{"no terminal of that name", `exit 3`, Absent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socketFile := filepath.Join(t.TempDir(), "socket")
+			argvLog := fakeCore(t, socketBody(socketFile)+"\n"+tc.body)
+			t.Setenv("HC_SOCKET", ambientCoreSocket)
+
+			if got := ProbeAt(context.Background(), testCoreSocket, "7-ci-repair-0a1b2c3d"); got != tc.want {
+				t.Fatalf("ProbeAt = %v, want %v", got, tc.want)
+			}
+			if got, want := readLines(t, argvLog), []string{"get", "7-ci-repair-0a1b2c3d", "--json"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("argv = %q, want %q", got, want)
+			}
+			if got := readLines(t, socketFile); got[0] != testCoreSocket {
+				t.Errorf("HC_SOCKET = %q, want %q", got[0], testCoreSocket)
+			}
+		})
+	}
+}
+
+func TestProbeAt_AnUncleanOrRelativeSocketRunsNothing(t *testing.T) {
+	argvLog := fakeCore(t, `exit 3`)
+	for _, socket := range []string{"", "core.sock", "/run/user/../core.sock", "/run//core.sock", "/run/core.sock/"} {
+		if got := ProbeAt(context.Background(), socket, "t1a2b"); got != Unreachable {
+			t.Errorf("ProbeAt(%q) = %v, want Unreachable", socket, got)
+		}
+	}
+	if _, err := os.Stat(argvLog); !os.IsNotExist(err) {
+		t.Fatalf("herdr-core ran for an unusable socket (stat err = %v)", err)
+	}
+}
+
+// serveCore is a Core on its own short socket path that answers each hello with
+// reply.
+func serveCore(t *testing.T, reply string) string {
+	t.Helper()
+	path := filepath.Join(shortDir(t), "given.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	herdrtest.Serve(t, ln, reply)
+	return path
+}
+
+// shortDir is a temp directory short enough for a unix socket path.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "hc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestCheckCoreAt_ContactsOnlyTheGivenEndpoint(t *testing.T) {
+	reply := herdrtest.HelloReply(`"` + TestedCoreVersion + `"`)
+	tested := func(t *testing.T) string { return serveCore(t, reply) }
+	cases := []struct {
+		name   string
+		socket func(t *testing.T) string
+		state  CoreState
+		allows bool
+		next   string
+	}{
+		{"a Core serves there", tested, CoreReady, true, wantNothing},
+		{"nothing listens there", func(t *testing.T) string { return filepath.Join(shortDir(t), "none.sock") }, CoreUnavailable, false, wantStart},
+		{"an unclean path to a serving Core", func(t *testing.T) string {
+			path := tested(t)
+			return filepath.Dir(path) + "//" + filepath.Base(path)
+		}, CoreUnavailable, false, wantStatus},
+		{"a relative path", func(*testing.T) string { return "hc.sock" }, CoreUnavailable, false, wantStatus},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreHost(t)
+			h.installVersion("herdr-core " + TestedCoreVersion)
+			ambient := h.listen() // the Core HC_SOCKET names
+
+			got := CheckCoreAt(context.Background(), tc.socket(t))
+
+			assertReadiness(t, got, tc.state, tc.allows, tc.next)
+			// A connection made to the ambient Core would be waiting in its backlog.
+			if err := ambient.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if conn, err := ambient.Accept(); err == nil {
+				_ = conn.Close()
+				t.Error("the ambient Core was contacted")
+			}
+		})
+	}
+	t.Run("an empty endpoint is the ambient Core", func(t *testing.T) {
+		h := newCoreHost(t)
+		h.installVersion("herdr-core " + TestedCoreVersion)
+		h.serve(reply)
+
+		assertReadiness(t, CheckCoreAt(context.Background(), ""), CoreReady, true, wantNothing)
+	})
 }
 
 func TestProbe_PresentRunsGetJsonOnTheAddress(t *testing.T) {

@@ -551,6 +551,10 @@ var errWindowSpawned = errors.New("window spawned but its post-spawn setup faile
 // into "condition false"). A `cenci run` exit status 3 (window spawned,
 // post-spawn setup failed) returns an error wrapping errWindowSpawned.
 //
+// Every launch names the supervisor's repository as `--repo` (#2124): the one the
+// supervisor was armed for, so `cenci run` never reads the checkout's origin to
+// choose it. An empty one is passed too, and `cenci run` refuses it.
+//
 // Every launch is pinned unattended (#1497): `--unattended` is appended as the
 // last argument, so `cenci run` pins CENCI_ATTENDED=0 on the agent command, the
 // same pin dispatch sets. The workers read untrusted PR text and must never
@@ -620,7 +624,7 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 	if s.LaunchDir != "" {
 		args = append(args, "--dir", s.LaunchDir)
 	}
-	args = append(args, "--unattended")
+	args = append(args, "--repo", s.Repo, "--unattended")
 	out, err := command(os.Args[0], args...)
 	if err != nil {
 		var exitErr *exec.ExitError

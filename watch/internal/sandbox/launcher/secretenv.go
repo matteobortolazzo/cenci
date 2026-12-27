@@ -1,6 +1,10 @@
 package launcher
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+)
 
 // secretEnvSpec names one host secret env var the launcher knows about and
 // the agents it is forwarded to. Agents nil means every agent. It carries a
@@ -47,6 +51,9 @@ type secretEnvSet struct {
 	// order (including any that duplicate a built-in name). The audit's
 	// boundary-weakening check reads it; forwarding and classification do not.
 	configured []string
+	// skippedGHRepo records that sandboxEnv.forward listed GH_REPO, which is
+	// left out of specs and configured alike (#2124).
+	skippedGHRepo bool
 }
 
 // newSecretEnvSet builds a set from specs, in order. It copies the specs, so a
@@ -75,7 +82,9 @@ func builtinSecretEnvSet() secretEnvSet {
 // come first, in registration order. A configured name that duplicates a
 // built-in keeps that spec's position and its Agents widen to nil (every
 // agent); the remaining configured names follow in config order, forwarded to
-// every agent. Every configured name is a secret whatever its suffix.
+// every agent. Every configured name is a secret whatever its suffix. The one
+// exception is GH_REPO (#2124): it is skipped, because the container's value
+// comes only from a checked CENCI_RUN_REPO.
 //
 // configured is re-validated with the reader's own validator, so a name that
 // bypassed the reader (a future second source) is refused here rather than
@@ -88,7 +97,9 @@ func resolveSecretEnvSet(configured []string) (secretEnvSet, error) {
 	// A shallow clone is enough: widening replaces a spec's Agents field in the
 	// clone and never touches the shared forwardedEnvVarNames literal.
 	specs := slices.Clone(forwardedEnvVarNames)
-	for _, name := range configured {
+	isGHRepo := func(name string) bool { return name == run.GHRepoEnvName }
+	forwardable := slices.DeleteFunc(slices.Clone(configured), isGHRepo)
+	for _, name := range forwardable {
 		if i := slices.IndexFunc(specs, func(spec secretEnvSpec) bool { return spec.Name == name }); i >= 0 {
 			specs[i].Agents = nil
 			continue
@@ -97,7 +108,8 @@ func resolveSecretEnvSet(configured []string) (secretEnvSet, error) {
 	}
 
 	set := newSecretEnvSet(specs)
-	set.configured = slices.Clone(configured)
+	set.configured = forwardable
+	set.skippedGHRepo = len(forwardable) != len(configured)
 	return set, nil
 }
 

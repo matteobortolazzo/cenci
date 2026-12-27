@@ -281,11 +281,20 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 	opts.Refine.Placement = func(string, string) (string, string, error) { return rcContainer, "docker", nil }
 	// Stand in for Desktop at the point where the launch has an address.
 	// Core itself owns the layout document, version checks and live terminal.
+	desktop := func(address string) {
+		c.desktopDoc("doc.set", map[string]any{"name": "herdr-app", "version": 0,
+			"value": json.RawMessage(strings.ReplaceAll(tabLayout, "t1a2", address))})
+	}
+	// Confirm reads through the endpoint the launch recorded, so both reads are
+	// wrapped.
 	opts.Refine.Store = refinerun.New(refinerun.Dir(), refinerun.Options{Seams: refinerun.Seams{
 		Terminal: func(ctx context.Context, address string) (herdr.Terminal, herdr.Result) {
-			c.desktopDoc("doc.set", map[string]any{"name": "herdr-app", "version": 0,
-				"value": json.RawMessage(strings.ReplaceAll(tabLayout, "t1a2", address))})
+			desktop(address)
 			return herdr.Inspect(ctx, address)
+		},
+		TerminalAt: func(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result) {
+			desktop(address)
+			return herdr.InspectAt(ctx, socket, address)
 		},
 	}})
 
@@ -719,13 +728,32 @@ func TestHerdrCoreOnlyProcessExit(t *testing.T) {
 
 // A Core that does not answer proves nothing: the run is unknown and its record
 // stays, and it is active again once Core answers. `server stop` cannot simulate
-// this, because `herdr-core get` restarts a stopped Core.
+// this, because `herdr-core get` restarts a stopped Core. The run is read through
+// the endpoint its record stores (#2124), so it is that socket which has to go,
+// and another ambient HC_SOCKET changes nothing.
 func TestHerdrCoreOnlyUnreachableCore(t *testing.T) {
 	c := newCoreOnly(t)
 	first, _, _ := c.launch()
 	before := c.record()
+	var rec struct{ Socket string }
+	if err := json.Unmarshal([]byte(before), &rec); err != nil || !strings.HasPrefix(rec.Socket, c.dir+"/") {
+		t.Fatalf("record = %s (err %v), want it to store the disposable Core's socket", before, err)
+	}
+	t.Setenv("HC_SOCKET", filepath.Join(c.dir, "other.sock"))
+	c.requireRun(c.call(), first, "active")
 
-	t.Setenv("HC_SOCKET", filepath.Join(c.dir, "missing.sock"))
+	aside := rec.Socket + ".aside"
+	if err := os.Rename(rec.Socket, aside); err != nil {
+		t.Fatal(err)
+	}
+	// The server is stopped through its socket, so put it back on every path.
+	restored := false
+	t.Cleanup(func() {
+		if !restored {
+			_ = os.Rename(aside, rec.Socket)
+		}
+	})
+	t.Setenv("HC_SOCKET", rec.Socket)
 	// 3 is Core's not_found: that would be an answer, not an unreachable Core.
 	if got := c.run("get", first.Terminal.Address, "--json"); got.code == 0 || got.code == 3 {
 		t.Fatalf("get with a missing socket = exit %d, stdout %q; want Core unreachable", got.code, got.stdout)
@@ -741,10 +769,36 @@ func TestHerdrCoreOnlyUnreachableCore(t *testing.T) {
 		t.Error("the run record changed while Core was unreachable")
 	}
 
+	if err := os.Rename(aside, rec.Socket); err != nil {
+		t.Fatal(err)
+	}
+	restored = true
 	t.Setenv("HC_SOCKET", "")
 	c.requireRun(c.call(), first, "active")
 	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 {
 		t.Errorf("live terminals named %s = %d, want one", rcHerdrRefineTerminal, n)
+	}
+}
+
+// A tracked launch pins herdr-core to the endpoint it records (#2124). A pinned
+// `run` starts a stopped Core, such as after a reboot, so the launch needs no
+// `server start`: it runs, keeps its record and reads active on that endpoint.
+func TestHerdrCoreOnlyStoppedCore(t *testing.T) {
+	c := newCoreOnly(t)
+	c.mustRun("server", "stop")
+	endpoint := herdr.Endpoint()
+	c.waitFor("the server to stop listening", func() bool {
+		conn, err := net.DialTimeout("unix", endpoint, time.Second)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err != nil
+	})
+
+	c.launch()
+	var rec struct{ Socket string }
+	if err := json.Unmarshal([]byte(c.record()), &rec); err != nil || rec.Socket != endpoint {
+		t.Errorf("record socket = %q (err %v), want the endpoint %q the launch was pinned to", rec.Socket, err, endpoint)
 	}
 }
 

@@ -91,6 +91,16 @@ func Probe(ctx context.Context, target string) Result {
 	return probe(ctx, target, ProbeTimeout)
 }
 
+// ProbeAt is Probe for the Core listening at socket, with HC_SOCKET pinned to it.
+// A socket that is not a clean absolute path runs nothing and is Unreachable.
+func ProbeAt(ctx context.Context, socket, target string) Result {
+	if TerminalScope(socket) == "" {
+		return Unreachable
+	}
+	_, res := get(ctx, socket, target, ProbeTimeout)
+	return res
+}
+
 func probe(ctx context.Context, target string, timeout time.Duration) Result {
 	_, res := get(ctx, "", target, timeout)
 	return res

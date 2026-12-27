@@ -31,6 +31,8 @@ const (
 	rcLaunchID2 = "fedcba9876543210fedcba9876543210"
 	rcContainer = "claude-cenci-widgets-1a2b3c4d"
 	rcSocket    = "/tmp/tmux-1000/cenci"
+	// rcCoreSocket is the Herdr Core endpoint of an rcWorld.
+	rcCoreSocket = "/tmp/cenci-core/core.sock"
 	rcSession   = "acme/widgets #42"
 )
 
@@ -141,6 +143,8 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("HC_TERMINAL_ID", "")
+	// The endpoint a Herdr launch records; the pinned seams below answer for it.
+	t.Setenv("HC_SOCKET", rcCoreSocket)
 	w := &rcWorld{
 		t:       t,
 		ledger:  &fakeLedger{},
@@ -148,7 +152,7 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 		ctrl:    &mockCtrl{session: "work"},
 	}
 	w.storeDir = filepath.Join(t.TempDir(), "cenci", "refine-runs")
-	w.store = refinerun.New(w.storeDir, refinerun.Options{Seams: refinerun.Seams{
+	seams := refinerun.Seams{
 		WindowPanes: func(string, string) ([]tmux.PaneProc, error) {
 			if !w.live && !w.paneOnly {
 				return nil, tmux.ErrWindowGone
@@ -202,7 +206,22 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 			}
 			return refinerun.HostState{Start: rcTerminalStart, Instance: rcCoreInstance}
 		},
-	}})
+	}
+	// A record that stores an endpoint is read through the pinned seams, which give
+	// the same readings for this world's one Core.
+	seams.HerdrAt = func(ctx context.Context, socket, target string) herdr.Result {
+		if socket != rcCoreSocket {
+			return herdr.Unreachable
+		}
+		return seams.Herdr(ctx, target)
+	}
+	seams.TerminalAt = func(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result) {
+		if socket != rcCoreSocket {
+			return herdr.Terminal{}, herdr.Unreachable
+		}
+		return seams.Terminal(ctx, address)
+	}
+	w.store = refinerun.New(w.storeDir, refinerun.Options{Seams: seams})
 	return w
 }
 
@@ -2345,8 +2364,47 @@ func TestRemoteHerdrReusedAddressNeverAttachesToAnotherTerminal(t *testing.T) {
 // --- #2028: a finished terminal Core still lists --------------------------------
 
 // rcFinishedRecovery is the recovery line of a finished terminal whose run is not
-// proven over, the only line that names `herdr-core rm`.
-const rcFinishedRecovery = "the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s, then run this command again"
+// proven over, the only line that names `herdr-core rm`. The last verb is
+// rcOnLaunchCore for a record that stores its Core endpoint, else empty.
+const rcFinishedRecovery = "the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s%s, then run this command again"
+
+// rcOnLaunchCore is the clause an address needs, being unique per Core only
+// (#2124). It names no path.
+const rcOnLaunchCore = " against the Core the run was launched on (set HC_SOCKET to it first)"
+
+// A tracked launch whose endpoint does not resolve says so once, and its record
+// has no Core to name. An untracked launch records nothing and says nothing.
+func TestRemoteHerdrUnresolvedEndpointWarnsForTrackedLaunchesOnly(t *testing.T) {
+	const warning = "warning: the Herdr Core endpoint did not resolve; this run is read through each reader's own Core\n"
+	for _, tc := range []struct{ ticket, want string }{{"42", warning}, {"tidy", ""}} {
+		t.Run(tc.ticket, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			t.Setenv("HC_SOCKET", "relative.sock")
+			set := func(o *Opts) { o.Ticket = tc.ticket }
+
+			if _, err := h.run(set); err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+
+			if got := h.warn.String(); got != tc.want {
+				t.Errorf("stderr = %q, want %q", got, tc.want)
+			}
+			if tc.want == "" {
+				return
+			}
+			h.finished = true
+			res, err := h.run(set)
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2", "")
+			if res.Recovery == nil || *res.Recovery != want {
+				t.Errorf("recovery = %v, want %q", res.Recovery, want)
+			}
+		})
+	}
+}
 
 // lookupFreshStore is the real store whose Lookup sees no record, so admission
 // reaches the record through Reserve.
@@ -2408,7 +2466,7 @@ func TestRemoteHerdrUnprovenFinishedTerminalRecoveryNamesTheRemoveCommand(t *tes
 					t.Fatalf("RunResult: %v", err)
 				}
 				requireState(t, res, StateUnknown)
-				want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2")
+				want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2", rcOnLaunchCore)
 				if res.Recovery == nil || *res.Recovery != want {
 					got := "null"
 					if res.Recovery != nil {

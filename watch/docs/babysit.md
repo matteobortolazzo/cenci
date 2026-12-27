@@ -162,8 +162,9 @@ neither `$TMUX` nor `$TMUX_PANE` set:
 
 - The launch ID is `CENCI_RUN_LAUNCH_ID`, which the Herdr launch exported into the
   terminal. The formatter looks it up with `LookupLaunch` in the host's private run
-  record store, and asks the Core at `$HC_TERMINAL_SOCKET` about the recorded terminal
-  (the default Core when that is unset; the record's identity check still applies).
+  record store, and asks the Core in the record's `socket` about the recorded terminal.
+  A record without one is checked on the Core at `$HC_TERMINAL_SOCKET`, or on the
+  default Core when that is unset; the record's identity check still applies.
   The ID only selects the record; the verified record names the runtime and container
   (see [the identity contract](herdr-run-identity.md)).
 - Only a verified run is stopped: `sandbox.KillLaunch` signals the processes carrying that
@@ -328,13 +329,20 @@ store or a silent Core keeps it. When `cenci run` returns, the slot is released 
 ended with an exit code (or never ran) and complete evidence has no run and no terminal. A run
 that ended without an exit code (killed or timed out) keeps the slot, because its
 `herdr-core` child may still create the terminal: a confirmed entry with no confirmed run
-record is kept for a 2-minute grace from its confirmation before the rules above apply. The
+record is kept for a 2-minute grace from its confirmation before the rules above apply. A
+launcher that died in the middle of the spawn gets the same grace: a `reserved` entry that
+carries a launch mark, whose launcher is gone and that has no confirmed run record keeps its
+slot for 2 minutes from the mark, and after that only run evidence frees it. A marked entry
+whose launcher lives gets no grace, and nor does an unmarked one. Only dispatch writes a
+launch mark today, so supervisor repairs get one when they launch on Core (#2046). The
 grace is a heuristic: an orphaned child slower than that can still create a terminal that is
 not counted. A ledger that cannot be read after `cenci run` returns leaves the reservation
 for the next tick. A Core entry is never adopted, and it
 absorbs at most one joined daemon session (matched by terminal address). Reading the evidence
-takes no lock; probing an entry can start Core (`herdr-core get`), from `cenci dispatch
-status` too.
+takes no lock. A run is read through the Core its record stores
+([which Core is read](herdr-run-identity.md#which-core-a-run-is-read-from)); an entry with no
+record is asked of the reader's own Core. Either probe (`herdr-core get`) can start Core,
+from `cenci dispatch status` too.
 
 A refused repair is a **capacity wait**. The supervisor prints `PR #<pr>: <reason>; <kind>
 waits for capacity, no window opened` (the reason is `concurrency cap reached` when the host
