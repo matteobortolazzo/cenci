@@ -401,21 +401,53 @@ func prepareRun(o Options, start armStart) (runTarget, error) {
 	return runTarget{o: o, repo: repo, gen: gen, handoff: handoff}, nil
 }
 
+// takeForwardedArmEnv reads and unsets what the daemon set for the arming child of
+// a forwarded arm: both names, on every path, so nothing started from here inherits
+// them. With honor, a marked child takes its generation and repository from them
+// (#2023, #2111); the returned reason refuses one whose marker or repository is
+// unusable, the marker checked first, and it never falls back to a host arm or to
+// a lookup. Without a marker, or without honor, they are ignored.
+func takeForwardedArmEnv(start armStart, honor bool) (armStart, string) {
+	marker, marked := os.LookupEnv(envArmGeneration)
+	repo := os.Getenv(envArmRepo)
+	_ = os.Unsetenv(envArmGeneration)
+	_ = os.Unsetenv(envArmRepo)
+	if !marked || !honor {
+		return start, ""
+	}
+	gen, err := strconv.ParseInt(marker, 10, 64)
+	if err != nil || gen < 1 {
+		return start, reasonBadArmMarker
+	}
+	if !repoKeyPattern.MatchString(repo) {
+		return start, reasonBadArmRepo
+	}
+	start.armed, start.repo = gen, repo
+	return start, ""
+}
+
 // runWith is run with an explicit repository and, for recovery, an already-claimed
 // generation. The zero armStart is run.
 func runWith(o Options, start armStart) (ArmResult, error) {
-	t, err := prepareRun(o, start)
-	if err != nil {
-		return ArmResult{}, err
-	}
-	o, repo := t.o, t.repo
 	// Forward to the host daemon over the event socket instead of spawning a
 	// local supervisor (#1094): CENCI_SANDBOX=1 marks a container-side
 	// invocation, CENCI_BABYSIT_SUPERVISOR is only ever set on the detached
 	// supervisor child itself (never the container's outer invocation), and
 	// --once never forwards -- unchanged in and out of the container.
 	arming := !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == ""
-	if arming && os.Getenv("CENCI_SANDBOX") == "1" {
+	sandboxed := os.Getenv("CENCI_SANDBOX") == "1"
+	// Before any subprocess: a marked child's repository is never looked up, and a
+	// refusal writes nothing. A recovery start and a sandbox ignore the marker.
+	start, refusal := takeForwardedArmEnv(start, arming && !sandboxed && start.claimed == 0)
+	if refusal != "" {
+		return refusedArm(ArmResult{PR: prNumber(o.PR), Where: WhereHost}, refusal)
+	}
+	t, err := prepareRun(o, start)
+	if err != nil {
+		return ArmResult{}, err
+	}
+	o, repo := t.o, t.repo
+	if arming && sandboxed {
 		return forwardArm(o, repo)
 	}
 	if arming {
@@ -453,9 +485,6 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 // arm ends here, and otherwise the claimed result and the record store.
 func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *supervisionStore, bool, error) {
 	o, repo := t.o, t.repo
-	// The daemon's marker is for this arm only: nothing started from here inherits it.
-	marker, marked := os.LookupEnv(envArmGeneration)
-	_ = os.Unsetenv(envArmGeneration)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return ArmResult{}, nil, true, err
 	}
@@ -482,15 +511,7 @@ func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *su
 	verdict, rec := verdictFresh, supervisionRecord{Generation: start.claimed}
 	var err error
 	if start.claimed == 0 {
-		if marked {
-			// A marker that does not parse never falls back to a host arm.
-			gen, perr := strconv.ParseInt(marker, 10, 64)
-			if perr != nil || gen < 1 {
-				res, err = refusedArm(res, reasonBadArmMarker)
-				return res, sup, true, err
-			}
-			sup.armed = gen
-		}
+		sup.armed = start.armed
 		parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
 		verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
 		for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {

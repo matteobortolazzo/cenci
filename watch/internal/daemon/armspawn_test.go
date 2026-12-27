@@ -291,7 +291,9 @@ func installArmSeams(t *testing.T, pane armPaneFn, resolve armResolveFn, start f
 	calls := &armSeamCalls{stateDir: isolateArmEnv(t)}
 	installSelfExe(t, func() (string, error) { return fakeSelfExe, nil })
 	origPane, origResolve, origStart, origLive, origWait := armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors, armConfirmWait
-	origRecordChild := armRecordChild
+	origRecordChild, origCanonical := armRecordChild, armCanonicalRepo
+	// GitHub agrees with the request's spelling unless a test says otherwise.
+	armCanonicalRepo = func(_ context.Context, repo string) (string, error) { return repo, nil }
 	armConfirmWait = testArmConfirmWait
 	armPaneIdentity = func(ctx context.Context, socket, p string) (armPaneInfo, error) {
 		calls.pane.Add(1)
@@ -310,7 +312,7 @@ func installArmSeams(t *testing.T, pane armPaneFn, resolve armResolveFn, start f
 	}
 	t.Cleanup(func() {
 		armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors, armConfirmWait = origPane, origResolve, origStart, origLive, origWait
-		armRecordChild = origRecordChild
+		armRecordChild, armCanonicalRepo = origRecordChild, origCanonical
 	})
 	return calls
 }
@@ -2091,7 +2093,7 @@ func fingerprintOf(launchID string) string {
 }
 
 // lookupSleep is the real `sleep` that stands in for a supervisor that is hung
-// (a hung `gh repo view` in the arming child): a process that never confirms.
+// (a hung `gh pr view` in the arming child): a process that never confirms.
 func lookupSleep(t *testing.T) string {
 	t.Helper()
 	path, err := exec.LookPath("sleep")
@@ -2908,6 +2910,104 @@ func TestHostArmSpawn_MarksTheChildWithTheRecordGeneration(t *testing.T) {
 	}
 }
 
+// The daemon hands its child the repository it verified (#2111), for a pane-bound
+// and for a paneless arm, as exactly one entry, replacing any value it inherited.
+func TestHostArmSpawn_HandsTheChildTheVerifiedRepository(t *testing.T) {
+	const name = "CENCI_BABYSIT_ARM_REPO="
+	for _, tc := range []struct {
+		kind, want string
+		arm        func(t *testing.T, start func(*exec.Cmd) error) ipc.ArmResponse
+	}{
+		{"pane-bound", "o/r", func(t *testing.T, start func(*exec.Cmd) error) ipc.ArmResponse {
+			d := newArmSpawnTestDaemon()
+			installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+			return d.hostArmSpawn(validArmRequest())
+		}},
+		{"paneless", "o/a", func(t *testing.T, start func(*exec.Cmd) error) ipc.ArmResponse {
+			return newPaneless(t, start).request()
+		}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			t.Setenv("CENCI_BABYSIT_ARM_REPO", "o/inherited")
+			captureLog(t)
+			var got []string
+			resp := tc.arm(t, func(cmd *exec.Cmd) error {
+				for _, kv := range cmd.Env {
+					if strings.HasPrefix(kv, name) {
+						got = append(got, kv)
+					}
+				}
+				return confirmAnd(nil)(cmd)
+			})
+
+			if !resp.OK {
+				t.Fatalf("resp = %+v, want an ack", resp)
+			}
+			if want := []string{name + tc.want}; !slices.Equal(got, want) {
+				t.Errorf("the child's repository entries = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The child no longer looks the repository up, so GitHub's spelling is not restored
+// there, and a state file and its lock are named by the exact spelling (#2111). A
+// (repo, PR) with a live supervisor under another letter case is therefore refused
+// before anything is written or started; the recorded spelling is still admitted.
+func TestHostArmSpawn_RefusesALivePullRequestSpelledAnotherWay(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
+	writeLiveStates(t, calls.stateDir, "O/R", 42)
+	captureLog(t)
+
+	resp := d.hostArmSpawn(armReqFor("o/r", 42))
+
+	if resp != nack(ReasonArmHostRepoNotFound) {
+		t.Errorf("resp = %+v, want %+v", resp, nack(ReasonArmHostRepoNotFound))
+	}
+	if got := calls.start.Load(); got != 0 {
+		t.Errorf("starts = %d, want 0", got)
+	}
+	if _, err := os.Stat(babysit.SupervisionRecordPathForTest("o/r", "42")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat of the supervision record = %v, want it not to exist", err)
+	}
+
+	if resp := d.hostArmSpawn(armReqFor("O/R", 42)); !resp.OK {
+		t.Errorf("the recorded spelling: nack %q, want an ack", resp.Reason)
+	}
+}
+
+// The same refusal holds while the first spelling is only reserved: its supervisor
+// is not visible in the state directory yet (#2111).
+func TestHostArmSpawn_RefusesAReservedPullRequestSpelledAnotherWay(t *testing.T) {
+	freezeArmClock(t)
+	d := newArmSpawnTestDaemon()
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), silentStart())
+	captureLog(t)
+
+	if resp := d.hostArmSpawn(armReqFor("o/r", 42)); resp.Outcome != ipc.ArmOutcomePending {
+		t.Fatalf("first arm = %+v, want pending, so its reservation is held", resp)
+	}
+	refused := func() {
+		t.Helper()
+		if resp := d.hostArmSpawn(armReqFor("O/R", 42)); resp != nack(ReasonArmHostRepoNotFound) {
+			t.Errorf("another spelling = %+v, want %+v", resp, nack(ReasonArmHostRepoNotFound))
+		}
+	}
+	refused()
+	if resp := d.hostArmSpawn(armReqFor("o/r", 42)); resp.Reason != ReasonArmInFlight {
+		t.Errorf("the reserved spelling = %+v, want it admitted and answered %q", resp, ReasonArmInFlight)
+	}
+	refused() // the admitted repeat above must not have dropped the reservation
+
+	if got := calls.start.Load(); got != 1 {
+		t.Errorf("starts = %d, want 1", got)
+	}
+	if _, err := os.Stat(babysit.SupervisionRecordPathForTest("O/R", "42")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat of the other spelling's record = %v, want it not to exist", err)
+	}
+}
+
 // Constraint 4: the always-on outcome lines (confirmed, duplicate, pending,
 // refused) are written only for requests that took a token, one each, so a
 // container that floods the daemon cannot grow the log past the bucket; requests
@@ -3253,14 +3353,16 @@ func TestForwardedArm_ChildExitedBeforeItWasRecordedIsRefusedNotAdopted(t *testi
 	}
 }
 
-// installCountingGh puts a `gh` first on PATH that logs each call and fails: the
-// daemon's arm path must never run one (the arming child's host `gh repo view` is
-// the only call, constraint 1). It returns the call-log path.
+// installCountingGh puts a `gh` first on PATH that logs each call, answers `repo
+// view <repo>` with that same spelling and fails every other call: the daemon's
+// arm path makes exactly that one (#2111), and the arming child's `gh pr view` is
+// its own. It returns the call-log path.
 func installCountingGh(t *testing.T) string {
 	t.Helper()
 	shim := t.TempDir()
 	log := filepath.Join(t.TempDir(), "gh.log")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nexit 1\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\n" +
+		"[ \"$1 $2\" = 'repo view' ] || exit 1\nprintf '{\"nameWithOwner\":\"%s\"}\\n' \"$3\"\n"
 	if err := os.WriteFile(filepath.Join(shim, "gh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -3274,9 +3376,9 @@ func installCountingGh(t *testing.T) string {
 
 // P33: the seam counts the docs compare with the prior flow, for one forwarded arm
 // whose supervisor confirms at once: process starts, supervision-record process
-// probes, `gh` calls and wall time. The prior flow did 1 start, no record read and
-// no probe, and acknowledged straight after the start; the numbers below are what
-// the acknowledgement costs now.
+// probes, `gh` calls and wall time. The prior flow did 1 start, no record read, no
+// probe and no `gh` call, and acknowledged straight after the start; the numbers
+// below are what the acknowledgement and the canonical-name check (#2111) cost now.
 func TestForwardedArm_SeamCounts(t *testing.T) {
 	const (
 		wantStarts = 1
@@ -3311,6 +3413,7 @@ func TestForwardedArm_SeamCounts(t *testing.T) {
 	})
 	t.Cleanup(restore)
 	ghLog := installCountingGh(t)
+	armCanonicalRepo = ghCanonicalRepo // the real call, counted by the shim
 
 	began := time.Now()
 	resp := d.hostArmSpawn(validArmRequest())
@@ -3332,8 +3435,8 @@ func TestForwardedArm_SeamCounts(t *testing.T) {
 	if daemonProbes != wantProbes {
 		t.Errorf("supervision-record process probes = %d, want %d", daemonProbes, wantProbes)
 	}
-	if got := readCallLog(t, ghLog); got != nil {
-		t.Errorf("gh calls by the daemon = %q, want none (the arming child's repo lookup is its own)", got)
+	if got, want := readCallLog(t, ghLog), []string{"repo view o/r --json nameWithOwner"}; !slices.Equal(got, want) {
+		t.Errorf("gh calls by the daemon = %q, want %q", got, want)
 	}
 	// The start fake confirms synchronously, so this is the daemon's own floor, never
 	// a real supervisor's. Generous for a loaded or -race run, and still under the
@@ -3492,6 +3595,37 @@ func TestForwardedArm_PanelessRecordRefusals(t *testing.T) {
 			}
 			if n := p.calls.resolve.Load(); n != 0 {
 				t.Errorf("container inspects = %d, want 0", n)
+			}
+			p.requireNothingStarted(t)
+		})
+	}
+}
+
+// #2111: a paneless arm needs an Active Herdr Core run. A tracked tmux run that
+// omits its pane is refused with the generic reason, before the repository
+// comparison and any inspect, and starts nothing.
+func TestForwardedArm_PanelessTmuxRunIsRefused(t *testing.T) {
+	for _, repo := range []string{"o/a", "o/b"} {
+		t.Run(repo, func(t *testing.T) {
+			p := newPaneless(t, okStart())
+			p.records.place(t, ctlActiveRun)
+			m, err := p.d.babysitLaunchLookup(t.Context(), ctlActiveRun.launchID)
+			if err != nil || !m.Matched || m.Backend != refinerun.BackendTmux {
+				t.Fatalf("lookup = %+v, %v; the fixture must be an Active tmux run", m, err)
+			}
+			p.d.cfg.Verbose = true
+			buf := captureLog(t)
+
+			resp := p.request(func(r *ipc.ArmRequest) { r.LaunchID, r.Repo = ctlActiveRun.launchID, repo })
+
+			if resp != nack(ReasonArmLaunchUnverified) {
+				t.Errorf("resp = %+v, want %+v", resp, nack(ReasonArmLaunchUnverified))
+			}
+			if n := p.calls.resolve.Load(); n != 0 {
+				t.Errorf("container inspects = %d, want 0", n)
+			}
+			if !strings.Contains(buf.String(), "launch record backend") {
+				t.Errorf("log = %q, want the backend check's own step", buf.String())
 			}
 			p.requireNothingStarted(t)
 		})

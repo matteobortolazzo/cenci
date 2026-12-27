@@ -47,9 +47,21 @@ const targetGoneCap = 3
 // Core worker launches are not available yet.
 const reasonCoreLaunchUnavailable = "Herdr Core worker launches are not available yet"
 
+// herdrResetCommand is the command that moves the supervisor of pr to Herdr Core.
+func herdrResetCommand(pr string) string { return resetCommand(pr) + " --backend herdr" }
+
 // noLaunchTargetReason is the hold of a state that records no usable target.
 func noLaunchTargetReason(pr string) string {
-	return "no launch target recorded; run cenci babysit reset " + pr + " --backend herdr"
+	return "no launch target recorded; run " + herdrResetCommand(pr)
+}
+
+// holdClearCommand is the command that clears the launch-target hold of s: the one
+// its reason names for the no-target hold, else recoverCommand.
+func holdClearCommand(s *State) string {
+	if s.HoldReason == noLaunchTargetReason(s.PR) {
+		return herdrResetCommand(s.PR)
+	}
+	return recoverCommand(s.PR)
 }
 
 // usableTmuxTarget reports a target workers can launch on: a recorded tmux

@@ -797,10 +797,15 @@ func RequestForwarded(repo, pr, launchID string) (ForwardedArm, error) {
 	return arm, nil
 }
 
-// ChildEnv is the environment entry the daemon adds to the arming child it starts
-// for arm, so a stop of this generation is final for that child (#2023).
-func (arm ForwardedArm) ChildEnv() string {
-	return envArmGeneration + "=" + strconv.FormatInt(arm.Generation, 10)
+// ChildEnv is the environment entries the daemon adds to the arming child it starts
+// for arm: the generation, so a stop of it is final for that child (#2023), and the
+// repository the daemon verified, which the child uses without looking one up
+// (#2111).
+func (arm ForwardedArm) ChildEnv() []string {
+	return []string{
+		envArmGeneration + "=" + strconv.FormatInt(arm.Generation, 10),
+		envArmRepo + "=" + arm.Repo,
+	}
 }
 
 // ForwardedWait is AwaitForwarded's verdict. The set is closed, and only

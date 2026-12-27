@@ -1521,6 +1521,110 @@ func TestBabysitHostArmOutsideTmuxRecordsHerdrCore(t *testing.T) {
 	}
 }
 
+// #2111: the real binary, started the way the daemon starts its arming child for
+// owner/repo, supervises owner/repo only, although `gh repo view` in that checkout
+// names another repository (as it does with an `upstream` remote or a `gh repo
+// set-default`). The test plays the daemon through the babysit package.
+func TestBabysitArmingChildSupervisesOnlyTheDaemonsRepository(t *testing.T) {
+	armTestSocketPath(t) // isolates CENCI_SOCKET_DIR and XDG_STATE_HOME
+	const verified, other, pr = "owner/repo", "other/project", "42"
+	ghDir, ghLog := t.TempDir(), filepath.Join(t.TempDir(), "gh.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + ghLog + "'\ncase \"$1 $2\" in\n\"pr view\") echo '{\"number\":42,\"state\":\"OPEN\"}' ;;\n\"repo view\") echo " + other + " ;;\n*) exit 1 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon's own environment, pointed away from any real tmux server or Core.
+	daemonEnv := append(armChildEnv(t, ghDir), "TMUX=", "TMUX_PANE=", "HOME="+t.TempDir(), "HC_SOCKET="+filepath.Join(t.TempDir(), "no-core.sock"))
+
+	arm, err := babysit.RequestForwarded(verified, pr, armTestLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	child := exec.Command(binaryPath, "babysit", pr, "--agent", "claude", "--backend", "herdr", "--dir", dir)
+	child.Dir = dir
+	child.Env = append(babysit.ScrubSupervisorEnv(daemonEnv), arm.ChildEnv()...)
+	var output strings.Builder
+	child.Stdout, child.Stderr = &output, &output
+
+	// Registered before anything is started or asserted, so no supervisor outlives
+	// the test. Stop resolves the repository with `gh repo view`, so it gets a shim
+	// that names the verified one.
+	stopEnv := append(babysit.ScrubSupervisorEnv(daemonEnv), "PATH="+writeArmTestGhShim(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Cleanup(func() { stopSupervisorAndWait(t, stopEnv, pr) })
+
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	var exitErr error
+	go func() {
+		exitErr = child.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		<-exited
+	})
+	if err := babysit.ForwardedSpawned(arm, child.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, stored := babysit.AwaitForwarded(ctx, arm, exited)
+	<-exited
+
+	if result != babysit.ForwardedConfirmed || exitErr != nil {
+		t.Fatalf("wait = %v (%q), child exit = %v: %s", result, stored, exitErr, output.String())
+	}
+	wantState := hostResetStatePath(t, pr) // owner/repo's state file
+	for _, recordsDir := range []string{filepath.Dir(wantState), filepath.Join(filepath.Dir(wantState), "supervision")} {
+		got, err := filepath.Glob(filepath.Join(recordsDir, "*.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{filepath.Join(recordsDir, filepath.Base(wantState))}; !reflect.DeepEqual(got, want) {
+			t.Errorf("files of %s = %q, want only %s's %q (none of %s)", recordsDir, got, verified, want, other)
+		}
+	}
+	calls, err := os.ReadFile(ghLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "pr view") || strings.Contains(string(calls), "repo view") {
+		t.Errorf("gh calls = %q, want a `pr view` and no `repo view`", calls)
+	}
+}
+
+// stopSupervisorAndWait stops the host supervisor of owner/repo PR pr and waits for
+// its process to be gone. It does nothing when no state names one.
+func stopSupervisorAndWait(t *testing.T, env []string, pr string) {
+	t.Helper()
+	body, err := os.ReadFile(hostResetStatePath(t, pr))
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	var state struct {
+		PID int `json:"pid"`
+	}
+	if err != nil || json.Unmarshal(body, &state) != nil || state.PID <= 0 {
+		t.Errorf("state = %q (%v), want the supervisor's pid to stop it by", body, err)
+	}
+	if _, stderr, code := runBabysitCLI(t, env, "babysit", "stop", pr); code != 0 {
+		t.Errorf("stop exited %d: %s", code, stderr)
+		return
+	}
+	for deadline := time.Now().Add(10 * time.Second); state.PID > 0; time.Sleep(20 * time.Millisecond) {
+		if _, alive := capacity.ProbeProcess(state.PID); !alive {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("supervisor %d of PR #%s is still running", state.PID, pr)
+			return
+		}
+	}
+}
+
 // waitForDetachedChildDone waits for the detached child of a confirmed arm to
 // finish its terminal tick: it stops its supervision record, then removes its
 // lock as its last write to the state directory. The child outlives the CLI, so

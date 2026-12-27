@@ -16,7 +16,10 @@ package daemon
 //
 // Ticket #1682: a request with an empty pane is bound through the Active
 // refine-run record carrying its launch ID (verifyBabysitLaunch, #1835) and its
-// supervisor is started with `--backend herdr` and no tmux flag.
+// supervisor is started with `--backend herdr` and no tmux flag. Since #2111 that
+// record must be a Herdr Core run, and for both arm kinds the child is handed the
+// repository this daemon verified (ForwardedArm.ChildEnv) instead of looking one
+// up.
 //
 // Ticket #1786: the reply is no longer a bare ack after the start. The daemon
 // writes the requested supervision record (babysit.RequestForwarded) before it
@@ -69,13 +72,14 @@ import (
 // refused once its repo has 8 live supervisors or the host has 24. The
 // dispatch default ConcurrencyCap is 3, so 8 per repo leaves more than twice
 // that for dispatched and hand-armed PRs. The per-repo key is the repo the
-// daemon verified against the bound container's `origin`; the spawned child
-// resolves its own repo with `gh repo view` in --dir (remotes, `gh repo
-// set-default`) and records that in State.Repo, so a container that adds an
-// `upstream` remote or rewrites its `origin` (the accepted gap in
-// watch/docs/tmux.md) can still fill slots under another repo's name and
-// reach the shared host-wide cap. The caps bound resource use; they do not
-// isolate one repo or container from another.
+// daemon verified against the bound container's `origin` and GitHub's spelling,
+// and hands to the spawned child, which records it in State.Repo and looks
+// nothing up (#2111),
+// so an `upstream` remote or a `gh` default cannot move a supervisor to another
+// repo's name. A container that rewrites its `origin` (the accepted gap in
+// watch/docs/tmux.md) can still fill slots under another repo's name and reach
+// the shared host-wide cap. The caps bound resource use; they do not isolate
+// one repo or container from another.
 const (
 	armBucketBurst       = 5
 	armBucketRefill      = 30 * time.Second
@@ -161,27 +165,36 @@ type armReservations struct {
 	pending map[armReservationKey]*armReservation
 }
 
-// armReservation is one admitted arm's reservation: when it was made.
-type armReservation struct{ at time.Time }
+// armReservation is one admitted arm's reservation: when it was made, and the
+// repository spelling it was admitted for.
+type armReservation struct {
+	at   time.Time
+	repo string
+}
 
 // admit decides whether an arm for (repo, pr) may spawn under the live
 // supervisor caps. It reads armLiveSupervisors under the mutex, so concurrent
 // arms see each other's reservations, and prunes reservations that expired or
 // whose supervisor became live (counted once, on disk). A (repo, PR) that is
-// already live or reserved is never refused: its supervisor's .lock refuses the
-// duplicate with the clearer "supervisor already running". Otherwise the arm
-// is refused when the repo's count plus its reservations reaches
-// armRepoSupervisorCap, or the host total plus every reservation reaches
-// armHostSupervisorCap; an admitted arm is reserved. The repo's count is
+// live or reserved only under another letter case is refused with
+// ReasonArmHostRepoNotFound (#2111): a state file and its .lock are named by the
+// exact spelling, so each spelling would get its own supervisor, uncapped by the
+// next rule. Otherwise a (repo, PR) that is already live or reserved is never
+// refused: its supervisor's .lock refuses the duplicate with the clearer
+// "supervisor already running". Any other arm is refused when the repo's count
+// plus its reservations reaches armRepoSupervisorCap, or the host total plus
+// every reservation reaches armHostSupervisorCap; an admitted arm is reserved.
+// The repo's count is
 // babysit.LiveCounts.RepoCount (#1985): its live supervisors plus every
 // unreadable (for example refused) state file named for the repo, since such a
 // file may be a live supervisor. The repo is passed as the request spelled it so
 // RepoCount can match both that spelling and its lower-cased form.
 //
-// It returns either a non-empty nack reason (with the count error for the
-// host log, when there is one) or a release func that drops this arm's own
-// reservation -- the caller runs it at once when the spawn fails, so a failed
-// arm never holds quota. A recovery restart (#1850) that is refused is reported
+// It returns either a non-empty nack reason (with the count error or
+// babysit.ErrArmOtherSpelling for the host log and the recovery scan, when there is
+// one) or a release func
+// that drops this arm's own reservation -- the caller runs it at once when the
+// spawn fails, so a failed arm never holds quota. A recovery restart (#1850) that is refused is reported
 // pending with a fixed reason, whatever text a refusal carries.
 func (r *armReservations) admit(repo, pr string) (release func(), reason string, err error) {
 	r.mu.Lock()
@@ -200,7 +213,12 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 	}
 
 	key := armReservationKey{strings.ToLower(repo), pr}
-	if _, reserved := r.pending[key]; reserved || live.Live(key.repo, key.pr) {
+	held, reserved := r.pending[key]
+	// Before the shortcut below: Live ignores letter case.
+	if live.LiveOnlyUnderAnotherSpelling(repo, pr) || (reserved && held.repo != repo) {
+		return nil, ReasonArmHostRepoNotFound, babysit.ErrArmOtherSpelling
+	}
+	if reserved || live.Live(key.repo, key.pr) {
 		return func() {}, "", nil
 	}
 
@@ -217,7 +235,7 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 	if r.pending == nil {
 		r.pending = map[armReservationKey]*armReservation{}
 	}
-	own := &armReservation{at: now}
+	own := &armReservation{at: now, repo: repo}
 	r.pending[key] = own
 	return func() {
 		r.mu.Lock()
@@ -239,16 +257,24 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 // real container runtime or git.
 var armResolveContainerRepo = hostrepo.ResolveContainer
 
+// armCanonicalRepo is the injectable seam over ghCanonicalRepo (#2111): the one
+// `gh` call of a forwarded arm. Tests substitute an identity fake.
+var armCanonicalRepo = ghCanonicalRepo
+
 // armLiveSupervisors is the injectable seam over babysit.LiveSupervisors, the
 // live-supervisor counts armReservations.admit caps against (#1135). Tests
 // keep the real function over an isolated XDG_STATE_HOME, and replace it only
 // to inject a count failure that does not depend on the runner's uid.
 var armLiveSupervisors = babysit.LiveSupervisors
 
-// armHostRepoFailureReason maps an armResolveContainerRepo error to its nack
-// reason: a timeout ahead of the step-specific classes, and the probe-failed
-// reason for everything unrecognized. Shared by the arm spawn and the babysit
-// stop/status requests (#1390, #1835). ResolveContainer never returns
+// errArmNotCanonicalRepo is the host-log detail of an arm refused because GitHub
+// reports another name for the requested repository: other letter case, or renamed.
+var errArmNotCanonicalRepo = errors.New("the requested repository is not spelled as GitHub reports it")
+
+// armHostRepoFailureReason maps an armResolveContainerRepo or armCanonicalRepo
+// error to its nack reason: a timeout ahead of the step-specific classes, and the
+// probe-failed reason for everything unrecognized. The repo resolution is shared by
+// the arm spawn and the babysit stop/status requests (#1390, #1835). ResolveContainer never returns
 // ErrAmbiguous (only hostrepo.Resolve's every-container scan does, and no
 // daemon path calls it); the mapping keeps that class for completeness.
 func armHostRepoFailureReason(err error) string {
@@ -467,7 +493,7 @@ func bindPaneLaunch(ctx context.Context, socket, pane, launchID string) (armPane
 // returns a non-empty nack reason on failure, with what to write to the host log.
 func (d *Daemon) bindArmLaunch(ctx context.Context, req ipc.ArmRequest) (armPaneInfo, string, error) {
 	if req.TmuxPane == "" {
-		runtime, container, reason, step := d.verifyBabysitLaunch(ctx, "arm", ipc.BabysitStopRequest{Repo: req.Repo, LaunchID: req.LaunchID})
+		runtime, container, reason, step := d.verifyBabysitLaunch(ctx, babysitKindArm, ipc.BabysitStopRequest{Repo: req.Repo, LaunchID: req.LaunchID})
 		switch reason {
 		case "":
 			return armPaneInfo{container: container, runtime: runtime}, "", nil
@@ -507,18 +533,21 @@ func (d *Daemon) bindArmLaunch(ctx context.Context, req ipc.ArmRequest) (armPane
 //     failed. A paneless request replaces steps 2 and 3 with the run record
 //     lookup (bindArmLaunch, #1682).
 //  4. The repo is resolved from that container alone (ResolveContainer).
-//  5. The live-supervisor caps admit and reserve the arm.
-//  6. The requested supervision record is written (babysit.RequestForwarded,
+//  5. GitHub must report req.Repo byte for byte (armCanonicalRepo, #2111): state is
+//     keyed on the exact spelling and the child looks none up. A failed or slow
+//     lookup, or any other answer, is refused with nothing written.
+//  6. The live-supervisor caps admit and reserve the arm.
+//  7. The requested supervision record is written (babysit.RequestForwarded,
 //     #1786) BEFORE anything is started. An unreadable record is refused with no
 //     process and the file untouched; a live confirmed owner is answered duplicate
 //     and an arm already in flight pending, both spawning nothing.
-//  7. selfexe resolution and the spawn; a failure refuses the record and releases
+//  8. selfexe resolution and the spawn; a failure refuses the record and releases
 //     the reservation.
-//  8. For a started process, the child's pid and start time are recorded in the
+//  9. For a started process, the child's pid and start time are recorded in the
 //     record (armRecordChild, #1888) before anything else can see the process
 //     confirm; a failure is logged (logArmRecordChildFailure), never kills the
 //     child and leaves a record no child can adopt.
-//  9. The reaper is started (only for a started process) and the confirmation is
+//  10. The reaper is started (only for a started process) and the confirmation is
 //     awaited on this goroutine within min(what is left of armSpawnBudget,
 //     armConfirmWait): confirmed, pending (the record is left as it is, so the
 //     arm stays in flight) or one of the refusals of armWaitReply. The wait never
@@ -529,7 +558,7 @@ func (d *Daemon) bindArmLaunch(ctx context.Context, req ipc.ArmRequest) (armPane
 // request's nor the pane's launch ID ever reaches a reply, a log line, the
 // child's argv or its environment, and the record keeps only its fingerprint.
 //
-// Every reply past step 5 carries the record's generation. Only requests that took
+// Every reply past step 6 carries the record's generation. Only requests that took
 // a token reach the always-on outcome line (logArmForwardedOutcome), so the log is
 // bounded by armTokenBucket; the rate-limited and pre-record rejects stay
 // verbose-only, being container-triggerable.
@@ -555,6 +584,18 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 		return armRefused(reason)
 	}
 
+	// Ahead of admit, which holds a mutex the recovery scan shares.
+	canonical, err := armCanonicalRepo(ctx, req.Repo)
+	if err != nil {
+		reason := armHostRepoFailureReason(err)
+		d.logArmSpawnReject(req, reason, err)
+		return armRefused(reason)
+	}
+	if canonical != req.Repo {
+		d.logArmSpawnReject(req, ReasonArmHostRepoNotFound, errArmNotCanonicalRepo)
+		return armRefused(ReasonArmHostRepoNotFound)
+	}
+
 	release, reason, err := d.armReservations.admit(req.Repo, req.PR)
 	if reason != "" {
 		if reason == ReasonArmSupervisorCountUnavailable {
@@ -568,7 +609,8 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	// The record is written before anything is started (#1786), so the arm is
 	// visible to status, and to a second delivery, from the first instant. Only a
 	// fresh record may spawn: the key is the request's repo, already verified
-	// against the bound container's origin, never the repo the child will resolve.
+	// against the bound container's origin, which the child is handed and uses
+	// (arm.ChildEnv, #2111).
 	arm, err := babysit.RequestForwarded(req.Repo, req.PR, req.LaunchID)
 	if err != nil {
 		release()
@@ -612,7 +654,7 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	cmd.Dir = dir
 	// The strip list (#1095, #1786) is internal/babysit's, shared with the supervisor
 	// starts that package makes itself (#1934), so the two cannot drift.
-	cmd.Env = append(babysit.ScrubSupervisorEnv(os.Environ()), arm.ChildEnv())
+	cmd.Env = append(babysit.ScrubSupervisorEnv(os.Environ()), arm.ChildEnv()...)
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 

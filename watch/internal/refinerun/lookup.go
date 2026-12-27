@@ -545,14 +545,16 @@ func (s *Store) launchAlive(ctx context.Context, rec Record) verdict {
 	return no
 }
 
-// LaunchMatch is LookupLaunch's answer. Repo, Container and Runtime are set only
-// when Matched, and are all non-empty then. Reason is a fixed, path-free
-// explanation for a no-match and empty for a match; it never echoes a stored or
-// probed value, the launch ID looked up included.
+// LaunchMatch is LookupLaunch's answer. Repo, Container, Runtime and Backend are
+// set only when Matched; the first three are all non-empty then, and Backend is
+// the matched record's (BackendTmux or BackendHerdr). Reason is a fixed,
+// path-free explanation for a no-match and empty for a match; it never echoes a
+// stored or probed value, the launch ID looked up included.
 type LaunchMatch struct {
 	Matched                  bool
 	Reason                   string
 	Repo, Container, Runtime string
+	Backend                  string
 }
 
 // Fixed reasons of a no-match that no classifier or store error words. The
@@ -706,7 +708,7 @@ func activeMatch(rec Record) LaunchMatch {
 	if rec.Repo == "" || rec.Container == "" || rec.Runtime == "" {
 		return LaunchMatch{Reason: reasonNoLaunchTarget}
 	}
-	return LaunchMatch{Matched: true, Repo: rec.Repo, Container: rec.Container, Runtime: rec.Runtime}
+	return LaunchMatch{Matched: true, Repo: rec.Repo, Container: rec.Container, Runtime: rec.Runtime, Backend: rec.Backend}
 }
 
 // noLaunchMatch is a no-match for a store error, with the path-free typed error.

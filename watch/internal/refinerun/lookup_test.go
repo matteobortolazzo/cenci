@@ -1315,8 +1315,8 @@ func (img storeImage) assertSame(t *testing.T, dir string) {
 // neither it nor the error naming the store path or the looked-up ID.
 func assertNoLaunchMatch(t *testing.T, dir string, m LaunchMatch, err error) {
 	t.Helper()
-	if m.Matched || m.Repo != "" || m.Container != "" || m.Runtime != "" {
-		t.Errorf("LookupLaunch = %+v; want no match and no repository, container or runtime", m)
+	if m.Matched || m.Repo != "" || m.Container != "" || m.Runtime != "" || m.Backend != "" {
+		t.Errorf("LookupLaunch = %+v; want no match and no repository, container, runtime or backend", m)
 	}
 	if m.Reason == "" {
 		t.Errorf("a no-match has no reason")
@@ -1466,6 +1466,9 @@ func TestLookupLaunch_MatchesOnlyARecordThatClassifiesActive(t *testing.T) {
 
 			if tc.matched {
 				assertLaunchMatch(t, m, err, "owner/repo", testContainer, testRuntime)
+				if m.Backend != tc.backend {
+					t.Errorf("Backend = %q; want the matched record's %q", m.Backend, tc.backend)
+				}
 			} else {
 				if err != nil {
 					t.Errorf("LookupLaunch error = %v; want none for a classifier no-match", err)

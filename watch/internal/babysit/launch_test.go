@@ -445,6 +445,9 @@ func TestSupervisorWithNoRecordedTargetHoldsNamingTheReset(t *testing.T) {
 			if !strings.Contains(s.HoldReason, "cenci babysit reset 42 --backend herdr") || s.Status != "needs-input" {
 				t.Errorf("hold = %q status %q, want one naming the reset command", s.HoldReason, s.Status)
 			}
+			if s.ClearCommand != "cenci babysit reset 42 --backend herdr" {
+				t.Errorf("ClearCommand = %q, want the command the hold reason names", s.ClearCommand)
+			}
 		})
 	}
 }

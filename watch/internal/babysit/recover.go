@@ -79,6 +79,7 @@ const (
 	recReasonNoAgent       = "no recorded agent"
 	recReasonCap           = "supervisor cap reached"
 	recReasonCount         = "supervisor count unavailable"
+	recReasonOtherSpelling = "PR is supervised under another spelling of the repository"
 	recReasonUnconfirmed   = "supervisor confirmation pending"
 	recReasonScheduled     = "recovery retry scheduled"
 	recReasonStartFailed   = "supervisor start failed"
@@ -90,6 +91,10 @@ const (
 // SupervisorCountUnavailableReason is recReasonCount, exported because the daemon's
 // forwarded-arm nack gives the same text when the supervisor count cannot be read.
 const SupervisorCountUnavailableReason = recReasonCount
+
+// ErrArmOtherSpelling is the daemon's admission error for a (repo, PR) that is
+// live or reserved under another letter case (#2111). Its text is path-free.
+var ErrArmOtherSpelling = errors.New("this PR is live or reserved under another spelling of the repository")
 
 // The next actions that are not a command built from the PR.
 const (
@@ -573,14 +578,17 @@ func workHoldReason(hold string) string {
 	return recReasonPolicyHold
 }
 
-// admission asks the daemon's hook for a restart slot. A nil hook, an error and a refusal
-// each give a fixed reason whatever text the daemon gave: nothing is claimed or started.
+// admission asks the daemon's hook for a restart slot. A nil hook, an error (another
+// spelling apart from a failed count) and a refusal each give a fixed reason whatever
+// text the daemon gave: nothing is claimed or started.
 func (r *Recovery) admission(repo, pr string) (release func(), reason string) {
 	if r.admit == nil {
 		return nil, recReasonCount
 	}
 	release, why, err := r.admit(repo, pr)
 	switch {
+	case errors.Is(err, ErrArmOtherSpelling):
+		return nil, recReasonOtherSpelling
 	case err != nil:
 		return nil, recReasonCount
 	case why != "" || release == nil:
