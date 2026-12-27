@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/streamfmt"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -25,16 +26,18 @@ const formatStreamUsage = "usage: cenci format-stream [--sandbox] -- <command> [
 const formatStreamHelp = formatStreamUsage + `
 
 Run a Claude print-mode worker that emits stream-json, render its stream as
-readable text, and stop it once it has reported its result so the tmux window
-it runs in closes. cenci run wraps the built-in ci-repair, babysit-review and
-merge-repair workers in it; a custom template that sets args or sandboxArgs is
-launched verbatim, without it.
+readable text, and stop it once it has reported its result so the terminal or
+tmux window it runs in closes. cenci run wraps the built-in ci-repair,
+babysit-review and merge-repair workers in it; a custom template that sets args
+or sandboxArgs is launched verbatim, without it.
 
 Everything after the first -- is the command to run. Flags are read only
 before it.
 
-  --sandbox   also stop the in-container agent of this pane's launch (read from
-              the pane's own launch tags) before the host client is signaled
+  --sandbox   also stop the in-container agent of this worker's launch before
+              the host client is signaled. Inside tmux the launch is read from
+              the pane's own launch tags. Outside tmux it comes from the
+              verified Herdr Core run record of $CENCI_RUN_LAUNCH_ID
 
 The agent runs with stdin on /dev/null. A result that is not an error exits 0.
 Without a result (the stream ended or a signal came first), with an error
@@ -62,7 +65,8 @@ func runFormatStream(args []string) {
 // are parsed only before the first literal `--`; a missing `--`, an empty argv
 // after it or an unknown flag is one stderr hint and exit 2. The agent child, its
 // stderr and the rendered stream are streamfmt's; this wires in the process
-// signals, the terminal check and the real tmux, sandbox and stty seams.
+// signals, the terminal check and the real tmux, run record, sandbox and stty
+// seams.
 func formatStream(args []string, stdout, stderr io.Writer) int {
 	flagArgs, argv := args, []string(nil)
 	if i := slices.Index(args, "--"); i >= 0 {
@@ -71,7 +75,7 @@ func formatStream(args []string, stdout, stderr io.Writer) int {
 
 	fs := flag.NewFlagSet("format-stream", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	sandboxMode := fs.Bool("sandbox", false, "also stop the in-container agent of this pane's launch")
+	sandboxMode := fs.Bool("sandbox", false, "also stop the in-container agent of this worker's launch")
 	err := fs.Parse(flagArgs)
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprint(stdout, formatStreamHelp)
@@ -89,18 +93,51 @@ func formatStream(args []string, stdout, stderr io.Writer) int {
 	// KillGrace is the TERM -> KILL window; streamfmt bounds its KillLaunch call at
 	// KillGrace + sandbox.CloseKillMargin, the bound `cenci close` uses per window.
 	return streamfmt.Run(context.Background(), streamfmt.Options{
-		Argv:       argv,
-		Sandbox:    *sandboxMode,
-		Stdout:     stdout,
-		Stderr:     stderr,
-		Report:     reportsStatus(stdout),
-		KillGrace:  sandbox.GraceFromEnv(),
-		Signals:    signals,
-		Terminal:   stdinIsTerminal(),
-		Getenv:     os.Getenv,
-		ListPanes:  tmux.ListWindowPaneProcs,
-		KillLaunch: sandbox.KillLaunch,
+		Argv:         argv,
+		Sandbox:      *sandboxMode,
+		Stdout:       stdout,
+		Stderr:       stderr,
+		Report:       reportsStatus(stdout),
+		KillGrace:    sandbox.GraceFromEnv(),
+		Signals:      signals,
+		Terminal:     stdinIsTerminal(),
+		Getenv:       os.Getenv,
+		ListPanes:    tmux.ListWindowPaneProcs,
+		LookupLaunch: lookupSandboxLaunch,
+		KillLaunch:   sandbox.KillLaunch,
 	})
+}
+
+// lookupSandboxLaunch is streamfmt's LookupLaunch over the host's run record
+// store, opened on each call, for a print worker outside tmux (#2105). The
+// record's terminal is verified on the Core at $HC_TERMINAL_SOCKET, whatever
+// $HC_SOCKET points at. With it unset, the default Core is asked; the record's
+// identity check still applies.
+func lookupSandboxLaunch(ctx context.Context, launchID string) (rt, container string, err error) {
+	var seams refinerun.Seams
+	if socket := os.Getenv("HC_TERMINAL_SOCKET"); socket != "" {
+		seams.Terminal = func(ctx context.Context, address string) (herdr.Terminal, herdr.Result) {
+			return herdr.InspectAt(ctx, socket, address)
+		}
+	}
+	store := refinerun.New(refinerun.Dir(), refinerun.Options{Seams: seams})
+	return sandboxLaunchTarget(store.LookupLaunch(ctx, launchID))
+}
+
+// sandboxLaunchTarget turns a run record lookup into the runtime and container
+// a print worker may stop. Only a Herdr run's match is verified: a tmux record
+// is not (watch/docs/herdr-run-identity.md). The errors are the store's fixed,
+// path-free reasons.
+func sandboxLaunchTarget(match refinerun.LaunchMatch, err error) (rt, container string, _ error) {
+	switch {
+	case err != nil:
+		return "", "", err
+	case !match.Matched:
+		return "", "", errors.New(match.Reason)
+	case match.Backend != refinerun.BackendHerdr:
+		return "", "", errors.New("the launch id belongs to a run outside Herdr Core")
+	}
+	return match.Runtime, match.Container, nil
 }
 
 // reportsStatus says whether the run's state goes to Herdr Core: only when

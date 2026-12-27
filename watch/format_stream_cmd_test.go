@@ -2,9 +2,56 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
+
+// Only a Herdr run's match names a sandbox a print worker outside tmux may stop:
+// a tmux Active has no verified verdict (watch/docs/herdr-run-identity.md).
+func TestFormatStreamLaunchTargetAcceptsOnlyAHerdrMatch(t *testing.T) {
+	match := func(backend string) refinerun.LaunchMatch {
+		return refinerun.LaunchMatch{Matched: true, Repo: "acme/widgets", Container: "claude-cenci-demo", Runtime: "podman", Backend: backend}
+	}
+	const (
+		noRecord   = "no record carries the launch ID"
+		unreadable = "a record in the store could not be read"
+	)
+	cases := []struct {
+		name  string
+		match refinerun.LaunchMatch
+		err   error
+		ok    bool
+		// reason is the store's fixed reason the error must carry.
+		reason string
+	}{
+		{name: "Herdr match", match: match(refinerun.BackendHerdr), ok: true},
+		{name: "tmux match", match: match(refinerun.BackendTmux)},
+		{name: "no match", match: refinerun.LaunchMatch{Reason: noRecord}, reason: noRecord},
+		// The match beside the error must not be used.
+		{name: "store error", match: match(refinerun.BackendHerdr), err: errors.New(unreadable), reason: unreadable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, container, err := sandboxLaunchTarget(tc.match, tc.err)
+
+			if tc.ok {
+				if err != nil || rt != "podman" || container != "claude-cenci-demo" {
+					t.Fatalf("sandboxLaunchTarget = (%q, %q, %v), want the match's runtime and container", rt, container, err)
+				}
+				return
+			}
+			if err == nil || rt != "" || container != "" {
+				t.Fatalf("sandboxLaunchTarget = (%q, %q, %v), want an error and no target", rt, container, err)
+			}
+			if !strings.Contains(err.Error(), tc.reason) {
+				t.Errorf("error = %q, want the store's reason %q", err, tc.reason)
+			}
+		})
+	}
+}
 
 // formatStreamUsageErrors are the invocations `cenci format-stream` refuses with
 // one stderr hint and exit 2 (docs/cli-conventions.md).
