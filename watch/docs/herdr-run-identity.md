@@ -127,8 +127,10 @@ both, so a result nothing filled in claims nothing.
   name, `created_ms` and `pid`, and the recorded terminal process is proven gone. The
   `finished` state alone proves nothing.
 
-A host launch with empty evidence can never prove an exit. An unreadable probe never
-proves anything. The rule is the same for the fleet store (`NewForFleet`).
+A host launch with empty evidence can never prove an exit. For a host launch, the exit
+proof covers only the recorded terminal process, not children that outlive it. An
+unreadable probe never proves anything. The rule is the same for the fleet store
+(`NewForFleet`).
 
 A `reserved` record is `starting` while its launcher is alive. After the launcher
 died it is `exited` only when no terminal of that name exists, and `unknown`
@@ -217,6 +219,14 @@ a worktree. A kept shell at a run's address is not the run, and is not `active`.
 row with no number (an unreadable record, or one that changed while it was
 checked), keeps every worktree as `in-use status unknown`.
 
+A finished terminal still listed in Core no longer holds its worktree. The daemon
+keeps publishing the run's row, and `OwnedInUse` passes each proven exit on as
+evidence: both live-state reads skip an owned row whose terminal name and Core
+address are that record's. A row that is `running` or `need-input`, a row of
+another address or workflow (a newer run), a row with no matching record and a row
+with no address hold as before. A proven exit releases only the run's hold: a
+locked, dirty or unpublished worktree, or one under a babysit supervisor, stays.
+
 - An issue run holds the worktrees of its number, in any repository.
 - A pull request run records no ticket. It holds the tickets babysit state says its
   pull request may close, and every ticketed worktree when no state says.
@@ -227,8 +237,10 @@ checked), keeps every worktree as `in-use status unknown`.
   holds its number until the launch-process probe answers a definite no. An unreadable
   listing is not a no, and neither is a reservation, which records no container.
   `cenci runs ls` shows them.
-- A keep caused by a run names its workflow and number (`LiveState.RunHold`), on the
-  `prune` line and in the daemon log without `-verbose`.
+- A keep caused by a run names its workflow and number (`LiveState.RunHold`, from
+  the store's run or else the listed owned row), on the `prune` line and in the
+  daemon log without `-verbose`, and again only when the holder changes or the hold
+  comes back.
 - A guard that reads live sources before a destructive removal reads the slow sources
   first and the fast ones last. `ReadLiveState` reads the owned runs before the tmux
   pane listing, so the fast snapshot is as fresh as possible when the worktree is

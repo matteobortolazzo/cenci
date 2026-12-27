@@ -1,6 +1,7 @@
 package worktreeclean
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -51,15 +52,25 @@ type LiveState struct {
 	// they could not be read (#1909).
 	OwnedRuns []OwnedRun
 	OwnedErr  error
+	// ExitedRuns holds the runs proven exited. They hold nothing: each only says
+	// that the snapshot's row of its terminal is stale (#2103).
+	ExitedRuns []OwnedRun
+	// rowWorkflows is the workflow of each ticket's first owned snapshot row that
+	// holds, to name a run the store read did not.
+	rowWorkflows map[int]string
 }
 
-// OwnedRun is an owned Herdr run that is not proven exited. Number is the issue
-// number, or the pull request number when PullRequest is set.
+// OwnedRun is an owned Herdr run. Number is the issue number, or the pull request
+// number when PullRequest is set. Terminal and Address are the name and the Core
+// address of its terminal, and Exited says the run is proven ended.
 type OwnedRun struct {
 	Repo        string
 	Workflow    string
 	Number      int
 	PullRequest bool
+	Exited      bool
+	Terminal    string
+	Address     string
 }
 
 // LiveSources are the seams ReadLiveState reads through; a nil field uses the
@@ -71,8 +82,8 @@ type LiveSources struct {
 	ReadSnapshot func() (*watch.StateSnapshot, error)
 	// InSandbox defaults to CENCI_SANDBOX=1 in the environment.
 	InSandbox func() bool
-	// OwnedRuns reads the owned Herdr runs not proven exited. It has no
-	// production default: this leaf package cannot read the run store.
+	// OwnedRuns reads the owned Herdr runs, the ones proven exited flagged so. It
+	// has no production default: this leaf package cannot read the run store.
 	OwnedRuns func(context.Context) ([]OwnedRun, error)
 }
 
@@ -121,7 +132,13 @@ func (ls *LiveState) readOwned(ctx context.Context, read func(context.Context) (
 		return
 	}
 	runs, err := read(ctx)
-	ls.OwnedRuns = runs
+	for _, r := range runs {
+		if r.Exited {
+			ls.ExitedRuns = append(ls.ExitedRuns, r)
+		} else {
+			ls.OwnedRuns = append(ls.OwnedRuns, r)
+		}
+	}
 	if err != nil {
 		ls.OwnedErr = fmt.Errorf("read owned runs: %w", err)
 	}
@@ -175,20 +192,39 @@ func (ls *LiveState) applySnapshot(snap *watch.StateSnapshot) {
 		if n == 0 || (!w.IsOwnedRun() && (w.Status == statusFailed || w.Status == statusEscalated)) {
 			continue
 		}
+		busy := w.Status == detect.StatusRunning.String() || w.Status == detect.StatusNeedInput.String()
+		if !busy && ls.exitedRow(w) {
+			continue
+		}
 		ls.WindowTickets[n] = true
-		if w.Status == detect.StatusRunning.String() || w.Status == detect.StatusNeedInput.String() {
+		if busy {
 			ls.BusyTickets[n] = true
+		}
+		if _, ok := ls.rowWorkflows[n]; !ok && w.IsOwnedRun() {
+			if ls.rowWorkflows == nil {
+				ls.rowWorkflows = map[int]string{}
+			}
+			ls.rowWorkflows[n] = w.Workflow
 		}
 	}
 }
 
+// exitedRow reports whether w is the row of a run proven exited: an owned row on
+// that very terminal, by name and address. A row without an address matches none.
+func (ls *LiveState) exitedRow(w watch.WindowState) bool {
+	return w.IsOwnedRun() && w.HerdrTerminal != "" && slices.ContainsFunc(ls.ExitedRuns, func(r OwnedRun) bool {
+		return r.Address == w.HerdrTerminal && r.Terminal == w.WindowName
+	})
+}
+
 // SnapshotLiveState is the LiveState a daemon snapshot alone yields: no tmux read,
 // no sandbox gate. It holds the same window and busy tickets ReadLiveState takes
-// from a snapshot (synthetic failed/escalated entries excluded, owned runs kept), so the daemon can
-// build guards from its own in-memory state without a git, tmux or socket call.
-// A nil snapshot sets SnapshotErr.
-func SnapshotLiveState(snap *watch.StateSnapshot) LiveState {
-	ls := LiveState{WindowTickets: map[int]bool{}, BusyTickets: map[int]bool{}}
+// from a snapshot (synthetic failed/escalated entries excluded, owned runs kept
+// unless exited proves their terminal's run over), so the daemon can build guards
+// from its own in-memory state without a git, tmux or socket call. A nil snapshot
+// sets SnapshotErr.
+func SnapshotLiveState(snap *watch.StateSnapshot, exited []OwnedRun) LiveState {
+	ls := LiveState{WindowTickets: map[int]bool{}, BusyTickets: map[int]bool{}, ExitedRuns: exited}
 	ls.applySnapshot(snap)
 	return ls
 }
@@ -243,21 +279,41 @@ func InUseGuard(ls LiveState, strict bool) Guard {
 }
 
 // RunHold names the owned run that holds ticket's worktree, to explain an in-use
-// keep, and "" when none does. An answer that cannot be told is "" too:
+// keep, and "" when none does. The run the store read comes first, then an owned
+// snapshot row, both in the same words. An answer that cannot be told is "" too:
 // InUseGuard reports that one as an error. It carries no path or launch ID.
 func (ls LiveState) RunHold(ticket int) string {
 	if ticket <= 0 {
 		return ""
 	}
 	run, held, err := ls.ownedHolder(ticket)
-	if err != nil || !held {
+	if err != nil {
 		return ""
+	}
+	if !held {
+		workflow, listed := ls.rowWorkflows[ticket]
+		if !listed {
+			return ""
+		}
+		run = rowRun(workflow, ticket)
 	}
 	subject := "#"
 	if run.PullRequest {
 		subject = "PR #"
 	}
-	return fmt.Sprintf("%s run on %s%d; see cenci runs ls", run.Workflow, subject, run.Number)
+	return fmt.Sprintf("%s run on %s%d; see cenci runs ls", cmp.Or(run.Workflow, "Herdr"), subject, run.Number)
+}
+
+// rowRun is the run a listed owned row names. The workflow comes off the daemon
+// socket and ends up in logs and on the terminal, so only a known one is repeated.
+func rowRun(workflow string, number int) OwnedRun {
+	switch workflow {
+	case "refine", "implement":
+		return OwnedRun{Workflow: workflow, Number: number}
+	case "ci-repair", "merge-repair", "babysit-review":
+		return OwnedRun{Workflow: workflow, Number: number, PullRequest: true}
+	}
+	return OwnedRun{Number: number}
 }
 
 // ownedHolder is the owned run that may be working on ticket, if any. An issue

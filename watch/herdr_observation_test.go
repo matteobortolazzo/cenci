@@ -1106,22 +1106,22 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitWithin(t, ownedWait, "runs ls to read #42 as exited", func() bool { return f.runState(first) == "exited" })
-		// The proven exit ends the run's hold. The finished terminal Core still
-		// lists keeps its row, and a listed row holds the worktree like a window.
+		// The proven exit ends the run's hold, though Core still lists the ended
+		// terminal and the daemon still publishes its row.
+		if got := f.status(t); !got.is(first, "interrupted", "stopped") {
+			t.Fatalf("the ended run's row before prune: %+v", got.rows(first))
+		}
 		out := f.prune()
-		wantLine(t, out, `kept 42-work: in use`)
-		f.wantKept(t, out, 43)
-		f.hc("rm", first.address)
-		// #43's row shows the view is live: a stale one has no owned row at all.
-		f.await(t, "the removed terminal's row to go", func(s ownedReport) bool {
-			return len(s.rows(first)) == 0 && s.is(second, "waiting for input", "need-input")
-		})
-		out = f.prune()
 		wantLine(t, out, `removed 42-work: stale, .*`)
 		f.wantKept(t, out, 43)
 		if f.exists(".worktrees", "42-work") {
 			t.Error("42-work survived its run's proven exit")
 		}
+		f.hc("rm", first.address)
+		// #43's row shows the view is live: a stale one has no owned row at all.
+		f.await(t, "the removed terminal's row to go", func(s ownedReport) bool {
+			return len(s.rows(first)) == 0 && s.is(second, "waiting for input", "need-input")
+		})
 	})
 
 	step("kept shell", func(t *testing.T) {

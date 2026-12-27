@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,7 +36,8 @@ const worktreeCleanupPassTimeout = 5 * time.Minute
 // most one pass is in flight. Every doubt keeps the worktree: if any in-use source
 // cannot be read (the tmux window list, the owned-run store, or the daemon
 // snapshot for any reason other than the daemon not running), nothing is removed,
-// an owned run not proven exited keeps its ticket's worktree (#1909), and a
+// an owned run not proven exited keeps its ticket's worktree (#1909; the row the
+// daemon still publishes for a proven exit does not, #2103), and a
 // babysit state that cannot be read keeps its ticket's worktree (#1300; the close
 // paths stay fail-open). Every log line starts with "worktree-cleanup:", and none
 // includes a remote URL.
@@ -56,11 +58,14 @@ type worktreeCandidate struct {
 }
 
 // worktreeEvalResult is what the evaluate step hands back to the loop: the
-// worktrees that classified as removable, and why an owned run keeps others (by
-// worktree label).
+// worktrees that classified as removable, why an owned run keeps others (by
+// worktree label), the proven exits the loop re-check judges its rows by, and
+// whether the evaluation ran to its end.
 type worktreeEvalResult struct {
 	removable []worktreeCandidate
 	runHolds  map[string]string
+	exited    []worktreeclean.OwnedRun
+	complete  bool
 }
 
 // worktreeDeps are the seams and loop-built inputs the worker steps run against.
@@ -127,29 +132,35 @@ func (deps worktreeDeps) liveSources() worktreeclean.LiveSources {
 	}
 }
 
-// OwnedInUse reduces the store's owned runs to the ones that still hold a
-// worktree: every run not proven exited. The daemon pass and `cenci worktrees`
-// share it. Any error means the answer is unknown, whatever rows came back, and
-// so does a row with no number: its record could not be read, or changed while it
-// was checked, so it may be any ticket's run.
+// OwnedInUse reduces the store's owned runs to what the guards need: every run
+// not proven exited, which holds a worktree, and each proven exit that names its
+// terminal, flagged, which releases the daemon's row of that terminal (#2103).
+// The daemon pass and `cenci worktrees` share it. Any error means the answer is
+// unknown, whatever rows came back, and so does a row with no number: its record
+// could not be read, or changed while it was checked, so it may be any ticket's
+// run.
 func OwnedInUse(runs []refinerun.OwnedRun, err error) ([]worktreeclean.OwnedRun, error) {
-	var held []worktreeclean.OwnedRun
+	var owned []worktreeclean.OwnedRun
 	for _, run := range runs {
+		exited := run.Verdict == refinerun.VerdictExited
 		switch {
 		case run.Issue == 0:
 			if err == nil {
 				err = errors.New("a run's record could not be read, or changed while it was checked")
 			}
-		case run.Verdict != refinerun.VerdictExited:
-			held = append(held, worktreeclean.OwnedRun{
+		case !exited || (run.Address != "" && run.TerminalName != ""):
+			owned = append(owned, worktreeclean.OwnedRun{
 				Repo:        run.Repository,
 				Workflow:    run.Workflow,
 				Number:      run.Issue,
 				PullRequest: refinerun.Key{Workflow: run.Workflow}.Subject() == refinerun.SubjectPR,
+				Exited:      exited,
+				Terminal:    run.TerminalName,
+				Address:     run.Address,
 			})
 		}
 	}
-	return held, err
+	return owned, err
 }
 
 // options are the classification options for one candidate over live, with strict
@@ -209,6 +220,7 @@ func evaluateWorktreeCleanup(ctx context.Context, deps worktreeDeps) worktreeEva
 		logWorktreeInUseUnknown(err)
 		return res
 	}
+	res.exited = live.ExitedRuns
 
 	seen := make(map[string]bool)
 	for _, dir := range repoDirs {
@@ -233,6 +245,7 @@ func evaluateWorktreeCleanup(ctx context.Context, deps worktreeDeps) worktreeEva
 		seen[repo.MainRoot] = true
 		evaluateWorktreeRepo(ctx, deps, live, identity.Repo, repo, entries, &res)
 	}
+	res.complete = ctx.Err() == nil
 	return res
 }
 
@@ -303,16 +316,24 @@ func evaluateWorktreeRepo(ctx context.Context, deps worktreeDeps, live worktreec
 			continue
 		}
 		logKeptWorktree(deps.verbose, c)
-		if c.Reason != worktreeclean.KeepInUse {
-			continue
-		}
-		if hold := live.RunHold(worktreeclean.TargetOf(c.Entry).Ticket); hold != "" {
-			if res.runHolds == nil {
-				res.runHolds = map[string]string{}
-			}
-			res.runHolds[worktreeLabel(c.Entry)] = hold
+		if c.Reason == worktreeclean.KeepInUse {
+			res.runHolds = noteRunHold(res.runHolds, live, c.Entry)
 		}
 	}
+}
+
+// noteRunHold adds to holds the owned run that keeps e's worktree, when one does,
+// and returns holds, made on first use.
+func noteRunHold(holds map[string]string, live worktreeclean.LiveState, e worktreeclean.Entry) map[string]string {
+	hold := live.RunHold(worktreeclean.TargetOf(e).Ticket)
+	if hold == "" {
+		return holds
+	}
+	if holds == nil {
+		holds = map[string]string{}
+	}
+	holds[worktreeLabel(e)] = hold
+	return holds
 }
 
 // readWorktreeOutcomes reads the GitHub outcome of every ticket the worktrees are
@@ -342,16 +363,18 @@ func readWorktreeOutcomes(ctx context.Context, reader outcomeReader, repo ticket
 // babysit supervisor been armed, since the evaluation. The survivors go to the
 // remove step; with none left the pass ends here.
 func (d *Daemon) applyWorktreeGuards(res worktreeEvalResult) {
-	d.logRunHolds(res.runHolds)
 	if len(res.removable) == 0 {
+		d.logRunHolds(res.runHolds, res.complete)
 		d.finishWorktreeCleanup()
 		return
 	}
 	snap := d.buildSnapshot()
 	deps := d.worktreeSeams(&snap)
-	inUse := worktreeclean.InUseGuard(worktreeclean.SnapshotLiveState(&snap), false)
+	live := worktreeclean.SnapshotLiveState(&snap, res.exited)
+	inUse := worktreeclean.InUseGuard(live, false)
 	babysitGuard := worktreeclean.BabysitGuard(deps.babysit)
 
+	holds := res.runHolds
 	var survivors []worktreeCandidate
 	for _, c := range res.removable {
 		target := worktreeclean.TargetOf(c.class.Entry)
@@ -366,6 +389,7 @@ func (d *Daemon) applyWorktreeGuards(res worktreeEvalResult) {
 		}
 		if blocked {
 			logHeldWorktree(deps.verbose, c, "in use now")
+			holds = noteRunHold(holds, live, c.class.Entry)
 			continue
 		}
 		blocked, err = babysitGuard(context.Background(), target)
@@ -379,6 +403,7 @@ func (d *Daemon) applyWorktreeGuards(res worktreeEvalResult) {
 		}
 		survivors = append(survivors, c)
 	}
+	d.logRunHolds(holds, res.complete)
 	if len(survivors) == 0 {
 		d.finishWorktreeCleanup()
 		return
@@ -393,12 +418,18 @@ func (d *Daemon) applyWorktreeGuards(res worktreeEvalResult) {
 
 // logRunHolds logs, whatever -verbose says, each worktree an owned run keeps, so
 // a run that never resolves cannot hold it silently. A hold is logged again only
-// when it changes or comes back.
-func (d *Daemon) logRunHolds(holds map[string]string) {
+// when it changes or comes back. A pass that did not run to its end only adds to
+// the memory: what it never judged has not stopped holding.
+func (d *Daemon) logRunHolds(holds map[string]string, complete bool) {
 	for label, hold := range holds {
 		if d.worktreeRunHolds[label] != hold {
 			log.Printf("worktree-cleanup: kept %q: in use (%s)", label, hold)
 		}
+	}
+	if !complete && d.worktreeRunHolds != nil {
+		merged := maps.Clone(d.worktreeRunHolds)
+		maps.Copy(merged, holds)
+		holds = merged
 	}
 	d.worktreeRunHolds = holds
 }

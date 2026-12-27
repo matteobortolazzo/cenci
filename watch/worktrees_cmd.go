@@ -60,15 +60,16 @@ func runWorktreesLs(args []string) {
 	os.Exit(worktreesLs(os.Stdout, os.Stderr))
 }
 
-// runWorktreesPrune implements `cenci worktrees prune [--dry-run]`: remove the
-// finished and stale worktrees of the repo, or with --dry-run print exactly what
-// would go.
+// runWorktreesPrune implements `cenci worktrees prune [--dry-run]
+// [--keep-other-environment]`: remove the finished and stale worktrees of the
+// repo, or with --dry-run print exactly what would go.
 func runWorktreesPrune(args []string) {
 	fs := flag.NewFlagSet("worktrees prune", flag.ExitOnError)
 	dryRun := fs.Bool("dry-run", false, "print the removals a pass would make, with reasons and sizes, and change nothing")
+	keepOther := fs.Bool("keep-other-environment", false, "keep every worktree registered in the other environment (host or sandbox), even a finished or stale one")
 	_ = fs.Parse(args)
 	rejectExtra("cenci worktrees prune", fs.Args())
-	os.Exit(worktreesPrune(os.Stdout, os.Stderr, *dryRun))
+	os.Exit(worktreesPrune(os.Stdout, os.Stderr, *dryRun, *keepOther))
 }
 
 // worktreesPass is everything one pass reads before judging the worktrees.
@@ -78,6 +79,9 @@ type worktreesPass struct {
 	cfg      ticketstate.WorktreeCleanup
 	outcomes map[int]ticketstate.OutcomeResult
 	live     worktreeclean.LiveState
+	// keepOther keeps the worktrees registered in the other environment
+	// (prune --keep-other-environment).
+	keepOther bool
 }
 
 // loadWorktreesPass enumerates the worktrees of the repo containing the cwd and
@@ -182,10 +186,11 @@ func babysitBlocks(ticket string) (bool, string, error) {
 // verdict is the real one.
 func (p worktreesPass) options(live worktreeclean.LiveState, strict bool) worktreeclean.Options {
 	return worktreeclean.Options{
-		StaleAfter: p.cfg.StaleAfter,
-		Outcomes:   p.outcomes,
-		InUse:      worktreeclean.InUseGuard(live, strict),
-		Babysit:    worktreeclean.BabysitGuard(babysitBlocks),
+		StaleAfter:     p.cfg.StaleAfter,
+		Outcomes:       p.outcomes,
+		InUse:          worktreeclean.InUseGuard(live, strict),
+		Babysit:        worktreeclean.BabysitGuard(babysitBlocks),
+		KeepTranslated: p.keepOther,
 	}
 }
 
@@ -223,7 +228,7 @@ func worktreesLs(out, errOut io.Writer) int {
 	return 0
 }
 
-func worktreesPrune(out, errOut io.Writer, dryRun bool) int {
+func worktreesPrune(out, errOut io.Writer, dryRun, keepOther bool) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -232,6 +237,7 @@ func worktreesPrune(out, errOut io.Writer, dryRun bool) int {
 		say(errOut, "cenci worktrees prune: %v\n", err)
 		return 1
 	}
+	p.keepOther = keepOther
 	if dryRun {
 		cs := worktreeclean.ClassifyAll(ctx, p.repo, p.entries, p.options(p.live, false))
 		if interrupted(ctx, errOut, "prune") {
@@ -349,10 +355,12 @@ func worktreeName(e worktreeclean.Entry) string {
 }
 
 // sizeText is the worktree's size, or "-" when the facts behind it are not
-// trustworthy (an unmapped entry, a git failure, invalid options).
+// trustworthy or were never read (an unmapped entry, a git failure, invalid
+// options, a worktree kept for the other environment).
 func sizeText(c worktreeclean.Classification) string {
 	switch c.Reason {
-	case worktreeclean.KeepUnmapped, worktreeclean.KeepGitError, worktreeclean.KeepInvalidOptions:
+	case worktreeclean.KeepUnmapped, worktreeclean.KeepGitError, worktreeclean.KeepInvalidOptions,
+		worktreeclean.KeepOtherEnvironment:
 		return "-"
 	}
 	return humanSize(c.Facts.SizeBytes)
@@ -396,6 +404,8 @@ func keepLabel(r worktreeclean.KeepReason) string {
 		return "changed since classified"
 	case worktreeclean.KeepInvalidOptions:
 		return "invalid options"
+	case worktreeclean.KeepOtherEnvironment:
+		return "registered in the other environment (host or sandbox)"
 	default:
 		return string(r)
 	}

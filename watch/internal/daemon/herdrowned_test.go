@@ -52,6 +52,8 @@ type ownedWorld struct {
 	// dead launches have no process left; restarted pids have another start time.
 	dead      map[string]bool
 	restarted map[int]bool
+	// gone terminal processes are positively missing on the host.
+	gone map[int]bool
 	// storeErr fails the listing after it ran, dropRows also empties it.
 	storeErr error
 	dropRows bool
@@ -77,6 +79,7 @@ func newOwnedWorld(t *testing.T) *ownedWorld {
 		t: t, d: newTestDaemon(&tmuxtest.MockClient{}), dir: filepath.Join(t.TempDir(), "refine-runs"),
 		clock: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
 		core:  map[string]herdr.Terminal{}, gets: map[string]int{}, dead: map[string]bool{}, restarted: map[int]bool{},
+		gone: map[int]bool{},
 		view: herdr.Observation{
 			Endpoint: ownedCore, Epoch: 1, Updated: time.Now().UTC(),
 			Machines:  map[string]herdr.Machine{"": {ID: "secret-host", State: "connected"}, "box": {Name: "box", ID: "secret-peer", State: "connected"}},
@@ -99,6 +102,11 @@ func newOwnedWorld(t *testing.T) *ownedWorld {
 			return term, herdr.Present
 		},
 		HostProcess: func(pid int) refinerun.HostState {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.gone[pid] {
+				return refinerun.HostState{Gone: true}
+			}
 			return refinerun.HostState{Start: ownedStart(pid), Instance: ctlInstance}
 		},
 		LaunchProcesses: func(_ context.Context, _, _, id string) ([]sandbox.ProcTarget, error) {
@@ -137,9 +145,15 @@ func ownedStart(pid int) string { return fmt.Sprintf("%d@%s", pid, ctlBootID) }
 // The returned func confirms the placement, as `cenci run` does after the spawn.
 func (w *ownedWorld) reserve(n int, workflow string) (ownedLaunch, func()) {
 	w.t.Helper()
+	return w.reserveAt(n, workflow, fmt.Sprintf("t%d", n), 5000+n, 0xd1d1d1d1d1d1+n)
+}
+
+// reserveAt is reserve at a given terminal, for a second run of the same number.
+func (w *ownedWorld) reserveAt(n int, workflow, address string, pid, launch int) (ownedLaunch, func()) {
+	w.t.Helper()
 	l := ownedLaunch{
-		key: refinerun.Key{Repo: ownedRepo, Issue: n, Workflow: workflow}, address: fmt.Sprintf("t%d", n),
-		launchID: fmt.Sprintf("%032x", 0xd1d1d1d1d1d1+n), pid: 5000 + n,
+		key: refinerun.Key{Repo: ownedRepo, Issue: n, Workflow: workflow}, address: address,
+		launchID: fmt.Sprintf("%032x", launch), pid: pid,
 	}
 	name := l.key.TerminalName()
 	res, err := w.store.Reserve(w.t.Context(), l.key, refinerun.Launch{

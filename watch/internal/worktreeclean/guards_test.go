@@ -638,7 +638,7 @@ func TestSnapshotLiveState_HoldsTheWindowAndBusyTicketsOfASnapshot(t *testing.T)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ls := SnapshotLiveState(&watch.StateSnapshot{Windows: tt.windows})
+			ls := SnapshotLiveState(&watch.StateSnapshot{Windows: tt.windows}, nil)
 
 			if got := trueKeys(ls.WindowTickets); !reflect.DeepEqual(got, orEmpty(tt.wantWindows)) {
 				t.Errorf("WindowTickets = %v, want %v", got, tt.wantWindows)
@@ -659,8 +659,8 @@ func TestSnapshotLiveState_HoldsTheWindowAndBusyTicketsOfASnapshot(t *testing.T)
 // A nil snapshot is "could not read": SnapshotErr is set rather than an empty,
 // confident answer.
 func TestSnapshotLiveState_NilSnapshotIsAnError(t *testing.T) {
-	if ls := SnapshotLiveState(nil); ls.SnapshotErr == nil {
-		t.Error("SnapshotLiveState(nil).SnapshotErr = nil, want an error")
+	if ls := SnapshotLiveState(nil, nil); ls.SnapshotErr == nil {
+		t.Error("SnapshotLiveState(nil, nil).SnapshotErr = nil, want an error")
 	}
 }
 
@@ -672,7 +672,7 @@ func TestSnapshotLiveState_AgreesWithReadLiveState(t *testing.T) {
 		busy(42, "running"), busy(43, "done"), busy(44, "failed"), busy(45, "escalated"), {WindowName: "scratch", Status: "idle"},
 	}}
 
-	got := SnapshotLiveState(snap)
+	got := SnapshotLiveState(snap, nil)
 	want := ReadLiveState(context.Background(), LiveSources{
 		ListPanes:    (&tmuxtest.LivePaneLister{}).ListLivePanes,
 		ReadSnapshot: func() (*watch.StateSnapshot, error) { return snap, nil },
@@ -690,7 +690,7 @@ func TestSnapshotLiveState_AgreesWithReadLiveState(t *testing.T) {
 // A guard built from SnapshotLiveState blocks the worktree TargetOf names, with
 // no git involved: this is the check the daemon runs on its event loop.
 func TestSnapshotLiveState_GuardBlocksTheWorktreeOfALiveWindow(t *testing.T) {
-	ls := SnapshotLiveState(&watch.StateSnapshot{Windows: []watch.WindowState{busy(42, "idle")}})
+	ls := SnapshotLiveState(&watch.StateSnapshot{Windows: []watch.WindowState{busy(42, "idle")}}, nil)
 	guard := InUseGuard(ls, false)
 	live := Entry{Name: "42-feature", LocalPath: "/r/.worktrees/42-feature"}
 	other := Entry{Name: "43-feature", LocalPath: "/r/.worktrees/43-feature"}
@@ -700,6 +700,108 @@ func TestSnapshotLiveState_GuardBlocksTheWorktreeOfALiveWindow(t *testing.T) {
 	}
 	if blocked, err := guard(context.Background(), TargetOf(other)); err != nil || blocked {
 		t.Errorf("guard(other ticket's worktree) = %v, %v; want not blocked", blocked, err)
+	}
+}
+
+// The daemon keeps publishing the row of an ended run. Only a proven exit of that
+// same terminal stops the row holding, through both reads of the live state
+// (#2103). Held cases assert WindowTickets, so the row itself is what holds.
+func TestLiveState_ARowStopsHoldingOnlyOnAProvenExitOfItsTerminal(t *testing.T) {
+	const name, address = "42-refine-0badcafe", "t1a"
+	exited := OwnedRun{Repo: "o/r", Workflow: "refine", Number: 42, Terminal: name, Address: address, Exited: true}
+	unknown := exited
+	unknown.Exited = false
+	row := func(name, address, workflow, status string) watch.WindowState {
+		return watch.WindowState{WindowName: name, HerdrTerminal: address, Workflow: workflow, Status: status, Owned: watch.OwnedHerdr}
+	}
+	same := func(status string) watch.WindowState { return row(name, address, "refine", status) }
+	const why = "refine run on #42; see cenci runs ls"
+
+	tests := []struct {
+		name string
+		runs []OwnedRun
+		row  watch.WindowState
+		held bool
+		busy bool
+		hold string // RunHold through the snapshot read, "" for a released row
+	}{
+		{name: "a proven exit of a done row", runs: []OwnedRun{exited}, row: same("done")},
+		{name: "a proven exit of a stopped row", runs: []OwnedRun{exited}, row: same("stopped")},
+		{name: "a proven exit of a failed row", runs: []OwnedRun{exited}, row: same("failed")},
+		{name: "a proven exit of an escalated row", runs: []OwnedRun{exited}, row: same("escalated")},
+		{name: "a proven exit of an unknown-status row", runs: []OwnedRun{exited}, row: same("unknown")},
+		{name: "an unknown run", runs: []OwnedRun{unknown}, row: same("done"), held: true, hold: why},
+		{name: "a newer run of the ticket at another address", runs: []OwnedRun{exited},
+			row: row(name, "t2b", "refine", "done"), held: true, hold: why},
+		{name: "a newer run of the ticket under another workflow", runs: []OwnedRun{exited},
+			row:  row("42-implement-0badcafe", address, "implement", "done"),
+			held: true, hold: "implement run on #42; see cenci runs ls"},
+		{name: "a row with no matching record", row: same("done"), held: true, hold: why},
+		{name: "a row with no address",
+			runs: []OwnedRun{{Repo: "o/r", Workflow: "refine", Number: 42, Terminal: name, Exited: true}},
+			row:  row(name, "", "refine", "done"), held: true, hold: why},
+		{name: "a matching row that is still running", runs: []OwnedRun{exited}, row: same("running"), held: true, busy: true, hold: why},
+		{name: "a matching row that still needs input", runs: []OwnedRun{exited}, row: same("need-input"), held: true, busy: true, hold: why},
+		{name: "a matching window that is not an owned run", runs: []OwnedRun{exited},
+			row: watch.WindowState{WindowName: name, HerdrTerminal: address, Status: "done"}, held: true},
+		{name: "a row of a pull request run", row: row("42-ci-repair-0badcafe", address, "ci-repair", "done"),
+			held: true, hold: "ci-repair run on PR #42; see cenci runs ls"},
+		{name: "a row with no workflow", row: row(name, address, "", "done"), held: true, hold: "Herdr run on #42; see cenci runs ls"},
+	}
+	for _, tt := range tests {
+		snap := &watch.StateSnapshot{Windows: []watch.WindowState{tt.row}}
+		var evidence []OwnedRun
+		for _, r := range tt.runs {
+			if r.Exited {
+				evidence = append(evidence, r)
+			}
+		}
+		reads := map[string]func() LiveState{
+			"ReadLiveState": func() LiveState {
+				return ReadLiveState(context.Background(), LiveSources{
+					ListPanes:    (&tmuxtest.LivePaneLister{}).ListLivePanes,
+					ReadSnapshot: func() (*watch.StateSnapshot, error) { return snap, nil },
+					InSandbox:    func() bool { return false },
+					OwnedRuns:    func(context.Context) ([]OwnedRun, error) { return tt.runs, nil },
+				})
+			},
+			"SnapshotLiveState": func() LiveState { return SnapshotLiveState(snap, evidence) },
+		}
+		for readName, read := range reads {
+			t.Run(tt.name+"/"+readName, func(t *testing.T) {
+				ls := read()
+
+				if ls.WindowTickets[42] != tt.held || ls.BusyTickets[42] != tt.busy {
+					t.Errorf("WindowTickets[42] = %v, BusyTickets[42] = %v; want %v, %v",
+						ls.WindowTickets[42], ls.BusyTickets[42], tt.held, tt.busy)
+				}
+				// The unknown run holds by itself too, through the store read.
+				blocked, err := InUseGuard(ls, true)(context.Background(), Target{Ticket: 42, Name: "42-work", LocalPath: "/r/.worktrees/42-work"})
+				if err != nil || blocked != tt.held {
+					t.Errorf("guard = %v, %v; want blocked = %v", blocked, err, tt.held)
+				}
+				if got := ls.RunHold(42); got != tt.hold {
+					t.Errorf("RunHold(42) = %q, want %q", got, tt.hold)
+				}
+			})
+		}
+	}
+}
+
+// Exit evidence is kept apart from the runs that hold, so it never holds a
+// worktree by number.
+func TestReadLiveState_SplitsExitedRunsFromTheRunsThatHold(t *testing.T) {
+	noSandbox(t)
+	ls := ReadLiveState(context.Background(), LiveSources{
+		ListPanes:    (&tmuxtest.LivePaneLister{}).ListLivePanes,
+		ReadSnapshot: func() (*watch.StateSnapshot, error) { return &watch.StateSnapshot{}, nil },
+		OwnedRuns: func(context.Context) ([]OwnedRun, error) {
+			return []OwnedRun{{Number: 42, Exited: true}, {Number: 43}}, nil
+		},
+	})
+
+	if len(ls.OwnedRuns) != 1 || ls.OwnedRuns[0].Number != 43 || len(ls.ExitedRuns) != 1 || ls.ExitedRuns[0].Number != 42 {
+		t.Errorf("OwnedRuns = %+v, ExitedRuns = %+v; want 43 held and 42 exited", ls.OwnedRuns, ls.ExitedRuns)
 	}
 }
 

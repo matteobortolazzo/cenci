@@ -166,7 +166,8 @@ Commands:
   pipeline                           drive the implement pipeline's stage state machine (prepare|plan|await-input|execute|review|finalize) plus mechanics verbs (label|worktree|worktree-cleanup|artifact|plan-check|followup)
   sandbox                            manage the sandbox container (build|build-base|prune|update-agent|update-plugins|reseed-creds|reap-orphans|ls|stop)
   worktrees ls                       list this repo's .worktrees/* worktrees with verdict, reason and size, changing nothing
-  worktrees prune [--dry-run]        remove this repo's finished and stale worktrees, or with --dry-run print what would go
+  worktrees prune [--dry-run] [--keep-other-environment]
+                                     remove this repo's finished and stale worktrees, or with --dry-run print what would go; --keep-other-environment keeps those registered in the other environment (host or sandbox)
   runs ls [--json]                   list the refine runs this host tracks with state, reason and handle, changing nothing
   runs inspect <handle> [--json]     show one tracked run's record fields and attach hint
   runs probe <handle> [--json]       re-check one tracked run: active, starting, exited or unknown (exit 1 when unknown)

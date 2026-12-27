@@ -239,7 +239,8 @@ the previous one. Invalid `cenci` labels leave the run's row unchanged.
 Owned rows take no worker slot, so their effect on dispatch is the need-input
 pause. Worktree holds come from the launch records, which are read directly, so
 they outlast anything the daemon stops showing. A row the daemon still lists
-also holds its ticket's worktree.
+also holds its ticket's worktree, unless the run of that same terminal is proven
+exited ([After a proven exit](#degraded-cases-and-recovery)).
 
 | Case | What you see | Need-input pause | Worktrees | Recovery |
 |---|---|---|---|---|
@@ -251,7 +252,7 @@ also holds its ticket's worktree.
 | `removed` (no terminal at the address) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
 | Missed event (a sequence gap) | the old status until the gap shows; then the view goes stale and rows are gone until the new subscription is verified | the lost change is not counted, and other waiting runs stop counting, until then | kept | automatic: a later event or Core's heartbeat (about 15 seconds on a quiet stream) exposes the gap |
 | No report and no hook hint | no owned row until the next epoch, then `unknown`. `herdr` lists the terminal only if Core names a client for it | not counted | kept | the next epoch, at most five minutes later |
-| Terminal lost, process survives (for example `herdr-core kill`) | a working or waiting run shows `interrupted` (`stopped`); `cenci runs ls` says `unknown` | not counted | kept, `in use (... run on #N; see cenci runs ls)` | end the process (`cenci runs ls` says `exited`), then `herdr-core rm <address>` |
+| Terminal lost, process survives (for example `herdr-core kill`) | a working or waiting run shows `interrupted` (`stopped`); `cenci runs ls` says `unknown` | not counted | kept, `in use (... run on #N; see cenci runs ls)` | end the process (`cenci runs ls` says `exited`), which releases the worktree; `herdr-core rm <address>` only removes the listed terminal |
 
 A `missed` notification is different from a sequence gap: it replaces the
 snapshot in place. The real-Core test recovered a dropped event in about one
@@ -259,9 +260,12 @@ second, because a later event exposed the gap. The heartbeat wait comes from
 the code and was not observed.
 
 **After a proven exit.** A finished terminal that Core still lists keeps the
-daemon's row, so with the daemon running `cenci worktrees prune` still keeps
-the worktree, now as plain `in use` with no run named. This is intended: a listed row holds the worktree
-like a window does. `herdr-core rm <address>` releases it.
+daemon's row, so status still shows how the run ended, but it no longer holds
+its worktree. The row stops holding once the store proves that same terminal's
+run exited (the record's address and terminal name), so the daemon pass and
+`cenci worktrees prune` can reclaim the worktree without `herdr-core rm`. A row
+that is still `running` or `need-input`, or that no exited record matches,
+holds as before (see [the reclaim rule](herdr-run-identity.md)).
 
 Two limits:
 

@@ -100,7 +100,7 @@ func TestHerdrBroadcast(t *testing.T) {
 		t.Fatalf("unowned Core terminals changed operational state: %+v", snap)
 	}
 	killer := &fakeKiller{}
-	if state := worktreeclean.SnapshotLiveState(snap); len(state.BusyTickets) != 0 || len(state.WindowTickets) != 0 || state.SnapshotErr != nil {
+	if state := worktreeclean.SnapshotLiveState(snap, nil); len(state.BusyTickets) != 0 || len(state.WindowTickets) != 0 || state.SnapshotErr != nil {
 		t.Fatalf("remote work changed the prune guard: %+v", state)
 	}
 	for _, force := range []bool{false, true} {
