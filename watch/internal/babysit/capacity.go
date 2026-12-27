@@ -33,6 +33,8 @@ type ledgerHandle interface {
 	// refused before `cenci run`. It is not on capacity.Admission: only this
 	// launcher family adopts entries.
 	Restore(p capacity.Permit) error
+	// MarkLaunch is the launch mark a Core repair writes before it spawns.
+	MarkLaunch(p capacity.Permit) error
 }
 
 // The seams below are package variables, like command/execGh/tmuxPaneInventory,
@@ -47,8 +49,9 @@ var (
 	orphanCountFn = defaultOrphanCount
 	// cleanupInventoryFn reads one tmux socket's window inventory.
 	cleanupInventoryFn = tmux.ListCleanupInventory
-	// coreInventoryFn reads the run evidence of the ledger's Herdr Core entries.
-	coreInventoryFn = refinerun.ReadCapacityInventory
+	// coreInventoryFn reads the run evidence of the ledger's Herdr Core entries
+	// through the Core at socket (empty: the ambient one).
+	coreInventoryFn = refinerun.ReadCapacityInventoryAt
 	// limitsPath resolves the fleet config.json the limits are read from. It is
 	// its own seam, not fleetConfigPath: that one disables automerge when "".
 	limitsPath = defaultFleetConfigPath
@@ -155,6 +158,12 @@ const (
 	// missing (#1738). The hold is the tick's automerge decision, so tick returns
 	// without running the rest of the tick, which would overwrite it.
 	repairHeld
+	// repairBlocked: `cenci run` found another run holding the PR (#2046), so no
+	// other writer and no branch update starts on this tick.
+	repairBlocked
+	// repairCapped: the merge-repair budget is used up, whether or not the notice
+	// could be sent.
+	repairCapped
 )
 
 // chargedKind maps a launch workflow to the ledger kind it is charged as. Only
@@ -199,11 +208,13 @@ func unreadableLedger(ledger ledgerHandle, err error) string {
 // failed, or dropped a row, is incomplete: it proves nothing and its entries are
 // kept. The notes say which socket could not be read and why. The ledger's Herdr
 // Core entries are judged by their run evidence, under capacity.CoreSocket,
-// stamped with the time before the Peek that returned them.
-func readCapacityInventory(ledger ledgerHandle, own string, withOwn bool) (capacity.Inventory, []string) {
+// stamped with the time before the Peek that returned them, and read through the
+// endpoint recorded at arm time. A Core-armed supervisor with none reads no
+// evidence, so it never asks the ambient Core and every Core entry is kept.
+func readCapacityInventory(ledger ledgerHandle, s *State) (capacity.Inventory, []string) {
 	var sockets []string
-	if withOwn {
-		sockets = append(sockets, own)
+	if s.LaunchSession != "" {
+		sockets = append(sockets, s.LaunchSocket)
 	}
 	inv := capacity.Inventory{}
 	var notes []string
@@ -222,8 +233,8 @@ func readCapacityInventory(ledger ledgerHandle, own string, withOwn bool) (capac
 		}
 		entries = snap.Entries
 	}
-	if slices.ContainsFunc(entries, capacity.Entry.Core) {
-		si, err := coreInventoryFn(entries)
+	if slices.ContainsFunc(entries, capacity.Entry.Core) && (!coreArmed(s) || s.LaunchEndpoint != "") {
+		si, err := coreInventoryFn(s.LaunchEndpoint, entries)
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("capacity: the Core run evidence is unreadable (%v); reservations it cannot judge are kept", err))
 		}
@@ -264,37 +275,38 @@ func readCapacityInventory(ledger ledgerHandle, own string, withOwn bool) (capac
 // reported and changes nothing: an unreadable ledger keeps every entry, and the
 // tick goes on.
 //
-// It also answers whether the ledger still holds a repair entry of this PR after
-// the release (held), and whether the ledger could say (known): the quiet-tick
-// source of State.RepairWorkerLive, which costs no read beyond the ones above.
-func reconcileCapacity(s *State) (held, known bool) {
+// It also returns the repair entries of this PR the ledger still holds after the
+// release (held), and whether the ledger could say (known): the liveness of a
+// Core target's workers, and the quiet-tick source of State.RepairWorkerLive,
+// which costs no read beyond the ones above.
+func reconcileCapacity(s *State) (held []capacity.Entry, known bool) {
 	ledger := capacityLedgerFn()
 	snap, err := ledger.Peek()
 	if err != nil {
 		fmt.Printf("PR #%s: %s\n", s.PR, unreadableLedger(ledger, err))
-		return false, false
+		return nil, false
 	}
 	if len(snap.Entries) == 0 {
-		return false, true
+		return nil, true
 	}
-	inv, notes := readCapacityInventory(ledger, s.LaunchSocket, s.LaunchSession != "")
+	inv, notes := readCapacityInventory(ledger, s)
 	for _, note := range notes {
 		fmt.Printf("PR #%s: %s\n", s.PR, note)
 	}
 	released, err := ledger.Reconcile(inv)
 	if err != nil {
 		fmt.Printf("PR #%s: %s\n", s.PR, unreadableLedger(ledger, err))
-		return false, false
+		return nil, false
 	}
 	released = append(released, settleOwnReservations(s, ledger, snap.Entries, released, inv)...)
 	ticket, _ := strconv.Atoi(s.PR)
 	for _, e := range snap.Entries {
 		freed := slices.ContainsFunc(released, func(r capacity.Entry) bool { return r.HolderID == e.HolderID })
 		if !freed && e.Kind.Repair() && e.Repo == s.Repo && e.Ticket == ticket {
-			return true, true
+			held = append(held, e)
 		}
 	}
-	return false, true
+	return held, true
 }
 
 // settleOwnReservations is the self-heal for a reservation this supervisor could
@@ -374,15 +386,51 @@ func launchIdentity(s *State) (socket, dir string, err error) {
 	case !tmux.ValidSocket(socket):
 		socket = ""
 	}
+	if dir, err = launchDirectory(s); err != nil {
+		return "", "", err
+	}
+	return socket, dir, nil
+}
+
+// launchDirectory is the directory `cenci run` will start a worker in: the
+// recorded one made absolute, else the working directory.
+func launchDirectory(s *State) (dir string, err error) {
 	if dir = strings.TrimSpace(s.LaunchDir); dir != "" {
 		dir, err = filepath.Abs(dir)
 	} else {
 		dir, err = os.Getwd()
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("resolving the launch directory: %w", err)
+		return "", fmt.Errorf("resolving the launch directory: %w", err)
 	}
-	return socket, dir, nil
+	return dir, nil
+}
+
+// workerIdentity fills req with where the repair worker will be found. A tmux one
+// is the window `cenci run` names, which this supervisor may adopt from a killed
+// predecessor. A Core one (#2046) is its repository-scoped terminal name and a
+// launch ID minted here, which `cenci run --reservation` launches under; it is
+// never adopted, and a repair takes no daily quota unit.
+func workerIdentity(s *State, req *capacity.Request) error {
+	if !coreArmed(s) {
+		socket, dir, err := launchIdentity(s)
+		if err != nil {
+			return err
+		}
+		req.Socket, req.Dir, req.Window, req.Adopt = socket, dir, repairWindow(s, string(req.Kind)), true
+		return nil
+	}
+	dir, err := launchDirectory(s)
+	if err != nil {
+		return err
+	}
+	id, err := sandbox.NewLaunchID()
+	if err != nil {
+		return fmt.Errorf("generating the launch ID: %w", err)
+	}
+	req.Socket, req.Dir, req.LaunchID = capacity.CoreSocket, dir, id
+	req.Window = refinerun.Key{Repo: s.Repo, Issue: req.Ticket, Workflow: string(req.Kind)}.TerminalName()
+	return nil
 }
 
 // admitRepair is the babysit admission, run immediately before a merge-repair,
@@ -394,8 +442,9 @@ func launchIdentity(s *State) (socket, dir string, err error) {
 // w is this PR's worker liveness, read by the tick just before: a live writer of
 // this PR is refused here too, so the writer check and the capacity check cannot
 // disagree. The ledger then checks, under its one lock, that no other worker holds
-// this PR or this branch, the repo cap and the machine cap, and an admission also
-// adopts this supervisor's own entry left by a killed predecessor.
+// this PR or this branch, the repo cap and the machine cap, and a tmux admission
+// also adopts this supervisor's own entry left by a killed predecessor
+// (workerIdentity).
 func admitRepair(s *State, pr prView, kind capacity.Kind, w workerLiveness) (*capacity.Permit, string) {
 	if w.any() {
 		return nil, capacity.ReasonBranchWriter
@@ -404,8 +453,8 @@ func admitRepair(s *State, pr prView, kind capacity.Kind, w workerLiveness) (*ca
 	if err != nil || ticket <= 0 {
 		return nil, "capacity request invalid: the PR number is not a positive integer"
 	}
-	socket, dir, err := launchIdentity(s)
-	if err != nil {
+	req := capacity.Request{Kind: kind, Repo: s.Repo, Ticket: ticket, Branch: pr.HeadRefName}
+	if err := workerIdentity(s, &req); err != nil {
 		return nil, "capacity launch target unresolved: " + err.Error()
 	}
 	limits, err := capacity.LoadLimits(limitsPath())
@@ -423,17 +472,13 @@ func admitRepair(s *State, pr prView, kind capacity.Kind, w workerLiveness) (*ca
 		return nil, "capacity observation unavailable: orphaned container sessions"
 	}
 	ledger := capacityLedgerFn()
-	inv, notes := readCapacityInventory(ledger, s.LaunchSocket, s.LaunchSession != "")
+	inv, notes := readCapacityInventory(ledger, s)
 	for _, note := range notes {
 		fmt.Printf("PR #%s: %s\n", s.PR, note)
 	}
-	decision, err := ledger.Admit(capacity.Request{
-		Kind: kind, Repo: s.Repo, Ticket: ticket, Branch: pr.HeadRefName,
-		Socket: socket, Window: repairWindow(s, string(kind)), Dir: dir,
-		Adopt:  true,
-		Limits: limits,
-		Obs:    capacity.Observation{Sessions: sessions, Orphans: orphans, Inventory: inv},
-	})
+	req.Limits = limits
+	req.Obs = capacity.Observation{Sessions: sessions, Orphans: orphans, Inventory: inv}
+	decision, err := ledger.Admit(req)
 	switch {
 	case errors.Is(err, capacity.ErrInvalidRequest):
 		return nil, "capacity request invalid: " + err.Error()
@@ -525,29 +570,41 @@ func reservedWhileRunning(err error) string {
 	return staysReserved + "the failure is permanent, so no tick retries it: see the capacity ledger unreadable line and the manual recovery in watch/README.md, otherwise " + afterExit
 }
 
-// settlePermit applies the outcome rule once launch() is done with a permit. A
-// launch that failed before `cenci run` ran created nothing, so a fresh
-// reservation's slot is released. An adopted permit is not fresh: its entry is a
-// dead predecessor's, possibly confirmed with a live worker, so it is restored to
-// its pre-adoption state and never deleted; only the ordinary release rules free
-// it later. Once `cenci run` has run, whatever its exit status, a window may exist
-// (exit 3 means it does), so the reservation is confirmed to the deterministic
-// window name and only a later complete inventory that shows no such window
-// releases it. A Release, Restore or Confirm that fails transiently is retried
-// once; one that still fails leaves the entry reserved under this supervisor,
-// which the next tick's self-heal (settleOwnReservations) settles.
+// launchEnd is what a launch left behind, as far as the launcher knows.
+type launchEnd int
+
+const (
+	// launchNotRun: nothing was launched, so the reservation is given back.
+	launchNotRun launchEnd = iota
+	// launchEvidenceDecides: `cenci run` ran, and only the run evidence of a Core
+	// entry says whether a worker started. A tmux entry is confirmed.
+	launchEvidenceDecides
+	// launchMayHaveStarted: a worker started or may have, so the slot is confirmed
+	// without a read.
+	launchMayHaveStarted
+)
+
+// settlePermit applies the outcome rule once launch() is done with a permit, and
+// reports whether the slot stays with a worker. A launch that ran nothing
+// releases a fresh reservation's slot. An adopted permit is not fresh: its entry
+// is a dead predecessor's, possibly confirmed with a live worker, so it is
+// restored to its pre-adoption state and never deleted; only the ordinary release
+// rules free it later. Once `cenci run` has run on tmux, whatever its exit
+// status, a window may exist (exit 3 means it does), so the reservation is
+// confirmed to the deterministic window name and only a later complete inventory
+// that shows no such window releases it. A Release, Restore or Confirm that fails
+// transiently is retried once; one that still fails leaves the entry reserved
+// under this supervisor, which the next tick's self-heal (settleOwnReservations)
+// settles.
 //
-// A Herdr Core entry follows settleCorePermit once `cenci run` has run. runErr
-// is the error `cenci run` ended with (nil for exit status 0, and unread when it
-// did not run): an error with no exit status never releases a Core slot. A
-// ledger that cannot be read then leaves the entry reserved, since it may be a
-// Core one.
-func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool, runErr error) {
+// A Herdr Core entry follows settleCorePermit once `cenci run` has run. A ledger
+// that cannot be read then leaves the entry reserved, since it may be a Core one.
+func settlePermit(s *State, workflow string, permit *capacity.Permit, end launchEnd) (kept bool) {
 	if permit == nil {
-		return
+		return false
 	}
 	ledger := capacityLedgerFn()
-	if !ran {
+	if end == launchNotRun {
 		verb, op := "released", func() error { return ledger.Release(*permit) }
 		if permit.Adopted {
 			verb, op = "restored", func() error { return ledger.Restore(*permit) }
@@ -559,16 +616,15 @@ func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool, 
 		case err != nil:
 			fmt.Printf("PR #%s: the %s capacity reservation could not be %s (%v); %s\n", s.PR, workflow, verb, err, reservedWhileRunning(err))
 		}
-		return
+		return false
 	}
 	e, ok, err := heldCoreEntry(ledger, permit.HolderID)
 	if err != nil {
 		fmt.Printf("PR #%s: %s; %s\n", s.PR, unreadableLedger(ledger, err), reservedWhileRunning(err))
-		return
+		return true
 	}
 	if ok {
-		settleCorePermit(s, workflow, ledger, *permit, e, endedWithExitStatus(runErr))
-		return
+		return settleCorePermit(s, workflow, ledger, *permit, e, end == launchEvidenceDecides)
 	}
 	// The same socket and directory the admission recorded and `cenci run` used. A
 	// failure to resolve them leaves the reservation as the admission stored it
@@ -587,6 +643,7 @@ func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool, 
 	case err != nil:
 		fmt.Printf("PR #%s: the %s capacity reservation could not be confirmed (%v); %s\n", s.PR, workflow, err, reservedWhileRunning(err))
 	}
+	return true
 }
 
 // heldCoreEntry is the Herdr Core entry holder holds. An unreadable ledger is an
@@ -611,13 +668,14 @@ func endedWithExitStatus(err error) bool {
 	return errors.As(err, &exit) && exit.ExitCode() >= 0
 }
 
-// settleCorePermit releases the slot of a `cenci run` that ended with an exit
-// status and left no evidence of a run or terminal. Every other outcome, a run
-// that already reads exited included, confirms it to the entry's terminal, and a
-// later complete read of the run evidence frees it.
-func settleCorePermit(s *State, workflow string, ledger ledgerHandle, permit capacity.Permit, e capacity.Entry, exited bool) {
-	if exited {
-		si, err := coreInventoryFn([]capacity.Entry{e})
+// settleCorePermit releases the slot of a launch the run evidence decides
+// (byEvidence) when a complete read shows no run or terminal of it. Every other
+// outcome, a run that already reads exited included, confirms it to the entry's
+// terminal, and a later complete read of the run evidence frees it. It reports
+// whether the slot stays with a worker.
+func settleCorePermit(s *State, workflow string, ledger ledgerHandle, permit capacity.Permit, e capacity.Entry, byEvidence bool) (kept bool) {
+	if byEvidence {
+		si, err := coreInventoryFn(s.LaunchEndpoint, []capacity.Entry{e})
 		if err != nil {
 			fmt.Printf("PR #%s: capacity: the Core run evidence is unreadable (%v)\n", s.PR, err)
 		}
@@ -626,7 +684,7 @@ func settleCorePermit(s *State, workflow string, ledger ledgerHandle, permit cap
 			if err := settleOnce(func() error { return ledger.Release(permit) }); err != nil {
 				fmt.Printf("PR #%s: the %s capacity reservation could not be released (%v); %s\n", s.PR, workflow, err, reservedWhileRunning(err))
 			}
-			return
+			return false
 		}
 	}
 	err := settleOnce(func() error { return ledger.Confirm(permit, e.Confirmation()) })
@@ -636,6 +694,7 @@ func settleCorePermit(s *State, workflow string, ledger ledgerHandle, permit cap
 	case err != nil:
 		fmt.Printf("PR #%s: the %s capacity reservation could not be confirmed (%v); %s\n", s.PR, workflow, err, reservedWhileRunning(err))
 	}
+	return true
 }
 
 // missingReservation is the line for a reservation that is no longer in the ledger
@@ -645,17 +704,18 @@ func missingReservation(workflow string) string {
 }
 
 // repairWorkerLive is State.RepairWorkerLive for one tick. A tick that probed the
-// panes (observed) decides from what it saw. A quiet tick reads no inventory
-// (#1457) and adds no tmux read for this: the ledger, after the tick's own release
-// of the entries a complete inventory proves gone, says whether a repair of this
-// PR is still held (heldInLedger), and when it cannot be read (ledgerKnown false)
-// nothing proved the worker gone, so the previous verdict stands.
+// panes, or read a Core target's ledger entries (observed), decides from what it
+// saw. A quiet tmux tick reads no inventory (#1457) and adds no tmux read for
+// this: the ledger, after the tick's own release of the entries a complete
+// inventory proves gone, says whether a repair of this PR is still held
+// (heldInLedger), and when it cannot be read (ledgerKnown false, or an unknown
+// observation) nothing proved the worker gone, so the previous verdict stands.
 func repairWorkerLive(prev, launched bool, observed *workerLiveness, heldInLedger, ledgerKnown bool) bool {
 	switch {
 	case launched:
 		return true
-	case observed != nil:
-		return observed.ciLive || observed.mergeLive || observed.reviewLive
+	case observed != nil && !observed.unknown:
+		return observed.ciLive || observed.mergeLive || observed.reviewLive || len(observed.held) > 0
 	case ledgerKnown:
 		return heldInLedger
 	}

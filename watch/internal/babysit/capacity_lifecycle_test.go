@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -811,7 +810,7 @@ func TestSettlePermit_AnAdoptedEntryRemovedBeforeTheRestoreIsReportedMissing(t *
 	s := settleState(false)
 
 	restore := captureStdout(t)
-	settlePermit(&s, "ci-repair", &d.Permit, false, nil)
+	settlePermit(&s, "ci-repair", &d.Permit, launchNotRun)
 	out := restore()
 
 	if !strings.Contains(out, "capacity reservation is missing from the ledger") {
@@ -846,7 +845,7 @@ func TestSettlePermit_AFailedRestoreIsReportedAndLeavesTheEntryReserved(t *testi
 	s := settleState(false)
 
 	restore := captureStdout(t)
-	settlePermit(&s, "ci-repair", &d.Permit, false, nil)
+	settlePermit(&s, "ci-repair", &d.Permit, launchNotRun)
 	out := restore()
 
 	if !strings.Contains(out, "capacity reservation could not be restored") || !strings.Contains(out, "stays reserved while this supervisor runs") {
@@ -1898,7 +1897,7 @@ func TestReadCapacityInventory_ReportsALedgerThatCouldNotBePeeked(t *testing.T) 
 	newCapHarness(t, 3)
 	peekErr := errors.New("the ledger was replaced mid-read")
 
-	inv, notes := readCapacityInventory(peekFailsLedger{ledgerHandle: capacityLedgerFn(), err: peekErr}, "/s/own", true)
+	inv, notes := readCapacityInventory(peekFailsLedger{ledgerHandle: capacityLedgerFn(), err: peekErr}, &State{LaunchSession: "work", LaunchSocket: "/s/own"})
 
 	if _, ok := inv["/s/own"]; !ok {
 		t.Errorf("inventory = %+v, want the supervisor's own socket still read", inv)
@@ -2321,6 +2320,8 @@ const (
 	coreInstance  = "777:8000@0123abcd-0123-4abc-8def-0123456789ab"
 	coreCreatedMs = int64(1700000000000)
 	corePid       = 5150
+	// coreSocketPath is the endpoint coreState records at arm time.
+	coreSocketPath = "/run/core.sock"
 )
 
 // coreHost is a Core-armed supervisor's host: the capHarness ledger plus a real
@@ -2334,6 +2335,12 @@ type coreHost struct {
 	terminal, byName  herdr.Result
 	finished, running bool // the launch process is gone; the reserver is alive
 	released          int
+	// termState and status are what Core reports of the terminal ("" is live).
+	termState, status string
+	// read lists the endpoint of every evidence read; pinned fails the test on a
+	// read of the ambient Core.
+	read   []string
+	pinned bool
 }
 
 // freedCounter counts what reconciles free.
@@ -2357,21 +2364,45 @@ func newCoreHost(t *testing.T) *coreHost {
 		runs:  filepath.Join(t.TempDir(), "cenci", "refine-runs"),
 	}
 	h.handle = freedCounter{ledgerHandle: h.ledger, released: &h.released}
+	terminal := func() (herdr.Terminal, herdr.Result) {
+		state := h.termState
+		if state == "" {
+			state = "live"
+		}
+		return herdr.Terminal{Address: coreAddress, Name: h.key.TerminalName(), CreatedMs: coreCreatedMs, Pid: corePid, State: state, Status: h.status}, h.terminal
+	}
+	ambient := func() {
+		if h.pinned {
+			t.Error("the ambient Core was probed")
+		}
+	}
 	h.store = refinerun.New(h.runs, refinerun.Options{Seams: refinerun.Seams{
-		Now:     h.now,
-		Process: func(int) (string, bool) { return "1000", h.running },
-		Herdr:   func(context.Context, string) herdr.Result { return h.byName },
+		Now: h.now,
+		// The supervisor (this process) is always alive; h.running is any other
+		// reserver.
+		Process: func(pid int) (string, bool) { return "1000", h.running || pid == os.Getpid() },
+		Herdr:   func(context.Context, string) herdr.Result { ambient(); return h.byName },
+		HerdrAt: func(context.Context, string, string) herdr.Result { return h.byName },
 		Terminal: func(context.Context, string) (herdr.Terminal, herdr.Result) {
-			return herdr.Terminal{Address: coreAddress, Name: h.key.TerminalName(), CreatedMs: coreCreatedMs, Pid: corePid, State: "live"}, h.terminal
+			ambient()
+			return terminal()
 		},
+		TerminalAt: func(context.Context, string, string) (herdr.Terminal, herdr.Result) { return terminal() },
 		HostProcess: func(int) refinerun.HostState {
 			return refinerun.HostState{Start: coreStart, Instance: coreInstance, Gone: h.finished}
 		},
 		LaunchEnv: func(int, string, string) (bool, bool) { return !h.finished, h.finished },
+		// P90: launching and observing never ends a terminal.
+		Kill: func(context.Context, string, string) error { t.Error("a terminal was killed"); return nil },
+		KillLaunch: func(context.Context, string, string, string) error {
+			t.Error("a launch was killed")
+			return nil
+		},
 	}})
 	previous := coreInventoryFn
-	coreInventoryFn = func(entries []capacity.Entry) (capacity.SocketInventory, error) {
-		return h.store.CapacityInventory(context.Background(), entries)
+	coreInventoryFn = func(socket string, entries []capacity.Entry) (capacity.SocketInventory, error) {
+		h.read = append(h.read, socket)
+		return h.store.CapacityInventoryAt(context.Background(), socket, entries)
 	}
 	t.Cleanup(func() { coreInventoryFn = previous })
 	return h
@@ -2505,28 +2536,22 @@ func TestCoreRepair_AReservationLeftReservedIsSettledFromTheRunEvidence(t *testi
 }
 
 // P78: a launch that provably created no terminal gives its slot back, and one
-// whose terminal may exist keeps it. A `cenci run` that ended without an exit
-// code never releases: its herdr-core child may still create the terminal.
+// whose terminal may exist keeps it. A launch that may have started is never
+// read from the evidence: its herdr-core child may still create the terminal.
 func TestSettlePermit_ACoreSlotIsReleasedOnlyWhenNoTerminalCanExist(t *testing.T) {
-	exitOne := exec.Command("sh", "-c", "exit 1").Run()
-	killed := exec.Command("sh", "-c", "kill -9 $$").Run()
-	wrap := func(err error) error { return fmt.Errorf("launch ci-repair: %w", err) }
 	cases := []struct {
 		name     string
-		ran      bool
-		runErr   error
+		end      launchEnd
 		setup    func(h *coreHost)
 		released bool
 	}{
-		{"never ran", false, nil, nil, true},
-		{"exit code, no record, no terminal", true, wrap(exitOne), nil, true},
-		{"success, no record, no terminal", true, nil, nil, true},
-		{"killed, no record, no terminal", true, wrap(killed), nil, false},
-		{"not started by the OS", true, wrap(errors.New("fork failed")), nil, false},
-		{"terminal exists", true, wrap(exitOne), func(h *coreHost) { h.byName = herdr.Present }, false},
-		{"Core silent", true, wrap(exitOne), func(h *coreHost) { h.byName = herdr.Unreachable }, false},
-		{"run active", true, nil, func(h *coreHost) { h.record(true) }, false},
-		{"run already exited", true, wrap(exitOne), func(h *coreHost) {
+		{"never ran", launchNotRun, nil, true},
+		{"evidence: no record, no terminal", launchEvidenceDecides, nil, true},
+		{"may have started: no record, no terminal", launchMayHaveStarted, nil, false},
+		{"terminal exists", launchEvidenceDecides, func(h *coreHost) { h.byName = herdr.Present }, false},
+		{"Core silent", launchEvidenceDecides, func(h *coreHost) { h.byName = herdr.Unreachable }, false},
+		{"run active", launchEvidenceDecides, func(h *coreHost) { h.record(true) }, false},
+		{"run already exited", launchEvidenceDecides, func(h *coreHost) {
 			h.record(true)
 			h.finished, h.terminal = true, herdr.Absent
 		}, false},
@@ -2539,9 +2564,12 @@ func TestSettlePermit_ACoreSlotIsReleasedOnlyWhenNoTerminalCanExist(t *testing.T
 				tc.setup(h)
 			}
 			restore := captureStdout(t)
-			settlePermit(&h.state, "ci-repair", &permit, tc.ran, tc.runErr)
+			kept := settlePermit(&h.state, "ci-repair", &permit, tc.end)
 			out := restore()
 			got := h.entries()
+			if kept == tc.released {
+				t.Errorf("settlePermit kept = %v, want %v (%s)", kept, !tc.released, out)
+			}
 			if tc.released {
 				if len(got) != 0 {
 					t.Errorf("entries = %+v, want the slot released (%s)", got, out)
@@ -2556,35 +2584,140 @@ func TestSettlePermit_ACoreSlotIsReleasedOnlyWhenNoTerminalCanExist(t *testing.T
 	}
 }
 
-// launch hands the settle path the error `cenci run` ended with.
+// launch hands the settle path how `cenci run` ended: a plain failure with no
+// evidence releases, a killed one keeps the slot and counts as started.
 func TestLaunch_ACoreSlotIsKeptOnlyWhenCenciRunWasKilled(t *testing.T) {
 	for script, released := range map[string]bool{"exit 1": true, "kill -9 $$": false} {
 		t.Run(script, func(t *testing.T) {
-			h := newCoreHost(t)
-			h.state.LaunchSession = "cenci"
+			h := newCoreSupervisor(t)
 			permit := h.admit()
-			stubSessions(t, map[string]bool{"|cenci": true})
-			previous, ran := command, false
-			command = func(name string, args ...string) ([]byte, error) {
-				if len(args) > 0 && args[0] == "run" {
-					ran = true
-					return exec.Command("sh", "-c", script).CombinedOutput()
-				}
-				return previous(name, args...)
-			}
-			t.Cleanup(func() { command = previous })
+			runs := stubCoreRun(t, h, func(*coreHost, coreRun) (string, string, error) { return "", "", shellErr(script) })
 
 			restore := captureStdout(t)
 			err := launch(&h.state, "ci-repair", "42", &permit)
 			out := restore()
 
-			if err == nil || !ran {
-				t.Fatalf("launch = %v, cenci run started %v; want a failed run (%s)", err, ran, out)
+			if (err != nil) != released || len(*runs) != 1 {
+				t.Fatalf("launch = %v, %d runs; want an error only for a released slot (%s)", err, len(*runs), out)
 			}
 			if got := h.entries(); (len(got) == 0) != released {
 				t.Errorf("entries = %+v, want released %v (%s)", got, released, out)
 			}
 		})
+	}
+}
+
+// P178: the tick's reconcile, the admission and the settle after a launch read
+// the evidence through the recorded endpoint while HC_SOCKET names another Core.
+func TestCoreRepair_EveryEvidenceReadUsesTheRecordedEndpoint(t *testing.T) {
+	h := newCoreSupervisor(t)
+	h.pinned = true
+	t.Setenv("HC_SOCKET", "/run/other.sock")
+	// Another PR's Core entry, so the reconcile and the admission read evidence.
+	other := refinerun.Key{Repo: capRepo, Issue: 7, Workflow: refinerun.WorkflowCIRepair}
+	h.admitAs(capForeignLauncher, capacity.Request{
+		Kind: capacity.KindCIRepair, Repo: capRepo, Ticket: 7, Branch: "other",
+		Socket: capacity.CoreSocket, Window: other.TerminalName(), Dir: capRepoDir, LaunchID: otherLaunch,
+	})
+	exitOne := shellErr("exit 1")
+	stubCoreRun(t, h, func(*coreHost, coreRun) (string, string, error) { return "", "", exitOne })
+
+	_, out, err := coreTick(t, &h.state, failingResponses())
+
+	if err == nil {
+		t.Fatalf("tick: want the failed launch\n%s", out)
+	}
+	if !slices.Equal(h.read, []string{coreSocketPath, coreSocketPath, coreSocketPath}) {
+		t.Errorf("evidence reads = %q, want the reconcile, admission and settle on %s", h.read, coreSocketPath)
+	}
+}
+
+// A Core-armed supervisor with no endpoint reads no evidence at all, so it never
+// asks the ambient Core.
+func TestCoreRepair_NoEndpointReadsNoEvidence(t *testing.T) {
+	h := newCoreSupervisor(t)
+	h.state.LaunchEndpoint = ""
+	h.admit()
+	h.reconcile()
+	if len(h.read) != 0 || len(h.entries()) != 1 {
+		t.Errorf("reads = %q entries = %+v, want none and the slot kept", h.read, h.entries())
+	}
+}
+
+// A marked repair whose `cenci run` exits 1 with no run record gives its slot
+// back and spends no attempt while the supervisor lives.
+func TestCoreRepair_AMarkedExitOneWithNoRunReleasesTheSlot(t *testing.T) {
+	h := newCoreSupervisor(t)
+	exitOne := shellErr("exit 1")
+	runs := stubCoreRun(t, h, func(*coreHost, coreRun) (string, string, error) { return coreJSON("unknown"), "", exitOne })
+
+	_, out, err := coreTick(t, &h.state, failingResponses())
+
+	if err == nil || len(*runs) != 1 {
+		t.Fatalf("tick = %v, %d runs; want the failed launch\n%s", err, len(*runs), out)
+	}
+	if h.state.FixAttempts != 0 || len(h.entries()) != 0 {
+		t.Errorf("attempts %d entries %+v, want nothing spent\n%s", h.state.FixAttempts, h.entries(), out)
+	}
+}
+
+// markFailsLedger cannot write a launch mark.
+type markFailsLedger struct{ ledgerHandle }
+
+func (markFailsLedger) MarkLaunch(capacity.Permit) error { return capacity.ErrIO }
+
+// P183: the mark is in the ledger when `cenci run` starts, and without it nothing
+// is run and the slot is given back.
+func TestCoreRepair_TheLaunchMarkComesBeforeCenciRun(t *testing.T) {
+	t.Run("marked", func(t *testing.T) {
+		h := newCoreSupervisor(t)
+		runs := stubCoreRun(t, h, answerLaunched)
+		if _, out, err := coreTick(t, &h.state, failingResponses()); err != nil {
+			t.Fatalf("tick: %v\n%s", err, out)
+		}
+		if len(*runs) != 1 || !(*runs)[0].entry.LaunchMarked {
+			t.Errorf("runs = %+v, want the mark written before cenci run", *runs)
+		}
+	})
+	t.Run("mark fails", func(t *testing.T) {
+		h := newCoreSupervisor(t)
+		h.handle = markFailsLedger{h.ledger}
+		runs := stubCoreRun(t, h, answerLaunched)
+		_, out, err := coreTick(t, &h.state, failingResponses())
+		if err == nil || len(*runs) != 0 {
+			t.Fatalf("tick = %v, %d runs; want no cenci run\n%s", err, len(*runs), out)
+		}
+		if h.state.FixAttempts != 0 || len(h.entries()) != 0 {
+			t.Errorf("attempts %d entries %+v, want the slot given back", h.state.FixAttempts, h.entries())
+		}
+	})
+}
+
+// P183: a used-up daily quota does not stop a Core repair, which takes no unit.
+func TestCoreRepair_AUsedUpDailyQuotaStillAdmits(t *testing.T) {
+	h := newCoreSupervisor(t)
+	stubCoreRun(t, h, answerLaunched)
+	limit := 1
+	d, err := h.ledger.Admit(capacity.Request{
+		Kind: capacity.KindImplement, Repo: capOtherRepo, Ticket: 100, Window: "100-implement",
+		Limits: capacity.Limits{Machine: 99}, DailyLimit: &limit,
+	})
+	if err != nil || !d.Admitted {
+		t.Fatalf("admit: %+v, %v", d, err)
+	}
+	before, err := h.ledger.DailyUsed(h.now())
+	if err != nil || before != 1 {
+		t.Fatalf("DailyUsed = %d, %v; want the quota used up", before, err)
+	}
+
+	if _, out, err := coreTick(t, &h.state, failingResponses()); err != nil {
+		t.Fatalf("tick: %v\n%s", err, out)
+	}
+
+	after, err := h.ledger.DailyUsed(h.now())
+	i := slices.IndexFunc(h.entries(), capacity.Entry.Core)
+	if err != nil || after != before || i < 0 || h.entries()[i].UnitDay != "" {
+		t.Errorf("used %d -> %d (%v), entries %+v; want a repair with no unit", before, after, err, h.entries())
 	}
 }
 
@@ -2594,7 +2727,7 @@ func TestCoreRepair_AKilledRunKeepsItsSlotForTheLaunchGrace(t *testing.T) {
 	h := newCoreHost(t)
 	permit := h.admit()
 	restore := captureStdout(t)
-	settlePermit(&h.state, "ci-repair", &permit, true, errors.New("signal: killed"))
+	settlePermit(&h.state, "ci-repair", &permit, launchMayHaveStarted)
 	restore()
 	h.reconcile()
 	if got := h.entries(); len(got) != 1 {
@@ -2626,7 +2759,7 @@ func TestSettlePermit_AnUnreadableLedgerNeverConfirmsToTmux(t *testing.T) {
 	confirms := 0
 	h.handle = failedPeek{peekFailsLedger{ledgerHandle: h.ledger, err: capacity.ErrIO}, &confirms}
 	restore := captureStdout(t)
-	settlePermit(&h.state, "ci-repair", &permit, true, nil)
+	settlePermit(&h.state, "ci-repair", &permit, launchMayHaveStarted)
 	out := restore()
 	if confirms != 0 || !strings.Contains(out, "capacity ledger unreadable") || !strings.Contains(out, "stays reserved") {
 		t.Errorf("confirms = %d, stdout = %q; want no Confirm and the entry reported as staying reserved", confirms, out)
@@ -2643,7 +2776,7 @@ func TestReadCapacityInventory_StampsCoreEvidenceBeforeThePeek(t *testing.T) {
 	h.admit()
 	stamps := []time.Time{}
 	h.handle = stampedPeek{h.ledger, func() { stamps = append(stamps, h.now()) }}
-	inv, _ := readCapacityInventory(h.handle, "", false)
+	inv, _ := readCapacityInventory(h.handle, &State{})
 	if got := inv[capacity.CoreSocket].ReadAt; len(stamps) != 1 || !got.Before(stamps[0]) {
 		t.Errorf("ReadAt = %v, peeked at %v; want the stamp taken before the Peek", got, stamps)
 	}

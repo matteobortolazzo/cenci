@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -168,9 +169,11 @@ func defaultGitCommonDir(dir string) (string, error) {
 	return filepath.Clean(common), nil
 }
 
-// workerLiveness is one tick's view of this PR's branch repair workers: a live
-// `<PR>-ci-repair` or `<PR>-merge-repair` pane that is ours or of unknown
-// ownership, plus the recovery note for each unknown one.
+// workerLiveness is one tick's view of this PR's branch repair workers. A tmux
+// target reads them from the panes: a live `<PR>-ci-repair` or
+// `<PR>-merge-repair` pane that is ours or of unknown ownership, plus the
+// recovery note for each unknown one. A Core target (#2046) reads them from the
+// ledger instead: held and unknown (ledgerWorkers).
 type workerLiveness struct {
 	ciLive, mergeLive bool
 	// reviewLive is a live `<PR>-babysit-review` pane (#1472), the supervisor's
@@ -179,10 +182,24 @@ type workerLiveness struct {
 	// exits by itself. Both are branch writers.
 	reviewLive, addressReviewLive bool
 	notes                         []string
+	// held are the kinds of this PR's repair entries still in the ledger; unknown
+	// is a ledger that cannot be read, so no worker can be ruled out.
+	held    []capacity.Kind
+	unknown bool
 }
 
 func (w workerLiveness) any() bool {
-	return w.ciLive || w.mergeLive || w.reviewLive || w.addressReviewLive
+	return w.ciLive || w.mergeLive || w.reviewLive || w.addressReviewLive || len(w.held) > 0 || w.unknown
+}
+
+// merging and reviewing report whether a merge-repair or a review worker may
+// still run.
+func (w workerLiveness) merging() bool {
+	return w.mergeLive || w.unknown || slices.Contains(w.held, capacity.KindMergeRepair)
+}
+
+func (w workerLiveness) reviewing() bool {
+	return w.reviewLive || w.unknown || slices.Contains(w.held, capacity.KindBabysitReview)
 }
 
 // addressReviewCloseNote is what a live address-review window adds to the hold:
@@ -192,6 +209,12 @@ const addressReviewCloseNote = "close it once its edits are preserved"
 // describe names the live workers for a log line. The ci/merge wording is
 // unchanged; an address-review window always adds how to end its hold.
 func (w workerLiveness) describe(pr string) string {
+	switch {
+	case w.unknown:
+		return "the capacity ledger cannot be read, so a running worker cannot be ruled out"
+	case len(w.held) > 0:
+		return "the capacity ledger still holds this PR's " + strings.Join(liveWriterNames(w), " and ") + " worker"
+	}
 	type live struct{ kind, window string }
 	var windows []live
 	if w.ciLive {

@@ -573,13 +573,41 @@ var errWindowSpawned = errors.New("window spawned but its post-spawn setup faile
 // not charged and takes nil. A failure before `cenci run` ran releases the
 // reservation; once `cenci run` ran, whatever it exited with, the reservation is
 // confirmed to the deterministic window name (see settlePermit).
+//
+// A Core target (#2046) takes launchCore instead, which has its own result rule.
 func launch(s *State, workflow, arg string, permit *capacity.Permit) error {
 	if kind, charged := chargedKind(workflow); charged && (permit == nil || permit.Kind != kind) {
 		return fmt.Errorf("launch %s: no capacity reservation for it: a branch-writing launch needs a permit from the admission ledger", workflow)
 	}
+	if coreArmed(s) {
+		return launchCore(s, workflow, arg, permit)
+	}
 	ran, err := runWorkflow(s, workflow, arg)
-	settlePermit(s, workflow, permit, ran, err)
+	end := launchNotRun
+	if ran {
+		end = launchEvidenceDecides
+	}
+	settlePermit(s, workflow, permit, end)
 	return err
+}
+
+// workerChoice is the agent a worker of workflow runs as and its model flags,
+// shared by the tmux and Core launches. A host work hold is an error.
+func workerChoice(s *State, workflow string) (agent string, model []string, err error) {
+	policy := supervisorPolicy(s.Repo)
+	if hold := policy.WorkHold(); hold != "" {
+		return "", nil, fmt.Errorf("launch %s held: %s", workflow, hold)
+	}
+	if workflow == "merge-repair" {
+		// #1738: merge-repair is exempt from the repo-agent override below. Its
+		// built-in adapter is Claude-only and always runs Opus, so an enrollment's
+		// agent, planAgent or implementAgent never reaches it.
+		return mergeRepairAgent, []string{"--model", "opus"}, nil
+	}
+	if policy.Agent != "" {
+		return policy.Agent, nil, nil
+	}
+	return s.Agent, nil, nil
 }
 
 // runWorkflow is launch's `cenci run` self-exec. ran reports whether `cenci run`
@@ -600,27 +628,15 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 		// target; the probe-error return above stays an ordinary failure.
 		return false, fmt.Errorf("launch %s: recorded tmux session %q no longer exists: %w", workflow, s.LaunchSession, errLaunchTargetGone)
 	}
-	agent := s.Agent
-	policy := supervisorPolicy(s.Repo)
-	if hold := policy.WorkHold(); hold != "" {
-		return false, fmt.Errorf("launch %s held: %s", workflow, hold)
-	}
-	if policy.Agent != "" {
-		agent = policy.Agent
-	}
-	if workflow == "merge-repair" {
-		// #1738: merge-repair is exempt from the repo-agent override above. Its
-		// built-in adapter is Claude-only and always runs Opus, so an enrollment's
-		// agent, planAgent or implementAgent never reaches it.
-		agent = mergeRepairAgent
+	agent, model, err := workerChoice(s, workflow)
+	if err != nil {
+		return false, err
 	}
 	args := []string{"run", workflow, arg, "--agent", agent, "--session", s.LaunchSession}
 	if s.LaunchSocket != "" {
 		args = append(args, "--tmux-socket", s.LaunchSocket)
 	}
-	if workflow == "merge-repair" {
-		args = append(args, "--model", "opus")
-	}
+	args = append(args, model...)
 	if s.LaunchDir != "" {
 		args = append(args, "--dir", s.LaunchDir)
 	}

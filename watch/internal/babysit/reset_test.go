@@ -2293,8 +2293,30 @@ func coreResetState() State {
 	s := heldPausedState()
 	s.LaunchSession, s.LaunchSocket = "", ""
 	s.LaunchBackend, s.LaunchEndpoint = refinerun.BackendHerdr, "/run/core.sock"
-	s.HoldReason = reasonCoreLaunchUnavailable
+	s.HoldReason = reasonCoreOutage
 	return s
+}
+
+// A state that recorded no endpoint records one after --backend herdr.
+func TestResetTo_BackendHerdrRecordsAMissingEndpoint(t *testing.T) {
+	t.Setenv("HC_SOCKET", "/run/new.sock")
+	t.Setenv("TMUX", "")
+	e := newResetEnv(t)
+	s := coreResetState()
+	s.LaunchEndpoint, s.HoldReason = "", noCoreEndpointReason("42")
+	writeStateFile(t, e.path, s)
+
+	done := captureStdout(t)
+	err := ResetTo("42", e.dir, ResetTarget{Backend: refinerun.BackendHerdr}, nil)
+	done()
+
+	if err != nil {
+		t.Fatalf("ResetTo: %v", err)
+	}
+	if got := mustReadState(t, e.path); got.LaunchEndpoint != "/run/new.sock" || got.LaunchBackend != refinerun.BackendHerdr {
+		t.Errorf("target = %q %q, want the resolved endpoint recorded", got.LaunchBackend, got.LaunchEndpoint)
+	}
+	requireHoldCleared(t, e)
 }
 
 // A reset keeps a recorded Core target without a tmux probe, an explicit

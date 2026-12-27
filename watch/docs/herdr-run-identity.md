@@ -106,8 +106,9 @@ empty for Core).
   says so, without the path.
 
 **An entry with no record is not pinned.** The capacity ledger names no Core, so
-dispatch, `cenci dispatch status` and supervisors ask their own Core for the
-terminal's name. On a host with two Cores such a reader can free the entry of a
+dispatch and `cenci dispatch status` ask their own Core for the terminal's name, and a
+Core-armed supervisor the endpoint recorded at arm time (with none it reads no Core
+evidence and keeps the entry). On a host with two Cores such a reader can free the entry of a
 terminal on the other one. `cenci run` writes the record before it spawns, so this
 needs a record that was never written or was removed by hand. Closing it needs a
 ledger field (#2130).
@@ -279,8 +280,9 @@ A probe (`herdr-core get`, pinned to a record's `socket` or not) can start Core,
 
 **Supervision (#1682)** keys a repair by the pull request number and the `pr`
 workflows, under the repo-scoped terminal name (there is no bare Herdr form for
-them), and launches only on `fresh`. Until it moves repairs to Core, `cenci run`
-declines around its tmux work as described under
+them), and launches only on `fresh`. A Core-armed supervisor starts each through
+`cenci run --reservation` ([Core launches](babysit.md#launch-target-1711)); around a
+tmux-armed one's work, `cenci run` declines as described under
 [Legacy tmux work](#legacy-tmux-work).
 
 **Cleanup (#1744)** acts only on a verified identity, the way `Store.Stop` does: one

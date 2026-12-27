@@ -240,10 +240,17 @@ func TestHoldReason_NeedsInputRecordsItsClearCommand(t *testing.T) {
 			wantCommand: "cenci babysit reset 42 --session <name> --tmux-socket <path>",
 		},
 		{
-			name:        "Core worker launches unavailable",
-			state:       State{PR: "42", Status: "needs-input", HoldReason: reasonCoreLaunchUnavailable, LaunchBackend: refinerun.BackendHerdr},
-			wantReason:  "Herdr Core worker launches are not available yet",
-			wantCommand: "cenci babysit reset 42 --session <name> --tmux-socket <path>",
+			name: "Core outage",
+			state: State{PR: "42", Status: "needs-input", HoldReason: reasonCoreOutage, LaunchBackend: refinerun.BackendHerdr,
+				HoldDetail: "ci-repair was not started: no Herdr Core is running; next: herdr-core server start"},
+			wantReason:  "Herdr Core is not available",
+			wantCommand: "herdr-core server start",
+		},
+		{
+			name:        "no Core endpoint",
+			state:       State{PR: "42", Status: "needs-input", HoldReason: noCoreEndpointReason("42"), LaunchBackend: refinerun.BackendHerdr},
+			wantReason:  "no Herdr Core endpoint recorded; run cenci babysit reset 42 --backend herdr",
+			wantCommand: "cenci babysit reset 42 --backend herdr",
 		},
 		{
 			name:        "no launch target recorded",
@@ -339,6 +346,109 @@ func TestHoldReason_TheLaunchTargetDetailNeverReachesWaitDetail(t *testing.T) {
 	reason, detail := shownHold(&s)
 	if reason != reasonLaunchTargetMissing || !strings.Contains(detail, socket) {
 		t.Errorf("shownHold = {%q, %q}, want the hold's own reason and detail for a host reader", reason, detail)
+	}
+}
+
+// P182: no hold, detail or clear command of a Core-armed supervisor suggests a
+// tmux reset, whichever hold it is in.
+func TestHoldReason_NoCoreHoldSuggestsATmuxReset(t *testing.T) {
+	head := &headMoveHold{HeadSHA: "def", Nonce: "n", RaisedAt: time.Now()}
+	failing, green, conflicting := failingResponses(), greenResponses(), conflictingResponses()
+	blockedReceipt := func(h *coreHost) {
+		s := outstandingReviewState()
+		s.LaunchBackend, s.LaunchSession, s.LaunchSocket = refinerun.BackendHerdr, "", ""
+		s.LaunchEndpoint, s.LaunchDir = coreSocketPath, capRepoDir
+		h.state = s
+	}
+	for _, tc := range []struct {
+		name      string
+		edit      func(h *coreHost)
+		responses []string
+		down      bool
+		full      bool
+		// receipt serves a blocked review receipt over two ticks.
+		receipt bool
+		// want is the prefix of the WaitReason that proves the case's hold was entered.
+		want string
+	}{
+		{name: "outage", edit: func(*coreHost) {}, responses: failing, down: true, want: reasonCoreOutage},
+		{name: "no endpoint", edit: func(h *coreHost) { h.state.LaunchEndpoint = "" }, responses: failing, want: noCoreEndpointReason("42")},
+		{name: "ci retry cap", edit: func(h *coreHost) { h.state.FixAttempts = fixCap }, responses: failing, want: reasonCIRetryCap},
+		{name: "merge retry cap", edit: func(h *coreHost) { h.state.ConflictRepairSHA, h.state.ConflictFixAttempts = "abc", fixCap }, responses: conflicting, want: reasonMergeRepairRetryCap},
+		{name: "branch update", edit: func(h *coreHost) {
+			h.state.BranchUpdate = &branchUpdate{Outcome: branchUpdateUnsupported, Reason: unsupportedFork}
+		}, responses: green, want: "input needed: branch update unsupported"},
+		{name: "head move", edit: func(h *coreHost) { h.state.HeadMoveHold = head }, responses: green, want: "head moved during untrusted review launch"},
+		{name: "untrusted keys", edit: func(h *coreHost) {
+			h.state.PendingKeys, h.state.HeldUntrustedKeys = []string{"comment:5"}, []string{"comment:5"}
+		}, responses: []string{openPR(), ciCapGreen, `[]`, `[]`, unresolvedThreadFor(5)}, want: "untrusted feedback held"},
+		{name: "actor-held keys", edit: func(h *coreHost) {
+			h.state.PendingKeys, h.state.ActorHeldKeys = []string{"comment:5"}, map[string]string{"comment:5": defaultAutomationLogin}
+		}, responses: []string{openPR(), ciCapGreen, `[]`, `[]`, resolvedThreadBy(5, defaultAutomationLogin, "reviewer")}, want: "resolution held for an unauthorized actor"},
+		{name: "blocked review receipt", edit: blockedReceipt, responses: append(automergeOnResponses(), automergeOnResponses()...), receipt: true, want: "the review worker reported blocked or failed"},
+		{name: "capacity wait", edit: func(*coreHost) {}, responses: failing, full: true, want: "concurrency cap reached"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreSupervisor(t)
+			stubCoreRun(t, h, answerLaunched)
+			if tc.down {
+				stubReadiness(t, coreDown)
+			}
+			if tc.full {
+				h.setConfig(`{"dispatch":{"concurrencyCap":1}}`)
+				h.seedImplement(1)
+			}
+			tc.edit(h)
+
+			if tc.receipt {
+				withFleetAutomergeEnabled(t, true)
+				var calls [][]string
+				withCommands(t, tc.responses, &calls)
+				serveReceipt(t, "blocked")
+				done := captureStdout(t)
+				tickOK(t, &h.state)
+				tickOK(t, &h.state)
+				done()
+			} else if _, out, err := coreTick(t, &h.state, tc.responses); err != nil {
+				t.Fatalf("tick: %v\n%s", err, out)
+			}
+
+			s := h.state
+			if !strings.HasPrefix(s.WaitReason, tc.want) {
+				t.Fatalf("WaitReason = %q, want the %s hold %q", s.WaitReason, tc.name, tc.want)
+			}
+			for field, value := range map[string]string{
+				"HoldReason": s.HoldReason, "HoldDetail": s.HoldDetail, "WaitReason": s.WaitReason,
+				"WaitDetail": s.WaitDetail, "ClearCommand": s.ClearCommand,
+			} {
+				if strings.Contains(value, "--session") || strings.Contains(value, "--tmux-socket") {
+					t.Errorf("%s = %q suggests a tmux reset", field, value)
+				}
+			}
+		})
+	}
+}
+
+// P182: a Core arm drops the hold a missing tmux target left, so its tmux command
+// never shows on it.
+func TestHoldReason_ACoreArmDropsTheLeftoverTmuxHold(t *testing.T) {
+	s := State{
+		PR: "42", Status: "needs-input", LaunchBackend: refinerun.BackendTmux, LaunchSession: "work",
+		HoldReason: reasonLaunchTargetMissing, HoldDetail: "gone; run " + recoverCommand("42"), TargetGoneTicks: targetGoneCap,
+	}
+	recordNeedsInput(&s)
+
+	launchTarget{backend: refinerun.BackendHerdr, endpoint: coreSocketPath}.record(&s)
+
+	for field, value := range map[string]string{
+		"HoldReason": s.HoldReason, "HoldDetail": s.HoldDetail, "WaitReason": s.WaitReason, "ClearCommand": s.ClearCommand,
+	} {
+		if strings.Contains(value, "--session") || value == reasonLaunchTargetMissing {
+			t.Errorf("%s = %q, want the tmux hold dropped", field, value)
+		}
+	}
+	if s.TargetGoneTicks != 0 {
+		t.Errorf("TargetGoneTicks = %d, want 0", s.TargetGoneTicks)
 	}
 }
 

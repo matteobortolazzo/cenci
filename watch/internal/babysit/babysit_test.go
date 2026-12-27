@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
@@ -96,6 +97,18 @@ func TestMain(m *testing.M) {
 	cleanupInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, nil }
 	limitsPath = func() string { return filepath.Join(stateHome, "no-config.json") }
 	restoreCapability := SetWorkflowCapability(func(string, string) bool { return true })
+	// #2046: no test reaches a real Core. A test that launches a Core worker
+	// installs its own `cenci run`, and one that needs an outage its own check.
+	originalRunCenci, originalReadiness, originalCoreInventory := runCenci, coreReadiness, coreInventoryFn
+	runCenci = func([]string, string, ...string) (string, string, error) {
+		return "", "", fmt.Errorf("%w: runCenci is not stubbed in this test", errCenciNotStarted)
+	}
+	coreReadiness = func(context.Context, string) herdr.CoreReadiness {
+		return herdr.CoreReadiness{State: herdr.CoreReady, Allows: true}
+	}
+	coreInventoryFn = func(string, []capacity.Entry) (capacity.SocketInventory, error) {
+		return capacity.SocketInventory{}, errors.New("coreInventoryFn is not stubbed in this test")
+	}
 	// #1739: the arm fixtures that stub startSupervisor never run a child, so
 	// nothing would confirm the supervision record. The fake confirms it as this
 	// process, then runs the real wait; the supervision tests that need the
@@ -104,6 +117,7 @@ func TestMain(m *testing.M) {
 	awaitConfirmation = confirmingAwait
 	code := m.Run()
 	awaitConfirmation = originalAwait
+	runCenci, coreReadiness, coreInventoryFn = originalRunCenci, originalReadiness, originalCoreInventory
 	restoreCapability()
 	restoreSettle()
 	loadHostSettings, wakePollInterval = originalHostSettings, originalPoll
