@@ -13,10 +13,11 @@ import (
 )
 
 // Host-process evidence (#1799): bounded readers that say whether the process a
-// record names is still the same process, and which parent it runs under. They
-// never decide an exit from a read failure: every read error is unknown, and
-// only a positive answer (the process is missing, a zombie, or has another
-// start time or boot) is gone. Nothing here echoes a probed value into an error.
+// record names is still the same process, and which parent it runs under, and a
+// scan for any process carrying a launch ID (#2151). They never decide an exit
+// from a read failure: every read error is unknown, and only a positive answer
+// (the process is missing, a zombie, or has another start time or boot) is gone.
+// Nothing here echoes a probed value into an error.
 
 // procStatus is the closed set of answers to "is the recorded process alive".
 // The zero value is procUnknown, so an unset or unreadable status never reads
@@ -71,6 +72,91 @@ const (
 	instanceDifferent
 )
 
+// HostScan is the closed set of answers to "does a host process of this user
+// carry this launch ID". The zero value is HostUnproven.
+type HostScan int
+
+const (
+	// HostUnproven means nothing was proven (the zero value).
+	HostUnproven HostScan = iota
+	// HostUnreadable means a process that may be of the launch cannot be read.
+	HostUnreadable
+	// HostHidden means the process list was read but is incomplete (hidepid).
+	HostHidden
+	// HostCarries means a process carries the launch ID.
+	HostCarries
+	// HostClear means no process carries the launch ID.
+	HostClear
+)
+
+// scanHost is the real Seams.HostLaunch: it looks for the exact entry
+// `sandbox.RunLaunchIDEnvName=<launchID>` in the environment of every process of
+// this user. A process whose owner cannot be read counts as this user's, and a
+// match holds even in a capped read. A failed, empty or capped read without a
+// match is HostUnreadable unless the process is then missing, a zombie, a kernel
+// thread or started before the launcher, whose start in bare clock ticks is
+// launcherStart. A malformed launch ID or a failed listing (always on Darwin) is
+// HostUnproven, and a listing without pid 1 is HostHidden.
+func scanHost(launchID, launcherStart string) HostScan {
+	if !sandbox.ValidLaunchID(launchID) {
+		return HostUnproven
+	}
+	pids, err := listPids()
+	if err != nil {
+		return HostUnproven
+	}
+	// A /proc that hides processes hides this user's non-dumpable ones too.
+	if !slices.Contains(pids, 1) {
+		return HostHidden
+	}
+	entry := sandbox.RunLaunchIDEnvName + "=" + launchID
+	own := os.Getuid()
+	answer := HostClear
+	for _, pid := range pids {
+		uid, err := procOwner(pid)
+		if errors.Is(err, errNoProcess) || (err == nil && uid != own) {
+			continue
+		}
+		data, capped, err := readEnv(pid)
+		if err == nil && hasEnvEntry(data, entry) {
+			return HostCarries
+		}
+		complete := err == nil && !capped && len(data) > 0
+		// Keep scanning past an unreadable process: a later one may carry.
+		if !complete && !errors.Is(err, errNoProcess) && mayBeOfLaunch(pid, launcherStart) {
+			answer = HostUnreadable
+		}
+	}
+	return answer
+}
+
+// mayBeOfLaunch reports whether pid, whose environment could not be read, may
+// belong to a launch of the launcher that started at launcherStart. It reads the
+// process after that failed read.
+func mayBeOfLaunch(pid int, launcherStart string) bool {
+	info, err := readProc(pid)
+	switch {
+	case errors.Is(err, errNoProcess):
+		return false
+	case err != nil:
+		return true
+	}
+	return !deadState(info.state) && !info.kernel && !startedBefore(info.start, launcherStart)
+}
+
+// startedBefore compares the clock ticks of a start identity with a launcher's
+// bare ticks. The launcher's own tick is not before, and neither is anything
+// when either side does not parse.
+func startedBefore(start, launcherStart string) bool {
+	ticks, _, _ := strings.Cut(start, "@")
+	started, err := strconv.ParseUint(ticks, 10, 64)
+	if err != nil {
+		return false
+	}
+	launcher, err := strconv.ParseUint(launcherStart, 10, 64)
+	return err == nil && started < launcher
+}
+
 const (
 	// maxEnvironBytes bounds a /proc/<pid>/environ read (256 KiB). A read that
 	// reaches it is capped and proves nothing: the entry may lie beyond the cap,
@@ -79,6 +165,11 @@ const (
 	maxEnvironBytes = 256 * 1024
 	// maxStatBytes bounds a /proc/<pid>/stat read; a real line is far shorter.
 	maxStatBytes = 8 * 1024
+	// maxStatusBytes bounds a /proc/<pid>/status read; the Uid line is near the
+	// top, so a longer file still yields it.
+	maxStatusBytes = 8 * 1024
+	// pfKthread is the kernel's PF_KTHREAD flag in a stat line's flags.
+	pfKthread = 0x00200000
 	// maxBootIDBytes bounds the /proc/sys/kernel/random/boot_id read.
 	maxBootIDBytes = 128
 	// maxBootIDLen is the longest accepted boot id (a UUID is 36 bytes).
@@ -106,6 +197,8 @@ type procInfo struct {
 	// the UTC lstart in RFC 3339 on Darwin. Two reads of one process agree;
 	// a reused pid or another boot differs.
 	start string
+	// kernel is true for a Linux kernel thread.
+	kernel bool
 }
 
 // The platform seams. hostproc_linux.go and hostproc_darwin.go provide the
@@ -121,6 +214,10 @@ var (
 	// readProcFile reads at most limit bytes of a /proc file and reports
 	// whether the file held more. It is the seam under the Linux reader.
 	readProcFile = readBounded
+	// listPids lists the process IDs of the host.
+	listPids = osListPids
+	// procOwner reads a process's real uid.
+	procOwner = osProcOwner
 )
 
 // checkProcess reports whether the process recorded as pid with start identity
@@ -144,6 +241,12 @@ func checkProcess(pid int, recordedStart string) procStatus {
 		return procGone
 	}
 	return procAlive
+}
+
+// hasEnvEntry reports whether entry is a whole NUL-separated entry of an
+// environment read.
+func hasEnvEntry(data []byte, entry string) bool {
+	return slices.Contains(strings.Split(string(data), "\x00"), entry)
 }
 
 // launchEnvMatches reports whether the process recorded as pid with start
@@ -179,7 +282,7 @@ func launchEnvMatches(pid int, startIdentity, id string) launchProof {
 	if err != nil || capped || len(data) == 0 {
 		return proofUnproven
 	}
-	found := slices.Contains(strings.Split(string(data), "\x00"), sandbox.RunLaunchIDEnvName+"="+id)
+	found := hasEnvEntry(data, sandbox.RunLaunchIDEnvName+"="+id)
 	// The environment belongs to the recorded process only if its start did not
 	// change while it was read.
 	switch checkProcess(pid, startIdentity) {
@@ -287,12 +390,15 @@ type procStat struct {
 	state byte
 	// ticks is field 22, the start time in clock ticks since boot.
 	ticks string
+	// kernel is the PF_KTHREAD bit of field 9.
+	kernel bool
 }
 
-// parseProcStat reads the parent pid (field 4), state (field 3) and start time
-// (field 22) of a /proc/<pid>/stat line. The command name is field 2 and may
-// hold spaces and parentheses, so the fields are counted from the last ')'. It
-// mirrors capacity's parser, which is deliberately not shared or modified.
+// parseProcStat reads the parent pid (field 4), state (field 3), flags (field 9)
+// and start time (field 22) of a /proc/<pid>/stat line. The command name is
+// field 2 and may hold spaces and parentheses, so the fields are counted from the
+// last ')'. It mirrors capacity's parser, which is deliberately not shared or
+// modified.
 func parseProcStat(data []byte) (procStat, error) {
 	s := string(data)
 	end := strings.LastIndexByte(s, ')')
@@ -308,10 +414,36 @@ func parseProcStat(data []byte) (procStat, error) {
 	if err != nil {
 		return procStat{}, errProcMalformed
 	}
+	// The kernel prints the flags unsigned.
+	flags, err := strconv.ParseUint(fields[6], 10, 64)
+	if err != nil {
+		return procStat{}, errProcMalformed
+	}
 	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
 		return procStat{}, errProcMalformed
 	}
-	return procStat{ppid: ppid, state: fields[0][0], ticks: fields[19]}, nil
+	return procStat{ppid: ppid, state: fields[0][0], ticks: fields[19], kernel: flags&pfKthread != 0}, nil
+}
+
+// parseStatusUID reads the real uid, the first id of the Uid line, of a
+// /proc/<pid>/status file.
+func parseStatusUID(data []byte) (int, error) {
+	for line := range strings.SplitSeq(string(data), "\n") {
+		ids, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(ids)
+		if len(fields) != 4 {
+			break
+		}
+		uid, err := strconv.Atoi(fields[0])
+		if err != nil {
+			break
+		}
+		return uid, nil
+	}
+	return 0, errProcMalformed
 }
 
 // readBounded reads at most limit bytes of path and reports whether the file

@@ -594,13 +594,23 @@ func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
 	return res
 }
 
-// unknownFrom is unknown for a store result. When the run's own terminal has
-// finished but its exit is not proven, the recovery line names the command that
-// removes that terminal; cenci never removes it itself. The command runs against
-// the caller's ambient Core and an address is unique per Core only, so a record
-// that stores its endpoint (#2124) adds that caveat, never the path.
+// heldRecovery is the recovery line of a reservation held because its program may
+// still run: closing a terminal or waiting does not clear it.
+const heldRecovery = "confirm that no terminal or process of this run remains on the host or in a sandbox, delete its record file as described in watch/docs/herdr-run-identity.md, then run this command again"
+
+// unknownFrom is unknown for a store result. A held reservation names the manual
+// step (heldRecovery). When the run's own terminal has finished but its exit is
+// not proven, the recovery line names the command that removes that terminal;
+// cenci never removes it itself. The command runs against the caller's ambient
+// Core and an address is unique per Core only, so a record that stores its
+// endpoint (#2124) adds that caveat, never the path.
 func (r *remoteRun) unknownFrom(found refinerun.Result) RemoteResult {
 	res := r.unknown(found.Reason, found.Record)
+	if found.HeldReservation() {
+		recovery := heldRecovery
+		res.Recovery = &recovery
+		return res
+	}
 	if found.FinishedUnproven() && res.Terminal.Address != "" {
 		onCore := ""
 		if found.Record.Socket != "" {

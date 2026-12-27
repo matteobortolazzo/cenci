@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -61,7 +63,13 @@ type world struct {
 	// HostState{Gone: true} whatever host holds, as the real reader does.
 	host                HostState
 	envCarries, envGone bool
+	// hostScan is what the host scan finds for the recorded launch; nil is a
+	// clean host. runtimes are the installed runtimes; nil is none.
+	hostScan *HostScan
+	runtimes []string
 }
+
+func scanning(s HostScan) *HostScan { return &s }
 
 // liveTerminal is the terminal Core reports for a healthy run named name.
 func liveTerminal(name string) herdr.Terminal {
@@ -133,6 +141,16 @@ func (w world) seams() Seams {
 			return w.envCarries, w.envGone
 		},
 		Now: func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) },
+		HostLaunch: func(launchID, launcherStart string) HostScan {
+			switch {
+			case launchID != testLaunchID || launcherStart != testStart:
+				return HostUnproven
+			case w.hostScan != nil:
+				return *w.hostScan
+			}
+			return HostClear
+		},
+		Runtimes: func() []string { return w.runtimes },
 	}
 }
 
@@ -1293,7 +1311,252 @@ func (l *probeLog) wrap(s Seams) Seams {
 			return p(pid, start, launchID)
 		}
 	}
+	if p := s.HostLaunch; p != nil {
+		s.HostLaunch = func(launchID, launcherStart string) HostScan {
+			l.note("HostLaunch")
+			return p(launchID, launcherStart)
+		}
+	}
+	if p := s.Runtimes; p != nil {
+		s.Runtimes = func() []string { l.note("Runtimes"); return p() }
+	}
 	return s
+}
+
+// sandboxes fakes the container half of a dead reservation: per runtime the
+// successive running listings (the last repeats; a nil one fails) and per
+// "runtime/container" the probe's answer. Probing anything else fails the test.
+type sandboxes struct {
+	listings map[string][][]string
+	probes   map[string]probeAnswer
+}
+
+type probeAnswer struct {
+	procs int
+	err   error
+}
+
+func (f sandboxes) install(t *testing.T, s *Seams) {
+	s.Runtimes = func() []string { return slices.Sorted(maps.Keys(f.listings)) }
+	listed := map[string]int{}
+	s.RunningContainers = func(_ context.Context, rt string) ([]string, error) {
+		seq := f.listings[rt]
+		if len(seq) == 0 {
+			return nil, errUnreadable
+		}
+		names := seq[min(listed[rt], len(seq)-1)]
+		listed[rt]++
+		if names == nil {
+			return nil, errUnreadable
+		}
+		return names, nil
+	}
+	s.LaunchProcesses = func(_ context.Context, rt, container, id string) ([]sandbox.ProcTarget, error) {
+		a, ok := f.probes[rt+"/"+container]
+		if !ok || id != testLaunchID {
+			t.Errorf("unexpected probe of %s/%s", rt, container)
+			return nil, errUnreadable
+		}
+		return make([]sandbox.ProcTarget, a.procs), a.err
+	}
+}
+
+// A Herdr reservation whose launcher is gone, with its terminal name absent, is
+// exited only when the host scan and every running sandbox container prove no
+// process of the launch remains.
+func TestLookup_DeadHerdrReservationNeedsEveryProcessProof(t *testing.T) {
+	const other = "codex-cenci-repo"
+	absent := map[string]herdr.Result{"42-refine": herdr.Absent}
+	listing := func(names ...string) [][]string { return [][]string{names} }
+	// boxes is one running container per runtime, each answering its probe.
+	boxes := func(docker, podman probeAnswer) sandboxes {
+		return sandboxes{
+			listings: map[string][][]string{"docker": listing(testContainer), "podman": listing(other)},
+			probes:   map[string]probeAnswer{"docker/" + testContainer: docker, "podman/" + other: podman},
+		}
+	}
+	clean := probeAnswer{}
+	found := probeAnswer{procs: 1}
+	failed := probeAnswer{err: errUnreadable}
+	cases := []struct {
+		name  string
+		herdr map[string]herdr.Result
+		scan  HostScan
+		boxes sandboxes
+		// reason is the held reason; "" is an exit.
+		reason string
+		// scanned and listed say whether the host scan and the runtime list ran.
+		scanned, listed bool
+	}{
+		{"the terminal name is present", map[string]herdr.Result{"42-refine": herdr.Present}, HostClear, boxes(clean, clean),
+			"the reserving launcher died and a Herdr terminal of this run may exist", false, false},
+		{"a host carrier", absent, HostCarries, boxes(clean, clean), reasonHeldCarrier, true, false},
+		{"an unproven host scan", absent, HostUnproven, boxes(clean, clean), reasonHeldHostUnproven, true, false},
+		{"an unreadable newer host process", absent, HostUnreadable, boxes(clean, clean), reasonHeldHostUnreadable, true, false},
+		{"a hidden process table", absent, HostHidden, boxes(clean, clean), reasonHeldHostHidden, true, false},
+		{"nothing anywhere", absent, HostClear, boxes(clean, clean), "", true, true},
+		{"no runtime", absent, HostClear, sandboxes{}, "", true, true},
+		{"a carrier on docker", absent, HostClear, boxes(found, clean), reasonHeldCarrier, true, true},
+		{"a carrier on podman", absent, HostClear, boxes(clean, found), reasonHeldCarrier, true, true},
+		{"a failed listing beside a working runtime", absent, HostClear, sandboxes{
+			listings: map[string][][]string{"docker": listing(testContainer), "podman": {nil}},
+			probes:   map[string]probeAnswer{"docker/" + testContainer: clean},
+		}, reasonHeldUnlisted, true, true},
+		{"a failed probe of a running container", absent, HostClear, boxes(failed, clean), reasonHeldSandboxUnreadable, true, true},
+		{"unreadable processes and no match", absent, HostClear, boxes(probeAnswer{err: sandbox.ErrUnreadableProcesses}, clean), reasonHeldSandboxUnreadable, true, true},
+		{"a container that stopped before its probe", absent, HostClear, sandboxes{
+			listings: map[string][][]string{"docker": {{testContainer}, {}}},
+			probes:   map[string]probeAnswer{"docker/" + testContainer: failed},
+		}, "", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seams := world{herdr: tc.herdr, hostScan: scanning(tc.scan)}.seams()
+			tc.boxes.install(t, &seams)
+			s, dir, log := newCountingStore(t, seams)
+			k := testKey()
+			setupRecord(t, s, k, BackendHerdr, false)
+			log.reset()
+
+			res, err := s.Lookup(context.Background(), k)
+
+			assertReserved(t, dir, k, res, err, tc.reason)
+			if got := slices.Contains(log.calls, "HostLaunch"); got != tc.scanned {
+				t.Errorf("host scan ran = %v, want %v (probes %v)", got, tc.scanned, log.calls)
+			}
+			if got := slices.Contains(log.calls, "Runtimes"); got != tc.listed {
+				t.Errorf("runtimes listed = %v, want %v (probes %v)", got, tc.listed, log.calls)
+			}
+		})
+	}
+}
+
+// assertReserved checks a verdict on testKey()'s reservation: reason "" is an
+// exit that deletes the record, the terminal-name reason an ordinary Unknown and
+// any other a held reservation.
+func assertReserved(t *testing.T, dir string, k Key, res Result, err error, reason string) {
+	t.Helper()
+	want := Unknown
+	if reason == "" {
+		want = Exited
+	}
+	if err != nil || res.State != want || (reason != "" && res.Reason != reason) {
+		t.Fatalf("Lookup = %v (%q), %v; want %v (%q)", res.State, res.Reason, err, want, reason)
+	}
+	held := reason != "" && !strings.Contains(reason, "Herdr terminal")
+	if res.HeldReservation() != held {
+		t.Errorf("HeldReservation = %v, want %v (%q)", res.HeldReservation(), held, res.Reason)
+	}
+	_, statErr := os.Lstat(recordPath(t, dir, k))
+	if deleted := errors.Is(statErr, os.ErrNotExist); deleted != (want == Exited) {
+		t.Errorf("record deleted = %v (%v); want deleted only on exited", deleted, statErr)
+	}
+}
+
+// A context that ends during a probe proves nothing, even when that probe found
+// nothing.
+func TestLookup_DeadHerdrReservationOutOfTimeIsHeld(t *testing.T) {
+	cases := []struct {
+		name string
+		// during ends the context inside one probe of s.
+		during func(s *Seams, cancel context.CancelFunc)
+	}{
+		{"in the host scan", func(s *Seams, cancel context.CancelFunc) {
+			s.HostLaunch = func(string, string) HostScan { cancel(); return HostClear }
+		}},
+		{"in a container probe that fails", func(s *Seams, cancel context.CancelFunc) {
+			s.LaunchProcesses = func(context.Context, string, string, string) ([]sandbox.ProcTarget, error) {
+				cancel()
+				return nil, context.Canceled
+			}
+		}},
+		{"in a container probe that finds nothing", func(s *Seams, cancel context.CancelFunc) {
+			s.LaunchProcesses = func(context.Context, string, string, string) ([]sandbox.ProcTarget, error) {
+				cancel()
+				return nil, nil
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			seams := world{herdr: map[string]herdr.Result{"42-refine": herdr.Absent}, runtimes: []string{testRuntime}, running: []string{testContainer}}.seams()
+			tc.during(&seams, cancel)
+			s, dir := newTestStore(t, seams)
+			k := testKey()
+			setupRecord(t, s, k, BackendHerdr, false)
+
+			res, err := s.Lookup(ctx, k)
+
+			assertReserved(t, dir, k, res, err, reasonHeldTimeout)
+		})
+	}
+}
+
+func TestLookup_DeadTmuxReservationNeverScansHostOrContainers(t *testing.T) {
+	w := world{named: named(testSession, "41-refine"), hostScan: scanning(HostCarries), runtimes: []string{testRuntime}}
+	s, dir, log := newCountingStore(t, w.seams())
+	k := testKey()
+	setupRecord(t, s, k, BackendTmux, false)
+	log.reset()
+
+	res, err := s.Lookup(context.Background(), k)
+
+	assertReserved(t, dir, k, res, err, "")
+	log.assert(t, "Process 4242", "Panes")
+}
+
+func TestLookup_DeadLegacyHerdrReservationFollowsTheSameRule(t *testing.T) {
+	w := world{herdr: map[string]herdr.Result{"42-refine": herdr.Absent}, hostScan: scanning(HostCarries)}
+	s, dir := newTestStore(t, w.seams())
+	k := testKey()
+	writeRecordFile(t, dir, k, legacyRecordJSON(t, k, BackendHerdr, false))
+
+	res, err := s.Lookup(context.Background(), k)
+
+	assertReserved(t, dir, k, res, err, reasonHeldCarrier)
+}
+
+// The real runtime defaults over a fake docker: only sandbox containers are
+// probed, and a host with no runtime has no container to hold the slot.
+func TestLookup_DeadHerdrReservationProbesTheInstalledRuntimes(t *testing.T) {
+	cases := []struct {
+		name   string
+		docker bool
+		// exec is the fake probe's shell output.
+		exec   string
+		reason string
+		probed string
+	}{
+		{"a sandbox with no carrier", true, "", "", testContainer + "\n"},
+		{"a sandbox with a carrier", true, "printf '123\\t456\\n'", reasonHeldCarrier, testContainer + "\n"},
+		{"neither docker nor podman", false, "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			log := filepath.Join(t.TempDir(), "probed.log")
+			if tc.docker {
+				exectest.WriteExecutable(t, filepath.Join(bin, "docker"),
+					"#!/bin/sh\nif [ \"$1\" = ps ]; then printf '%s\\n' "+testContainer+" foreign-db; exit 0; fi\n"+
+						"echo \"$4\" >> "+exectest.ShellQuote(log)+"\n"+tc.exec+"\n")
+			}
+			seams := world{herdr: map[string]herdr.Result{"42-refine": herdr.Absent}}.seams()
+			seams.Runtimes, seams.RunningContainers, seams.LaunchProcesses = nil, nil, nil
+			s, dir := newTestStore(t, seams)
+			k := testKey()
+			setupRecord(t, s, k, BackendHerdr, false)
+			t.Setenv("PATH", bin)
+
+			res, err := s.Lookup(context.Background(), k)
+
+			assertReserved(t, dir, k, res, err, tc.reason)
+			if got, _ := os.ReadFile(log); string(got) != tc.probed {
+				t.Errorf("probed containers = %q, want %q", got, tc.probed)
+			}
+		})
+	}
 }
 
 func (l *probeLog) assert(t *testing.T, want ...string) {

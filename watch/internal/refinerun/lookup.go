@@ -29,8 +29,10 @@ type Seams struct {
 	// LaunchProcesses finds the processes carrying a launch ID in a container
 	// (sandbox.ListLaunchProcesses).
 	LaunchProcesses func(ctx context.Context, runtime, container, launchID string) ([]sandbox.ProcTarget, error)
-	// RunningContainers lists a runtime's running containers
-	// (sandbox.RunningContainerNames).
+	// RunningContainers lists a runtime's running cenci sandbox containers, never
+	// a foreign one (sandbox.RunningContainerNames): to confirm that a container
+	// whose probe failed is gone, and to name the containers probed for a
+	// reservation whose launcher is gone.
 	RunningContainers func(ctx context.Context, runtime string) ([]string, error)
 	// Herdr probes a Herdr Core address or terminal name on the ambient Core
 	// (herdr.Probe). Only legacy (schema 1 and 2) records, the name probe of a
@@ -73,6 +75,12 @@ type Seams struct {
 	// KillLaunch signals every process of a sandbox launch (killLaunch: a bounded
 	// sandbox.KillLaunch with its output discarded).
 	KillLaunch func(ctx context.Context, runtime, container, launchID string) error
+	// HostLaunch scans this user's host processes for the launch ID of a
+	// reservation whose launcher is gone. Only HostClear proves no carrier.
+	HostLaunch func(launchID, launcherStart string) HostScan
+	// Runtimes lists the installed container runtimes; with none there is no
+	// container to probe.
+	Runtimes func() []string
 }
 
 func (s Seams) withDefaults() Seams {
@@ -124,7 +132,23 @@ func (s Seams) withDefaults() Seams {
 	if s.KillLaunch == nil {
 		s.KillLaunch = killLaunch
 	}
+	if s.HostLaunch == nil {
+		s.HostLaunch = scanHost
+	}
+	if s.Runtimes == nil {
+		s.Runtimes = installedRuntimes
+	}
 	return s
+}
+
+// installedRuntimes is the real Runtimes. AvailableRuntimes errors only when
+// neither runtime is on PATH, which counts as no containers.
+func installedRuntimes() []string {
+	runtimes, err := sandbox.AvailableRuntimes()
+	if err != nil {
+		return nil
+	}
+	return runtimes
 }
 
 // HostState is one reading of a host process.
@@ -462,12 +486,73 @@ func (s *Store) launchProcs(ctx context.Context, rec Record) verdict {
 	return unproven
 }
 
+// Reasons that hold a reservation whose launcher is gone
+// (Result.HeldReservation), one per cause. Each is fixed.
+const (
+	reasonHeldCarrier           = "the reserving launcher died and a process still carries the run's launch ID"
+	reasonHeldHostUnproven      = "the reserving launcher died and the host processes cannot be listed"
+	reasonHeldHostUnreadable    = "the reserving launcher died and a newer host process cannot be read"
+	reasonHeldHostHidden        = "the reserving launcher died and the host process list cannot be read in full"
+	reasonHeldUnlisted          = "the reserving launcher died and the running sandbox containers cannot be listed"
+	reasonHeldSandboxUnreadable = "the reserving launcher died and a sandbox container's processes cannot be read"
+	reasonHeldTimeout           = "the reserving launcher died and the process checks ran out of time"
+)
+
+// HeldReservation reports an Unknown about a reservation whose launcher is gone
+// and whose program cannot be proven gone, so a caller can name the manual step.
+func (r Result) HeldReservation() bool {
+	switch r.Reason {
+	case reasonHeldCarrier, reasonHeldHostUnproven, reasonHeldHostUnreadable, reasonHeldHostHidden,
+		reasonHeldUnlisted, reasonHeldSandboxUnreadable, reasonHeldTimeout:
+		return r.State == Unknown
+	}
+	return false
+}
+
+// reservationHeld returns why the program of a dead Herdr reservation cannot be
+// proven gone, or "" when the host scan and every running sandbox container
+// prove it. A reserved record names no container, so each one is probed. It
+// stops at the first answer that keeps the slot.
+func (s *Store) reservationHeld(ctx context.Context, rec Record) string {
+	switch s.seams.HostLaunch(rec.LaunchID, rec.LauncherStart) {
+	case HostClear:
+	case HostCarries:
+		return reasonHeldCarrier
+	case HostUnreadable:
+		return reasonHeldHostUnreadable
+	case HostHidden:
+		return reasonHeldHostHidden
+	default:
+		return reasonHeldHostUnproven
+	}
+	for _, runtime := range s.seams.Runtimes() {
+		names, err := s.seams.RunningContainers(ctx, runtime)
+		if err != nil {
+			return reasonHeldUnlisted
+		}
+		for _, name := range names {
+			probed := rec
+			probed.Runtime, probed.Container = runtime, name
+			switch s.launchAlive(ctx, probed) {
+			case yes:
+				return reasonHeldCarrier
+			case unproven:
+				return reasonHeldSandboxUnreadable
+			}
+		}
+	}
+	return ""
+}
+
 // classifyReserved judges a run that recorded no pane or address yet (P18). A
 // live reserver is still launching. A dead one (pid gone, or its /proc start
-// time changed) may have spawned the window or terminal before it died, so it
-// is released only when nothing named by the record's own Name exists: the bare
+// time changed) may have spawned the window or terminal before it died. It is
+// released only when nothing named by the record's own Name exists: the bare
 // <n>-<workflow> (<n>-refine, <n>-implement) or, for a Herdr PR workflow, the
-// repo-scoped <n>-<workflow>-<8 hex>.
+// repo-scoped <n>-<workflow>-<8 hex>. A Herdr program can also outlive its
+// terminal name, so a Herdr reservation further needs the host scan and every
+// running sandbox container to prove that no process carries its launch ID; a
+// tmux reservation is judged by its windows alone.
 func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string) {
 	if !capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
 		return Starting, "the reserving launcher is still running"
@@ -482,6 +567,15 @@ func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string
 		// reserver that dies between spawn and Confirm is wrongly released.
 		if s.probeHerdr(ctx, rec.Socket, rec.Name) != herdr.Absent {
 			return Unknown, "the reserving launcher died and a Herdr terminal of this run may exist"
+		}
+		held := s.reservationHeld(ctx, rec)
+		// An ended context cut the probes short: it proves nothing, whatever they
+		// answered.
+		if ctx.Err() != nil {
+			return Unknown, reasonHeldTimeout
+		}
+		if held != "" {
+			return Unknown, held
 		}
 		return Exited, "the reserving launcher died before launching"
 	}

@@ -58,6 +58,15 @@ func TestCapacityInventory_KeepsOrFreesASlotFromTheRunEvidence(t *testing.T) {
 	exited.core, exited.procs = herdr.Absent, 0
 	silent := slotWorld()
 	silent.core = herdr.Unreachable
+	reserved := func(t *testing.T, d string) { recordRun(t, d, false) }
+	hostCarrier := byName(herdr.Absent)
+	hostCarrier.hostScan = scanning(HostCarries)
+	sandboxCarrier := byName(herdr.Absent)
+	sandboxCarrier.runtimes, sandboxCarrier.running, sandboxCarrier.procs = []string{testRuntime}, []string{testContainer}, 1
+	// An entry with no record is judged by its name alone, whatever a process
+	// carries.
+	unrecorded := sandboxCarrier
+	unrecorded.hostScan = scanning(HostCarries)
 	cases := []struct {
 		name      string
 		setup     func(t *testing.T, dir string)
@@ -76,6 +85,10 @@ func TestCapacityInventory_KeepsOrFreesASlotFromTheRunEvidence(t *testing.T) {
 		{"no record, an unreadable sibling", brokenSibling, byName(herdr.Absent), testLaunchID, kept, true},
 		{"terminal held by another confirmed launch", func(t *testing.T, d string) { recordRun(t, d, true) }, byName(herdr.Present), otherLaunchID, gone, false},
 		{"name only reserved by another launch", func(t *testing.T, d string) { recordRun(t, d, false) }, byName(herdr.Present), otherLaunchID, kept, false},
+		{"dead reservation, nothing carries the launch ID", reserved, byName(herdr.Absent), testLaunchID, dead, false},
+		{"dead reservation, a host carrier", reserved, hostCarrier, testLaunchID, kept, false},
+		{"dead reservation, a container carrier", reserved, sandboxCarrier, testLaunchID, kept, false},
+		{"no record, processes carry the launch ID", nil, unrecorded, testLaunchID, gone, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

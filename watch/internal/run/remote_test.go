@@ -169,6 +169,9 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 			return nil, nil
 		},
 		RunningContainers: func(context.Context, string) ([]string, error) { return nil, nil },
+		// A dead reservation never reads the real process table or runtimes.
+		HostLaunch: func(string, string) refinerun.HostScan { return refinerun.HostClear },
+		Runtimes:   func() []string { return nil },
 		Herdr: func(context.Context, string) herdr.Result {
 			if w.live || w.paneOnly {
 				return herdr.Present
@@ -2608,6 +2611,44 @@ func TestRemoteUnknownWithoutAFinishedTerminalOfTheRunNeverNamesTheRemoveCommand
 				t.Errorf("recovery = %v (reason %q), want the generic line without herdr-core rm", res.Recovery, res.Reason)
 			}
 		})
+	}
+}
+
+// A reservation held because its program may still run cannot be cleared by
+// closing a terminal: the recovery line names the manual step instead.
+func TestRemoteHeldReservationNamesTheManualRecovery(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	h.store = refinerun.New(h.storeDir, refinerun.Options{Seams: refinerun.Seams{
+		Process:    func(int) (string, bool) { return "", false },
+		HerdrAt:    func(context.Context, string, string) herdr.Result { return herdr.Absent },
+		HostLaunch: func(string, string) refinerun.HostScan { return refinerun.HostCarries },
+		Runtimes:   func() []string { return nil },
+	}})
+	key := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "refine"}
+	if _, err := h.store.Reserve(context.Background(), key, refinerun.Launch{
+		LauncherPID: 4242, LauncherStart: "1000", Backend: refinerun.BackendHerdr, Socket: rcCoreSocket, LaunchID: rcLaunchID1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := h.mustRun()
+
+	requireState(t, res, StateUnknown)
+	if res.Recovery == nil {
+		t.Fatalf("no recovery line (reason %q)", res.Reason)
+	}
+	for _, want := range []string{"confirm that no terminal or process", "sandbox", "delete its record file", "watch/docs/herdr-run-identity.md", "run this command again"} {
+		if !strings.Contains(*res.Recovery, want) {
+			t.Errorf("recovery = %q, want it to say %q", *res.Recovery, want)
+		}
+	}
+	for _, never := range []string{"close the terminal named", rcLaunchID1, h.storeDir} {
+		if strings.Contains(*res.Recovery, never) {
+			t.Errorf("recovery = %q, must not say %q", *res.Recovery, never)
+		}
+	}
+	if calls := h.calls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %v, want none: nothing launches", calls)
 	}
 }
 

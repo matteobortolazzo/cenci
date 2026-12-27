@@ -1,12 +1,15 @@
 package refinerun
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -609,6 +612,45 @@ func TestHostProcLinuxReader(t *testing.T) {
 			t.Fatalf("environ read = (%q, %d), want (/proc/4242/environ, %d)", gotPath, gotLimit, hostTestEnvCap)
 		}
 	})
+	t.Run("the owner is the real uid of the status file", func(t *testing.T) {
+		install(t, func(path string, _ int) ([]byte, bool, error) {
+			if path != "/proc/4242/status" {
+				return nil, false, &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+			}
+			return []byte("Name:\tx\nUid:\t1000\t1001\t1002\t1003\nGid:\t5\t5\t5\t5\n"), false, nil
+		})
+		if uid, err := osProcOwner(4242); err != nil || uid != 1000 {
+			t.Fatalf("osProcOwner = %d, %v; want 1000", uid, err)
+		}
+		if _, err := osProcOwner(4243); !errors.Is(err, errNoProcess) {
+			t.Fatalf("missing status err = %v, want errNoProcess", err)
+		}
+	})
+	t.Run("a status file without a uid line is an error", func(t *testing.T) {
+		install(t, func(string, int) ([]byte, bool, error) { return []byte("Name:\tx\n"), false, nil })
+		if _, err := osProcOwner(4242); err == nil || errors.Is(err, errNoProcess) {
+			t.Fatalf("err = %v, want a non-gone error", err)
+		}
+	})
+	t.Run("the listing holds pid 1 and this process", func(t *testing.T) {
+		pids, err := osListPids()
+		if err != nil || !slices.Contains(pids, 1) || !slices.Contains(pids, os.Getpid()) {
+			t.Fatalf("osListPids = %d pids, %v; want 1 and %d among them", len(pids), err, os.Getpid())
+		}
+	})
+	t.Run("the kernel thread flag marks a kernel thread", func(t *testing.T) {
+		// Field 9 is the flags; 0x00200000 is PF_KTHREAD.
+		kthread := "4242 (kworker/0:0) I 2 0 0 0 -1 2097216" + strings.Repeat(" 0", 12) + " 987654 0 0 0\n"
+		install(t, func(path string, limit int) ([]byte, bool, error) {
+			if strings.HasSuffix(path, "/stat") {
+				return []byte(kthread), false, nil
+			}
+			return files(nil)(path, limit)
+		})
+		if info, err := osReadProc(4242); err != nil || !info.kernel {
+			t.Fatalf("osReadProc = %+v, %v; want a kernel thread", info, err)
+		}
+	})
 	t.Run("a missing environ file is a missing process and EACCES is not", func(t *testing.T) {
 		install(t, files(nil)) // no environ file served: ENOENT
 		if _, _, err := osReadEnv(4242); !errors.Is(err, errNoProcess) {
@@ -649,6 +691,156 @@ func TestHostProcReadBoundedStopsAtTheCap(t *testing.T) {
 	}
 	if _, _, err = readBounded(filepath.Join(dir, "missing"), 16); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing err = %v, want ErrNotExist", err)
+	}
+}
+
+// scanProc is one process of the host scan's fake table.
+type scanProc struct {
+	uid      int
+	uidErr   error
+	env      []byte
+	capped   bool
+	envErr   error
+	state    byte // 0 is 'S'
+	ticks    string
+	kernel   bool
+	statFail error
+}
+
+// fakeHostTable installs a process table. Pid 1 belongs to another user unless
+// the table names it.
+func fakeHostTable(t *testing.T, table map[int]scanProc) {
+	t.Helper()
+	me := os.Getuid()
+	if _, ok := table[1]; !ok {
+		table[1] = scanProc{uid: me + 1, envErr: syscall.EACCES, ticks: "1"}
+	}
+	fakeScanSeams(t, func() ([]int, error) { return slices.Sorted(maps.Keys(table)), nil })
+	procOwner = func(pid int) (int, error) { return table[pid].uid, table[pid].uidErr }
+	fakeHostProc(t, func(pid int) (procInfo, error) {
+		p := table[pid]
+		return procInfo{state: cmp.Or(p.state, 'S'), start: p.ticks + "@" + hostTestBoot, kernel: p.kernel}, p.statFail
+	}, func(pid int) ([]byte, bool, error) {
+		p := table[pid]
+		return p.env, p.capped, p.envErr
+	})
+}
+
+// fakeScanSeams replaces the listing and restores it and the owner seam.
+func fakeScanSeams(t *testing.T, list func() ([]int, error)) {
+	t.Helper()
+	origList, origOwner := listPids, procOwner
+	t.Cleanup(func() { listPids, procOwner = origList, origOwner })
+	listPids = list
+}
+
+func TestHostScan(t *testing.T) {
+	const launcher = "4242"
+	me := os.Getuid()
+	// "999" is before "4242" as a number and after it as a string.
+	const before, at, after = "999", "4242", "5000"
+	carrier := scanProc{uid: me, env: environ("A=b", launchEntry(hostTestID)), ticks: after}
+	denied := func(ticks string) scanProc { return scanProc{uid: me, envErr: syscall.EACCES, ticks: ticks} }
+	gone := scanProc{uid: me, envErr: errNoProcess, statFail: errNoProcess}
+	cases := []struct {
+		name     string
+		launcher string
+		table    map[int]scanProc
+		want     HostScan
+	}{
+		{"no process of this user", launcher, map[int]scanProc{}, HostClear},
+		{"another launch ID", launcher, map[int]scanProc{10: {uid: me, env: environ(launchEntry(hostTestOther)), ticks: after}}, HostClear},
+		{"a carrier", launcher, map[int]scanProc{10: carrier}, HostCarries},
+		{"a carrier after an unreadable process", launcher, map[int]scanProc{10: denied(after), 11: carrier}, HostCarries},
+		{"a match inside a capped read", launcher, map[int]scanProc{10: {uid: me, env: carrier.env, capped: true, ticks: after}}, HostCarries},
+		{"unreadable, started before the launcher", launcher, map[int]scanProc{10: denied(before)}, HostClear},
+		{"unreadable, started at the launcher's tick", launcher, map[int]scanProc{10: denied(at)}, HostUnreadable},
+		{"unreadable, started after", launcher, map[int]scanProc{10: denied(after)}, HostUnreadable},
+		{"empty launcher start", "", map[int]scanProc{10: denied(before)}, HostUnreadable},
+		{"unparsable launcher start", "soon", map[int]scanProc{10: denied(before)}, HostUnreadable},
+		{"empty environment", launcher, map[int]scanProc{10: {uid: me, ticks: after}}, HostUnreadable},
+		{"capped read without a match", launcher, map[int]scanProc{10: {uid: me, env: environ("PAD=x"), capped: true, ticks: after}}, HostUnreadable},
+		{"unreadable start", launcher, map[int]scanProc{10: {uid: me, envErr: syscall.EACCES, statFail: syscall.EIO}}, HostUnreadable},
+		{"another user's process", launcher, map[int]scanProc{10: {uid: me + 1, env: carrier.env, ticks: after}}, HostClear},
+		{"an unreadable owner of a carrier", launcher, map[int]scanProc{10: {uidErr: syscall.EACCES, env: carrier.env, ticks: after}}, HostCarries},
+		{"an unreadable owner and environment", launcher, map[int]scanProc{10: {uidErr: syscall.EACCES, envErr: syscall.EACCES, ticks: after}}, HostUnreadable},
+		{"missing at the owner read", launcher, map[int]scanProc{10: {uidErr: errNoProcess, envErr: errNoProcess, statFail: errNoProcess}}, HostClear},
+		{"missing at the environment read", launcher, map[int]scanProc{10: gone}, HostClear},
+		{"missing at the stat read", launcher, map[int]scanProc{10: {uid: me, envErr: syscall.EACCES, statFail: errNoProcess}}, HostClear},
+		{"a zombie", launcher, map[int]scanProc{10: {uid: me, state: 'Z', ticks: after}}, HostClear},
+		// A root-run cenci owns the kernel threads, which read an empty environment.
+		{"a kernel thread of this user", launcher, map[int]scanProc{10: {uid: me, kernel: true, ticks: after}}, HostClear},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeHostTable(t, tc.table)
+			if got := scanHost(hostTestID, tc.launcher); got != tc.want {
+				t.Fatalf("scanHost = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHostScanUnprovenListing(t *testing.T) {
+	cases := []struct {
+		name string
+		id   string
+		pids []int
+		err  error
+		want HostScan
+	}{
+		{"a listing that fails", hostTestID, nil, syscall.EACCES, HostUnproven},
+		{"a listing without pid 1", hostTestID, []int{10}, nil, HostHidden},
+		{"a malformed launch ID", "short", []int{1}, nil, HostUnproven},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeScanSeams(t, func() ([]int, error) { return tc.pids, tc.err })
+			procOwner = func(int) (int, error) { return os.Getuid() + 1, nil }
+			if got := scanHost(tc.id, "4242"); got != tc.want {
+				t.Fatalf("scanHost = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// The real scan against a real child. The launch ID is random because other test
+// packages run in parallel and reuse the fixed ones.
+func TestHostScanRealProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		if got := scanHost(hostTestID, ""); got != HostUnproven {
+			t.Fatalf("scanHost = %d, want HostUnproven where no environment is readable", got)
+		}
+		return
+	}
+	id, err := sandbox.NewLaunchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sleep", "60")
+	cmd.Env = append(os.Environ(), launchEntry(id))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+
+	// A process just after Start can show an empty environment (waitLaunchEnv).
+	deadline := time.Now().Add(2 * time.Second)
+	got := scanHost(id, "")
+	for got != HostCarries && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		got = scanHost(id, "")
+	}
+	if got != HostCarries {
+		t.Fatalf("scanHost = %d, want the live child found", got)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	// Not HostClear: an unrelated unreadable process may make the answer unproven.
+	if got := scanHost(id, ""); got == HostCarries {
+		t.Fatal("scanHost still finds the exited child")
 	}
 }
 

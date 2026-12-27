@@ -3,6 +3,7 @@ package refinerun
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,7 +35,7 @@ func osReadProc(pid int) (procInfo, error) {
 	if err != nil {
 		return procInfo{}, err
 	}
-	return procInfo{ppid: st.ppid, state: st.state, start: st.ticks + "@" + boot}, nil
+	return procInfo{ppid: st.ppid, state: st.state, start: st.ticks + "@" + boot, kernel: st.kernel}, nil
 }
 
 // osReadEnv reads at most maxEnvironBytes of /proc/<pid>/environ. capped
@@ -45,6 +46,31 @@ func osReadEnv(pid int) ([]byte, bool, error) {
 		return nil, false, classifyProcErr(err)
 	}
 	return data, capped, nil
+}
+
+// osListPids lists the process IDs under /proc.
+func osListPids() ([]int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, errProcUnreadable
+	}
+	var pids []int
+	for _, e := range entries {
+		if pid, err := strconv.Atoi(e.Name()); err == nil && pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids, nil
+}
+
+// osProcOwner reads a process's real uid from its status file. The owner of the
+// /proc files will not do: those of a non-dumpable process belong to root.
+func osProcOwner(pid int) (int, error) {
+	data, _, err := readProcFile("/proc/"+strconv.Itoa(pid)+"/status", maxStatusBytes)
+	if err != nil {
+		return 0, classifyProcErr(err)
+	}
+	return parseStatusUID(data)
 }
 
 // readBootID reads and validates the kernel boot id.

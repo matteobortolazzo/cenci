@@ -1443,19 +1443,24 @@ reservation set.
 **Recovery from an unknown launch.** The log line names the terminal. Find it by
 name in `herdr-core ls`; once it has finished, run `herdr-core rm <address>`; then
 restart the process that launched it. If no terminal is listed, first check that
-no process of the run is alive, then restart: after the restart, a name Core
-reports absent frees the slot, even under a live program.
+no process of the run is alive, then restart. After the restart the reserved record
+frees the slot only when Core reports the name absent, the host scan proves no
+carrier and every running sandbox container proves none
+([the rule](herdr-run-identity.md#verdict-set)). Anything unproven keeps the slot;
+see [Recovering a held reservation](herdr-run-identity.md#recovering-a-held-reservation).
 
 - `herdr-core ls` and `herdr-core rm` need `HC_SOCKET` set to the Core the run was
   launched on.
 - The daemon is restarted with `cenci daemon restart`. A
   `cenci dispatch --interval` loop is restarted itself. A `cenci dispatch --once`
-  launch needs no restart: its process has already exited. That makes `--once`
-  weaker: only the two-minute launch grace protects a run whose terminal name
-  Core does not list, and after it the slot frees, even under a live program.
+  launch needs no restart: its process has already exited. After the two-minute
+  launch grace, the same three checks apply to its reserved record.
+- The grace still covers a `herdr-core` child that has not started the program yet.
+  A ledger entry with no run record is still freed by an absent name alone.
 - Restarting while the terminal is live is safe: the slot stays held and nothing
   is launched twice.
-- The slot frees on the next real pass, and the quota unit stays charged.
+- A slot that is free to go frees on the next real pass, and the quota unit stays
+  charged.
 
 If the ledger confirmation fails twice after a successful launch, the entry stays
 reserved and nothing is launched again. A later pass of the same process confirms

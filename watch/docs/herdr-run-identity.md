@@ -173,13 +173,110 @@ unreadable probe never proves anything. The rule is the same for the fleet store
 (`NewForFleet`).
 
 A `reserved` record is `starting` while its launcher is alive. After the launcher
-died it is `exited` only when no terminal of that name exists, and `unknown`
-otherwise (the fleet store always says `unknown`).
+died, a tmux record is `exited` only when no window of its name exists. A Herdr
+record, a legacy one included, is `exited` only when all three hold:
+
+1. Core reports the terminal name absent.
+2. A scan of this user's host processes proves that none carries
+   `CENCI_RUN_LAUNCH_ID=<launch ID>`.
+3. A probe of every running cenci sandbox container, on every installed runtime,
+   finds no process carrying `CENCI_LAUNCH_ID=<launch ID>`.
+
+The checks run in that order and stop at the first that keeps the slot. Anything
+unproven is `unknown`, which keeps the record and its slot
+([what holds it](#dead-herdr-reservations)). **macOS never proves a dead Herdr
+reservation exited**: process environments cannot be read there. The fleet store
+(`cenci fleet`, on the controller and on a worker) answers `unknown` for any dead
+reserver before the name, host and container probes.
 
 `cenci run` reports `launched`, `active`, `starting` or `unknown` with the verdict
 beside it, and never prints `exited`: it relaunches and reports `previous:
 finished`. `cenci runs` shows `starting`, `active`, `exited` or `unknown`, and shows
 `active` only for a verified run.
+
+## Dead Herdr reservations
+
+If Core may still have the terminal, the reason is `the reserving launcher died
+and a Herdr terminal of this run may exist`, with the ordinary recovery line. With
+the name absent, these reasons hold the reservation:
+
+| Reason | Cause |
+|---|---|
+| `the reserving launcher died and a process still carries the run's launch ID` | A host or sandbox process carries it |
+| `the reserving launcher died and the host processes cannot be listed` | The process list cannot be read, always so on macOS |
+| `the reserving launcher died and a newer host process cannot be read` | A process of this user, started at or after the launcher, has an environment that is unreadable, empty, or over 256 KiB with no match in the part read. With no launcher start recorded, any unreadable process holds |
+| `the reserving launcher died and the host process list cannot be read in full` | The list has no pid 1, as with `hidepid` |
+| `the reserving launcher died and the running sandbox containers cannot be listed` | An installed runtime does not answer, even if the other does |
+| `the reserving launcher died and a sandbox container's processes cannot be read` | A probe failed on a container still listed, or found no match beside unreadable processes of any age |
+| `the reserving launcher died and the process checks ran out of time` | The lookup's context ended during the checks |
+
+The host scan skips another user's process (the real uid in its `status` file; an
+unreadable owner counts as this user's). An unreadable process does not block when
+it has vanished, is a zombie or dead, is a kernel thread or started before the
+launcher. A container that stops during its probe holds nothing once a second
+listing no longer names it.
+
+For these reasons `cenci run` prints this recovery line: `confirm that no terminal
+or process of this run remains on the host or in a sandbox, delete its record file
+as described in watch/docs/herdr-run-identity.md, then run this command again`.
+
+### False holds
+
+The hold has no time limit. These can keep a reservation after its run is over:
+
+- any newer unreadable process of this user, such as another Codex session or a
+  browser, for as long as it lives;
+- a daemon, Core server or tmux server started from inside the run: it inherits the
+  launch ID and counts as a carrier;
+- a hidden process table, or a container runtime that does not answer;
+- on macOS, everything: the record stays until it is removed by hand.
+
+Whether processes in rootless Podman or Sysbox containers can be read from the
+host is unverified; one that cannot holds as above.
+
+### Residual false exits
+
+The three checks can miss a program that is still running:
+
+- a process that changed uid is skipped as another user's;
+- a child that dropped the launch-ID variable matches nothing;
+- a process that forks after the listing and exits before it is read can hide its
+  child, on the host and in a container;
+- a container process whose environment reads empty, for instance in the middle of
+  an exec, counts there as not carrying the ID (the host scan holds instead);
+- a runtime missing from the reader's `PATH`, or a sandbox in an engine context the
+  reader's `docker` or `podman` does not list, counts as no containers. So does a
+  container that is not a cenci sandbox, which is never probed;
+- a `herdr-core` child that has not started the program yet is covered only by the
+  capacity ledger's 2-minute grace (`CoreLaunchGrace`); `cenci run`'s own lookup
+  has none.
+
+## Recovering a held reservation
+
+1. `cenci runs ls` shows the run's repository, number, workflow and reason.
+2. Confirm that nothing of the run remains: no terminal named
+   `<number>-<workflow>` or `<number>-<workflow>-<8 hex>` in `herdr-core ls` (set
+   `HC_SOCKET` for a run on another Core), and no process of it on the host or in
+   any sandbox (`cenci sandbox ls`). An installed docker or podman that does not
+   answer keeps every dead reservation held, even when the other one works, so
+   start it or check by hand that none of its sandboxes runs the program.
+3. If the daemon was started from inside the run, run `cenci daemon restart` from a
+   shell outside it. Run `cenci runs ls` again: once the run reads `exited`, the
+   next `cenci run` replaces the record and nothing needs deleting.
+4. Otherwise compute the record's file name. Type the repository in lower case:
+
+   ```bash
+   printf '%s\0%s\0%s' acme/widgets 42 refine | shasum -a 256
+   ```
+
+5. Delete that one file from `$XDG_STATE_HOME/cenci/refine-runs/` (default
+   `~/.local/state/cenci/refine-runs/`), then run the command again:
+
+   ```bash
+   rm "${XDG_STATE_HOME:-$HOME/.local/state}/cenci/refine-runs/<sha256-hex>.json"
+   ```
+
+A capacity slot kept for the run then frees once Core reports its name absent.
 
 ## Herdr Core behavior
 
@@ -209,8 +306,10 @@ So a non-zero `herdr-core` exit never proves that nothing runs. Dispatch keeps t
 slot and the run record after every non-zero exit of a started `herdr-core`, and
 releases them only when `herdr-core` could not start
 (`dispatch-reconcile.md`, "Herdr Core launch results"). **Remaining limit**: once
-the launching process restarts, a terminal name Core reports absent frees the
-slot, so the operator first checks that no process of the run is alive.
+the launching process restarts, the reserved record follows the
+[dead-reservation rule](#verdict-set), which has
+[residual false exits](#residual-false-exits), so the operator first checks that no
+process of the run is alive.
 
 ## What each consumer must do
 
