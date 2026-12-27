@@ -73,7 +73,7 @@ func (s *Store) Owned(ctx context.Context) ([]OwnedRun, error) {
 // returned, so an incomplete set still shows.
 func (s *Store) OwnedAt(ctx context.Context, probe func(OwnedRun) bool) ([]OwnedRun, error) {
 	return ownedRuns(s.list(ctx, func(rec Record) bool {
-		run, ok := ownedRunOf(Entry{Handle: handleOf(rec.Generation), Result: result(Unknown, reasonOwnedUnchecked, rec)})
+		run, ok := ownedRunOf(Entry{Handle: HandleOf(rec.Generation), Result: result(Unknown, reasonOwnedUnchecked, rec)})
 		return ok && probe(run)
 	}))
 }

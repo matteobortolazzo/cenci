@@ -16,6 +16,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -390,10 +391,14 @@ type admitter struct {
 	// stopTried records that the pass attempted to stop an earlier worker's
 	// terminal, so every held ticket is re-read before it launches.
 	stopTried bool
+
+	// launchIDs is the launch ID of each Core reservation, by holder ID: the
+	// ledger entry and the run record name one launch.
+	launchIDs map[string]string
 }
 
 func newAdmitter(cfg Config, deps dispatchDeps, modes localmode.Index, sockets, dirByRepo map[string]string, out io.Writer) *admitter {
-	return &admitter{cfg: cfg, deps: deps, ledger: capacityLedgerFn(), modes: modes, sockets: sockets, dirByRepo: dirByRepo, out: out}
+	return &admitter{cfg: cfg, deps: deps, ledger: capacityLedgerFn(), modes: modes, sockets: sockets, dirByRepo: dirByRepo, out: out, launchIDs: map[string]string{}}
 }
 
 // observe reads, once per pass and before any ledger lock is taken, what the
@@ -472,7 +477,7 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 	if err != nil {
 		return nil, "capacity launch target unresolved: resolving the launch directory: " + err.Error()
 	}
-	decision, err := a.admitInFlight(capacity.Request{
+	req := capacity.Request{
 		Kind:       kindOf(d),
 		Repo:       d.Ticket.Repo,
 		Ticket:     d.Ticket.Number,
@@ -483,7 +488,17 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 		Limits:     limits,
 		Obs:        obs,
 		DailyLimit: a.cfg.DailyQuota,
-	})
+	}
+	if coreDispatch {
+		// The launch ID is minted before Admit, and the entry uses the run's
+		// terminal name: `cenci run` accepts only a matching entry.
+		launchID, err := sandbox.NewLaunchID()
+		if err != nil {
+			return nil, "capacity request invalid: generating the launch ID: " + err.Error()
+		}
+		req.Socket, req.Window, req.LaunchID = capacity.CoreSocket, coreTerminalName(d.Ticket), launchID
+	}
+	decision, err := a.admitInFlight(req)
 	switch {
 	case errors.Is(err, capacity.ErrInvalidRequest):
 		return nil, "capacity request invalid: " + err.Error()
@@ -491,6 +506,9 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 		return nil, unreadableLedger(a.ledger, err)
 	case !decision.Admitted:
 		return nil, decision.Reason
+	}
+	if req.LaunchID != "" {
+		a.launchIDs[decision.Permit.HolderID] = req.LaunchID
 	}
 	return &decision.Permit, ""
 }
@@ -755,14 +773,27 @@ func (a *admitter) release(permit *capacity.Permit, number int) {
 	}
 }
 
-// confirm hands a permit over to the worker's deterministic window. A failed
+// confirm hands a permit over to the worker's deterministic window.
+func (a *admitter) confirm(permit *capacity.Permit, d Decision) {
+	a.confirmAs(permit, d, capacity.Confirmation{Socket: a.sockets[d.Ticket.Repo], Window: windowNameOf(d.Ticket.Number)})
+}
+
+// confirmCore is confirm for a Herdr Core worker: the run's terminal name, the
+// launch ID minted at admission and, once the run is confirmed, its handle.
+func (a *admitter) confirmCore(permit *capacity.Permit, d Decision, handle string) {
+	a.confirmAs(permit, d, capacity.Confirmation{
+		Socket: capacity.CoreSocket, Window: coreTerminalName(d.Ticket), LaunchID: a.launchIDs[permit.HolderID], RunHandle: handle,
+	})
+}
+
+// confirmAs confirms a permit to target in the launch directory. A failed
 // confirm is retried once if it was transient, then reported: the entry stays
 // reserved, which holds the slot (conservative; see reservedUntil). A permit that
 // is no longer held is its own message: a reserved entry whose launcher (this
 // process) is alive is never released by an inventory, so its entry is missing
 // because ledger.json was removed, reset or replaced. Nothing stays reserved
 // then, and the worker is counted only while the daemon sees it running.
-func (a *admitter) confirm(permit *capacity.Permit, d Decision) {
+func (a *admitter) confirmAs(permit *capacity.Permit, d Decision, target capacity.Confirmation) {
 	if permit == nil {
 		return
 	}
@@ -770,8 +801,8 @@ func (a *admitter) confirm(permit *capacity.Permit, d Decision) {
 	number := d.Ticket.Number
 	dir, err := launchDir(a.dirByRepo[d.Ticket.Repo])
 	if err == nil {
-		confirmation := capacity.Confirmation{Socket: a.sockets[d.Ticket.Repo], Window: windowNameOf(number), Dir: dir}
-		err = settleOnce(func() error { return a.ledger.Confirm(*permit, confirmation) })
+		target.Dir = dir
+		err = settleOnce(func() error { return a.ledger.Confirm(*permit, target) })
 	}
 	switch {
 	case errors.Is(err, capacity.ErrNotHeld):

@@ -386,6 +386,10 @@ func TestInventory_HandleIsDerivedFromTheGenerationAndRevealsNothingOfIt(t *test
 		if e.Handle != wantHandle(gen) || !ValidHandle(e.Handle) {
 			t.Errorf("#%d handle = %q; want the documented derivation %q", e.Result.Record.Issue, e.Handle, wantHandle(gen))
 		}
+		// Dispatch derives a run's handle itself, from Reserve's generation (#2140).
+		if HandleOf(gen) != e.Handle || HandleOf("") != "" {
+			t.Errorf("HandleOf = %q and %q for no generation; want the listed handle %q and none", HandleOf(gen), HandleOf(""), e.Handle)
+		}
 		handles[e.Handle] = true
 		for i := 0; i+6 <= len(e.Handle); i++ {
 			if strings.Contains(gen, e.Handle[i:i+6]) {

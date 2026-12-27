@@ -48,11 +48,11 @@ var handlePattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // only form Inspect and Probe resolve (no prefix, no case folding).
 func ValidHandle(handle string) bool { return handlePattern.MatchString(handle) }
 
-// handleOf is a run's handle: the first 16 hex of SHA-256(handleDomain,
+// HandleOf is a run's handle: the first 16 hex of SHA-256(handleDomain,
 // generation), derived from nothing else. It is opaque, never reveals the
 // generation and changes with every new reservation of the key. A schema 1 record
 // has no generation and so no handle ("").
-func handleOf(generation string) string {
+func HandleOf(generation string) string {
 	if generation == "" {
 		return ""
 	}
@@ -142,7 +142,7 @@ func (s *Store) entryOf(ctx context.Context, nr namedRecord) (Entry, error) {
 	rec := nr.rec
 	public := rec
 	public.Generation = ""
-	handle := handleOf(rec.Generation)
+	handle := HandleOf(rec.Generation)
 	if rec.Schema != schemaVersion {
 		return Entry{Handle: handle, Result: result(Unknown, reasonLegacyReadOnly, public)}, nil
 	}
@@ -189,7 +189,7 @@ func (s *Store) resolveHandle(handle string) (namedRecord, error) {
 	}
 	var found []namedRecord
 	for _, nr := range recs {
-		if subtle.ConstantTimeCompare([]byte(handleOf(nr.rec.Generation)), []byte(handle)) == 1 {
+		if subtle.ConstantTimeCompare([]byte(HandleOf(nr.rec.Generation)), []byte(handle)) == 1 {
 			found = append(found, nr)
 		}
 	}

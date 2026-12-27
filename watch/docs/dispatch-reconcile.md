@@ -1406,6 +1406,59 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   are unchanged. When the limits themselves cannot be read the reserve is unknown and the
   line carries no suffix.
 
+## Herdr Core launch results (#2140)
+
+`coretarget.go` can start a dispatch worker on Herdr Core under the slot and quota
+unit the pass reserved. It is **off**: the switch is a package variable that only
+tests set, and #1681 replaces it with the configured-mode rule. With it off, every
+dispatch launch is on tmux and none of the Core options is added. A dry run
+previews the tmux command either way.
+
+With it on, the entry is admitted under `herdr-core` with the run's
+repository-scoped terminal name and a launch ID minted before `Admit`. The launch
+goes through `run.RunResult` with that reservation, the enrolled repository and no
+caller app space, and Core's own output is discarded. The launch mark is always
+written, quota or not. The result comes from what a run-store wrapper saw, never
+from error text:
+
+| Observed | Slot, unit, record | Resume label | Pass error |
+|---|---|---|---|
+| The run record was confirmed, whatever a later step returned | Entry confirmed with the run handle | `Working` | none |
+| Nothing was reserved (another run, a launch that cannot be tracked, an unreadable ledger or store), or the launch mark failed | Slot and unit returned, no new record | back to `Input Needed` | none |
+| Refused before the spawn, or `herdr-core` could not start | All returned | back to `Input Needed` | none |
+| Anything else: a timeout, a signal, a non-zero `herdr-core` exit, a bad receipt, a refused confirm, a success with no tracked result | Entry confirmed without a handle, unit charged, record left as it is | stays `Working` | unknown launch |
+
+A non-zero exit is unknown because a launched program survives a killed Core
+server (`herdr-run-identity.md`, "Herdr Core behavior"), and an exit code cannot
+tell that from a refusal. So the wrapper holds back the release `internal/run`
+asks for until the launch returns. The unknown-launch error keeps `RunLoop`
+ticking: it is the launching process's liveness that holds the slot. One
+exception to the last row: when a success has no tracked result and the launch
+mark cannot be written, the entry stays `reserved` and only the running process
+keeps it from being released. `internal/run` cannot produce that result with a
+reservation set.
+
+**Recovery from an unknown launch.** The log line names the terminal. Find it by
+name in `herdr-core ls`; once it has finished, run `herdr-core rm <address>`; then
+restart the process that launched it. If no terminal is listed, first check that
+no process of the run is alive, then restart: after the restart, a name Core
+reports absent frees the slot, even under a live program.
+
+- `herdr-core ls` and `herdr-core rm` need `HC_SOCKET` set to the Core the run was
+  launched on.
+- The daemon is restarted with `cenci daemon restart`. A
+  `cenci dispatch --interval` loop is restarted itself. A `cenci dispatch --once`
+  launch needs no restart: its process has already exited. That makes `--once`
+  weaker: only the two-minute launch grace protects a run whose terminal name
+  Core does not list, and after it the slot frees, even under a live program.
+- Restarting while the terminal is live is safe: the slot stays held and nothing
+  is launched twice.
+- The slot frees on the next real pass, and the quota unit stays charged.
+
+If the ledger confirmation fails twice after a successful launch, the entry stays
+reserved and nothing is launched again. A later pass of the same process confirms
+it without its handle, so its slot frees only when the run exits.
+
 ## Default hold and pre-launch re-read (#1783)
 
 **Default hold.** `defaultHoldSkip` (`filter.go`) is pure and runs as `decideTicket`'s

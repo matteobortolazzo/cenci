@@ -196,9 +196,21 @@ on a newer Core.
 | `server stop` and `server start` with `keep` set | Same address, name and `created_ms`, a new pid running `/bin/sh` | `unknown`, no second launch |
 | An attached operator hangs up | Same pid, still `live` | `active`, `verified` |
 | A second `run` with a live terminal's `--name` | Refused | The launch is refused |
+| The server is SIGKILLed | The program keeps running under its terminal's holder process (`coreInstance` is that holder, not the server). A later `get` starts a server that takes the terminal back: same address and pid, `live` | `active`, `verified`, no second launch |
 
 Right after `server start`, a kept terminal briefly reads `state: live`, `pid: null`,
 `reason: server_stop` with the old argv. **`live` alone is not proof** of anything.
+
+The SIGKILL row covers Core 0.1.23 and a host program only, not a sandboxed launch
+and not a program that ignores a hangup. In the observed run Core reported the
+terminal name present afterwards; an absent name was not observed.
+
+So a non-zero `herdr-core` exit never proves that nothing runs. Dispatch keeps the
+slot and the run record after every non-zero exit of a started `herdr-core`, and
+releases them only when `herdr-core` could not start
+(`dispatch-reconcile.md`, "Herdr Core launch results"). **Remaining limit**: once
+the launching process restarts, a terminal name Core reports absent frees the
+slot, so the operator first checks that no process of the run is alive.
 
 ## What each consumer must do
 
