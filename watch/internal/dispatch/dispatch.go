@@ -573,7 +573,14 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		}
 	}
 
+	// Only a real pass reads tmux to scope sibling serialization's window match.
+	var windowRepos map[WindowRef]string
+	if !dryRun {
+		windowRepos = resolveWindowRepos(cfg.Repos, deps.Tickets, deps.Snapshot, "dispatch", out)
+	}
+
 	decisions := decide(Inputs{
+		WindowRepos:               windowRepos,
 		Tickets:                   deps.Tickets,
 		Plans:                     deps.Plans,
 		Snapshot:                  deps.Snapshot,

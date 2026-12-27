@@ -2816,9 +2816,28 @@ fan-out, not by this cap.
   answers. The grace is a heuristic: an orphaned `herdr-core` child slower than that can
   still create a terminal that is not counted. One entry absorbs at most one
   joined daemon session, so the agent's own session is not counted twice. The
-  finished-worker release below never frees a Core entry. Reading the run
-  evidence takes no lock, but probing an entry can start Core (`herdr-core get`), from
+  finished-worker release below never frees a Core entry; the handoff below does. Reading the
+  run evidence takes no lock, but probing an entry can start Core (`herdr-core get`), from
   `cenci dispatch status` too.
+- **Finished Herdr Core workers (#2053).** Inert until dispatch launches on Core (#1681): no
+  production path creates a dispatch Core entry yet. Once a worker's run is verified `done`
+  and its ticket carries `In Review`, `Input Needed` or `Planned` without `Working` (or the run
+  reads `workflow complete`), its slot is freed once, and its terminal stays open. When the
+  next launch of that ticket passes every other gate, dispatch re-reads the issue (open,
+  yours alone, `Input Needed` for a resume or `Planned` otherwise, no `Working` or default
+  hold) and the run (`done`), stops the terminal and launches only once the old run is proven
+  gone and the pre-launch re-read passes again. **It kills an idle finished terminal even if
+  you are attached to it and have typed text without sending it; that text is lost.**
+  Otherwise nothing is launched, labels stay, the slot and quota unit are returned and the
+  ticket is skipped with one of these reasons:
+
+  ```
+  capacity held: the earlier worker's terminal is not proven finished; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise see the logged cause
+  capacity held: the earlier worker's terminal was stopped but is not proven gone; check `cenci runs ls`: if it still lists the run as active, `cenci runs stop <handle>`, otherwise `cenci sandbox reap-orphans`
+  ```
+
+  No other terminal is closed: not a run you started, not a babysit worker. See
+  [`docs/dispatch-reconcile.md`](docs/dispatch-reconcile.md).
 - **Branch writer.** Inside the same locked section, a dispatch launch is refused with
   `branch writer active` when a babysit repair holds the ticket's recorded pipeline branch,
   and a babysit repair is deferred with the same reason when a dispatch worker holds the
@@ -2865,7 +2884,7 @@ fan-out, not by this cap.
   unreadable or incomplete tmux listing) keep their slot. The pass logs `dispatch: capacity:
   released the <kind> reservation of "<owner/repo>#<n>" (finished at In Review; window
   "<name>" stays open)` (`reconcile:` in the reconcile pass, and `finished at Input Needed`
-  for that label). Nothing is closed or killed: a human who types into the released window
+  for that label). For a tmux entry nothing is closed or killed: a human who types into the released window
   turns its session `running`, and it counts as one unaccounted slot again. A crashed run
   is unchanged: a window whose every pane is dead is released by the rule above with its
   `(no worker window ...)` line, and a live pane whose ticket still carries `Working` keeps
@@ -3110,7 +3129,9 @@ launch that cannot read the config prints one `Warning: cannot read planning.att
 **Pane mode is still unattended (#1630).** A dispatched Claude session for a
 `repos[].stopQuestions: "pane"` repo carries `CENCI_STOP_QUESTIONS=pane` beside the unchanged
 `CENCI_ATTENDED=0` pin, and the sandbox launcher forwards it only when its own environment
-holds exactly `pane` and the resolved attended value is `0`. The variable changes nothing
+holds exactly `pane` and the resolved attended value is `0`. A Herdr Core launch clears an
+inherited value and sets it only when the launch is unattended and pane mode is set
+(#2053). The variable changes nothing
 in the rules above: a session answering a stop question in its pane is never counted as a
 human. `cenci pipeline plan --approve` still refuses an unrecorded, held or changed plan,
 `cenci dispatch approve` still refuses (releasing a held plan from the pane is not
@@ -3882,7 +3903,11 @@ verify the PR inventory.
 A `Working` ticket is treated as stranded only when **all** hold: it has no live tmux
 window (gone, or `stopped`; or, when the ticket has a recorded sandbox launch, no live
 launch — see "Launch-ID liveness" below), no open linked PR,
-and that signal has held continuously for `gracePeriod`. When it strands:
+and that signal has held continuously for `gracePeriod`. A window counts for a ticket unless
+it is positively another enrolled repository's (#2053). With no window visible, recovery also
+waits while the capacity ledger holds a Herdr Core entry or handoff mark for the ticket, or
+the daemon reports owned runs incomplete; a dead recorded launch still recovers. The
+reconciler logs `reconcile: recovery deferred for ...`. When it strands:
 
 - **under `retryBudget`** → `Working` → `Planned` plus an attempt comment; the plan file
   still exists, so the ticket re-enters the dispatch queue naturally;

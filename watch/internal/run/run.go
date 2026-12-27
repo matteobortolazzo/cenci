@@ -185,7 +185,9 @@ type Opts struct {
 	// stop question in its own pane. It is honored only together with
 	// Unattended: a launch without the pin carries neither variable, so pane
 	// mode can never exist without CENCI_ATTENDED=0 and never counts as a human.
-	// dispatch decides who sets it (Claude launches of pane repos only).
+	// dispatch decides who sets it (Claude launches of pane repos only). On Herdr
+	// Core (#2053) the launcher script also clears an inherited value, and an
+	// unattended pane launch sets it through `env` on the agent argv.
 	StopQuestionsPane bool
 
 	// RequireExecutable refuses a missing host executable before launching a

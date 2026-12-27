@@ -50,6 +50,9 @@ type capacityLedger interface {
 	MarkLaunch(p capacity.Permit) error
 	ReleaseAbsent(p capacity.Permit, inv capacity.Inventory) (bool, error)
 	DailyUsed(now time.Time) (int, error)
+	// HandOff and DropHandoff serve a finished Core worker (#2053).
+	HandOff(holderID string, before time.Time) (bool, error)
+	DropHandoff(runHandle string) error
 }
 
 // The seams below are package variables, like runFn, so no test reaches a real
@@ -213,8 +216,9 @@ func readCapacityInventory(entries []capacity.Entry, coreReadAt time.Time) (capa
 // reconcileCapacity lets the ledger release the entries a complete tmux inventory
 // proves gone, so the next admitter, whoever it is, sees the freed slots (P20).
 // A failure is reported and changes nothing: an unreadable ledger keeps every
-// entry, and so does an inventory that failed or dropped a row (P7). A ledger with
-// no entry has nothing to judge and costs no tmux read.
+// entry, and so does an inventory that failed or dropped a row (P7). It also drops
+// the handoff marks of runs proven gone (#2053). A ledger with no entry and no
+// mark has nothing to judge and costs no tmux or Core read.
 func reconcileCapacity(out io.Writer) {
 	ledger := capacityLedgerFn()
 	readAt := capacityClock()
@@ -223,6 +227,7 @@ func reconcileCapacity(out io.Writer) {
 		logf(out, "reconcile: %s\n", unreadableLedger(ledger, err))
 		return
 	}
+	defer dropGoneMarks(ledger, snap.Handoffs, out)
 	if len(snap.Entries) == 0 {
 		return
 	}
@@ -266,9 +271,10 @@ func finishedAt(t Ticket) string {
 // entry accounts for. An entry is released only when all of these hold:
 //
 //  1. it is confirmed, of a dispatch kind (a babysit repair never is), not a Core
-//     entry (a session names its Core terminal only as an unverified hint, which
-//     never frees a slot), and last changed before readAt, the time taken just
-//     before snap was read, so a launch the snapshot cannot describe yet is kept;
+//     entry (those are handed off on their own evidence, handOffCoreWorkers: a
+//     session names its Core terminal only as an unverified hint), and last
+//     changed before readAt, the time taken just before snap was read, so a launch
+//     the snapshot cannot describe yet is kept;
 //  2. its ticket is among the pass's collected open tickets, carries In Review or
 //     Input Needed, and does not carry Working;
 //  3. at least one session of the daemon snapshot joins it under the counting
@@ -296,6 +302,7 @@ func releaseFinishedWorkers(ledger capacityLedger, tickets []Ticket, snap *watch
 		logf(out, "%s: %s\n", prefix, unreadableLedger(ledger, err))
 		return
 	}
+	handOffCoreWorkers(ledger, state.Entries, tickets, snap, readAt, prefix, out)
 	finished := map[string]string{}
 	var candidates []capacity.Entry
 	for _, e := range state.Entries {
@@ -500,7 +507,8 @@ func (a *admitter) admitInFlight(req capacity.Request) (capacity.Decision, error
 // refusal to an ActionSkip, so a refused ticket keeps exactly one skip line. It
 // returns the permits by decision index. A ticket no Decide gate let through is
 // never admitted, and neither is one the spawn loop would leave untouched for lack
-// of a session verdict.
+// of a session verdict. An admitted ticket whose earlier Herdr Core worker is not
+// proven gone is refused too (closeFinished).
 func (a *admitter) admitDecisions(decisions []Decision, eligibility map[string]SessionEligibility) map[int]*capacity.Permit {
 	permits := map[int]*capacity.Permit{}
 	for i, d := range decisions {
@@ -508,6 +516,14 @@ func (a *admitter) admitDecisions(decisions []Decision, eligibility map[string]S
 			continue
 		}
 		permit, reason := a.admit(d)
+		if permit != nil {
+			// Every gate has passed and nothing is edited or spawned yet, so a hold
+			// here gives the slot and the unmarked quota unit back (#2053).
+			if reason = a.closeFinished(d); reason != "" {
+				a.release(permit, d.Ticket.Number)
+				permit = nil
+			}
+		}
 		if permit == nil {
 			decisions[i] = Decision{Ticket: d.Ticket, Action: ActionSkip, Reason: reason}
 			continue

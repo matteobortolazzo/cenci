@@ -34,9 +34,9 @@ var (
 // stale attended posture inherited from the long-running Core.
 const herdrLaunchScript = herdrLaunchEnvSetup + `shift 2; exec "$@"`
 
-// herdrLaunchEnvSetup clears the inherited pane variables and exports the first
-// two positional arguments; both launch scripts start with it.
-const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; ` +
+// herdrLaunchEnvSetup clears the inherited pane and question-policy variables and
+// exports the first two positional arguments; both launch scripts start with it.
+const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN ` + StopQuestionsEnv + `; ` +
 	`if [ -n "$1" ]; then export CENCI_ATTENDED="$1" CENCI_ATTENDED_ORIGIN=pinned; fi; ` +
 	`if [ -n "$2" ]; then export CODEX_HOME="$2"; fi; `
 
@@ -214,6 +214,11 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	// keeps the pin computed above: the inherited 1, or empty when none was set.
 	if remoteControl != "" && opts.Workflow == refinerun.WorkflowImplement {
 		pin = "1"
+	}
+	// The script cleared any inherited question policy; only an unattended
+	// pane-mode launch sets it again, on the agent argv (#2053).
+	if opts.Unattended && opts.StopQuestionsPane {
+		argv = append([]string{"env", StopQuestionsEnv + "=" + StopQuestionsPaneValue}, argv...)
 	}
 	// Compute labels once for the dry run, plain launch or reserved launch.
 	labels := herdrBoardLabels(dir, ticket, agent, opts.Workflow, request)

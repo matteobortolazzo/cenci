@@ -126,6 +126,185 @@ func (s *memStore) Save(state ReconcileState) error {
 	return nil
 }
 
+// livenessPass is one dry RunReconcileOnce over o/a's Working #42, past grace,
+// with o/b enrolled beside it and extra repos appended to the config.
+type livenessPass struct {
+	own, other string
+	extra      []RepoConfig
+}
+
+func newLivenessPass(t *testing.T) livenessPass {
+	t.Helper()
+	return livenessPass{own: t.TempDir(), other: t.TempDir()}
+}
+
+func (p livenessPass) run(t *testing.T, snap watch.StateSnapshot) (ReconcileResult, string) {
+	t.Helper()
+	serveChainSnapshot(t, snap)
+	installFakeGHOnPath(t, `
+case "$1 $2" in
+  "issue list")
+    case "$*" in
+      *o/a*) printf '[{"number":42,"title":"T","labels":[{"name":"Working"}],"assignees":[{"login":"octocat"}]}]' ;;
+      *) printf '[]' ;;
+    esac
+    ;;
+  "issue view") printf '{"comments":[]}' ;;
+  "api graphql") printf '`+emptyOpenPRPageJSON+`' ;;
+  "api user") printf 'octocat\n' ;;
+  *) exit 1 ;;
+esac
+`)
+	cfg := reconcileConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/a", Dir: p.own}}
+	if p.other != "" {
+		cfg.Repos = append(cfg.Repos, RepoConfig{Repo: "o/b", Dir: p.other})
+	}
+	cfg.Repos = append(cfg.Repos, p.extra...)
+	store := &memStore{state: ReconcileState{Observations: map[string]time.Time{"o/a#42": time.Now().Add(-time.Hour)}}}
+	var buf bytes.Buffer
+	res, err := RunReconcileOnce(cfg, &fakeMutator{}, true, &buf, store)
+	if err != nil {
+		t.Fatalf("RunReconcileOnce: %v\n%s", err, buf.String())
+	}
+	return res, buf.String()
+}
+
+// tmuxRows is a snapshot of running tmux rows of ticket 42, on panes %1, %2, ...
+func tmuxRows(names ...string) watch.StateSnapshot {
+	var snap watch.StateSnapshot
+	for i, name := range names {
+		snap.Windows = append(snap.Windows, watch.WindowState{WindowName: name, Status: "running", PaneID: fmt.Sprintf("%%%d", i+1)})
+	}
+	return snap
+}
+
+func windowInventory(name, dir string) (tmux.CleanupInventory, error) {
+	return tmux.CleanupInventory{Windows: []tmux.CleanupWindow{{
+		WindowID: "@1", Name: name, RepoDir: dir, Panes: []tmux.CleanupPane{{ID: "%1"}},
+	}}}, nil
+}
+
+// A tmux window is excluded only when its recorded directory is exactly another
+// enrolled repository's, and the tmux inventory can be read (#2053).
+func TestRunReconcileWindowRepositoryScope(t *testing.T) {
+	const name = "42-implement"
+	for label, tt := range map[string]struct {
+		inventory func(p livenessPass) (tmux.CleanupInventory, error)
+		extra     func(p livenessPass) []RepoConfig
+		recovers  bool
+	}{
+		"another repository's directory": {inventory: func(p livenessPass) (tmux.CleanupInventory, error) { return windowInventory(name, p.other) }, recovers: true},
+		"its own directory":              {inventory: func(p livenessPass) (tmux.CleanupInventory, error) { return windowInventory(name, p.own) }},
+		"a subdirectory of the other's": {inventory: func(p livenessPass) (tmux.CleanupInventory, error) {
+			return windowInventory(name, filepath.Join(p.other, "sub"))
+		}},
+		"a worktree of the other's": {inventory: func(p livenessPass) (tmux.CleanupInventory, error) {
+			return windowInventory(name, filepath.Join(p.other, ".worktrees", "42-x"))
+		}},
+		"a second checkout beside it": {inventory: func(p livenessPass) (tmux.CleanupInventory, error) { return windowInventory(name, p.other+"-2") }},
+		"no recorded directory":       {inventory: func(livenessPass) (tmux.CleanupInventory, error) { return windowInventory(name, "") }},
+		"the pane holds another window": {inventory: func(p livenessPass) (tmux.CleanupInventory, error) {
+			return windowInventory("7-implement", p.other)
+		}},
+		"unreadable inventory": {inventory: func(livenessPass) (tmux.CleanupInventory, error) {
+			return tmux.CleanupInventory{}, errors.New("tmux: lost server")
+		}},
+		"directory shared with its own repository": {
+			inventory: func(p livenessPass) (tmux.CleanupInventory, error) { return windowInventory(name, p.own) },
+			extra:     func(p livenessPass) []RepoConfig { return []RepoConfig{{Repo: "o/c", Dir: p.own}} },
+		},
+		"directory shared by two other repositories": {
+			inventory: func(p livenessPass) (tmux.CleanupInventory, error) { return windowInventory(name, p.other) },
+			extra:     func(p livenessPass) []RepoConfig { return []RepoConfig{{Repo: "o/c", Dir: p.other}} },
+		},
+	} {
+		t.Run(label, func(t *testing.T) {
+			p := newLivenessPass(t)
+			if tt.extra != nil {
+				p.extra = tt.extra(p)
+			}
+			useInventoryFn(t, func(string) (tmux.CleanupInventory, error) { return tt.inventory(p) })
+			res, log := p.run(t, tmuxRows(name))
+			if got := len(res.Recoveries) == 1; got != tt.recovers {
+				t.Fatalf("recoveries = %+v, want recovered=%v\n%s", res.Recoveries, tt.recovers, log)
+			}
+		})
+	}
+}
+
+// tmux is read once per socket, and not at all with fewer than two enrolled
+// directories.
+func TestRunReconcileWindowInventoryReads(t *testing.T) {
+	for label, tt := range map[string]struct {
+		oneDir bool
+		reads  int
+	}{"two directories": {reads: 1}, "one directory": {oneDir: true}} {
+		t.Run(label, func(t *testing.T) {
+			p := newLivenessPass(t)
+			if tt.oneDir {
+				p.other = ""
+			}
+			reads := 0
+			useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
+				reads++
+				return windowInventory("42-implement", p.own)
+			})
+			p.run(t, tmuxRows("42-implement", "42-x"))
+			if reads != tt.reads {
+				t.Errorf("tmux reads = %d, want %d", reads, tt.reads)
+			}
+		})
+	}
+}
+
+// peekLedger answers only Peek, the one read a dry pass makes.
+type peekLedger struct {
+	capacityLedger
+	snap capacity.Snapshot
+	err  error
+}
+
+func (l peekLedger) Peek() (capacity.Snapshot, error) { return l.snap, l.err }
+func (peekLedger) Path() string                       { return "/ledger" }
+
+// The runner reads which tickets the ledger holds on Herdr Core, and says in
+// one line which recoveries it deferred (#2053).
+func TestRunReconcileUnseenCoreWorker(t *testing.T) {
+	entry := func(socket, repo string) capacity.Snapshot {
+		return capacity.Snapshot{Entries: []capacity.Entry{{Socket: socket, Repo: repo, Ticket: 42}}}
+	}
+	const deferred = "reconcile: recovery deferred for o/a#42: no live window, but a Herdr Core worker may still be running"
+	for label, tt := range map[string]struct {
+		ledger     peekLedger
+		incomplete bool
+		recovers   bool
+		log        string
+	}{
+		"Core entry":        {ledger: peekLedger{snap: entry(capacity.CoreSocket, "O/A")}, log: deferred},
+		"handoff mark":      {ledger: peekLedger{snap: capacity.Snapshot{Handoffs: []capacity.Handoff{{Repo: "o/a", Ticket: 42}}}}, log: deferred},
+		"incomplete owned":  {incomplete: true, log: deferred},
+		"tmux entry":        {ledger: peekLedger{snap: entry("/s", "o/a")}, recovers: true},
+		"another repo's":    {ledger: peekLedger{snap: entry(capacity.CoreSocket, "o/b")}, recovers: true},
+		"unreadable ledger": {ledger: peekLedger{err: errors.New("boom")}, recovers: true, log: "capacity ledger unreadable: /ledger: boom; recovery does not wait for Herdr Core workers this pass"},
+		"nothing holds it":  {recovers: true},
+	} {
+		t.Run(label, func(t *testing.T) {
+			setLedgerSeam(t, func() capacityLedger { return tt.ledger })
+			res, log := newLivenessPass(t).run(t, watch.StateSnapshot{OwnedIncomplete: tt.incomplete})
+			if got := len(res.Recoveries) == 1; got != tt.recovers {
+				t.Errorf("recoveries = %+v, want recovered=%v", res.Recoveries, tt.recovers)
+			}
+			if !strings.Contains(log, tt.log) {
+				t.Errorf("log missing %q:\n%s", tt.log, log)
+			}
+			if tt.log != deferred && strings.Contains(log, "recovery deferred") {
+				t.Errorf("unexpected deferral line:\n%s", log)
+			}
+		})
+	}
+}
+
 func deadWorkingDeps(now time.Time) reconcileDeps {
 	return reconcileDeps{
 		Tickets:  []Ticket{{Repo: "o/r", Number: 42, Title: "Fix thing", Labels: []string{"Working"}}},
