@@ -1252,7 +1252,16 @@ func TestOwnedRun_ASubagentsQuestionIsNotOutdatedByCoresWork(t *testing.T) {
 			w.hook(l, "s1", "PostToolUse", `,"tool_name":"Bash","agent_id":"child"`)
 			w.want("the subagent's own event", "waiting for input", "need-input", oneWaiting)
 
-			w.hook(l, "s1", "PostToolUse", `,"tool_name":"Bash"`)
+			clearing := "PostToolUse"
+			if question.event == "PreToolUse" {
+				// The notification keeps the input tool's source (#2127), so
+				// another tool's result cannot clear the question; its start does.
+				w.hook(l, "s1", clearing, `,"tool_name":"Bash"`)
+				w.want("another tool's result", "waiting for input", "need-input", oneWaiting)
+				clearing = "PreToolUse"
+			}
+
+			w.hook(l, "s1", clearing, `,"tool_name":"Bash"`)
 			w.want("a main-agent event", "turn complete", "done", oneDone)
 
 			// The next question is the main agent's, so newer work outdates it again.

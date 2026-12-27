@@ -1109,7 +1109,7 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 		}
 		f.notify(second, `{"hook_event_name":"UserPromptSubmit","session_id":"old-client"}`)
 		shows("working", "running")
-		f.notify(second, `{"hook_event_name":"Notification","session_id":"old-client","notification":{"type":"permission_prompt"}}`)
+		f.notify(second, `{"hook_event_name":"Notification","session_id":"old-client","notification_type":"permission_prompt"}`)
 		shows("waiting for input", "need-input")
 		attention(1)
 		f.notify(second, `{"hook_event_name":"SessionEnd","session_id":"old-client","reason":"other"}`)
@@ -1123,7 +1123,7 @@ func TestHerdrCoreOwnedRuns(t *testing.T) {
 		// follow-up event is lost, so Core's newer work clears the wait (#2099).
 		f.report(second, done)
 		shows("turn complete", "done")
-		f.notify(second, `{"hook_event_name":"Notification","session_id":"older-client","notification":{"type":"permission_prompt"}}`)
+		f.notify(second, `{"hook_event_name":"Notification","session_id":"older-client","notification_type":"permission_prompt"}`)
 		shows("waiting for input", "need-input")
 		attention(1)
 		f.report(second, working)

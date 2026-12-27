@@ -72,7 +72,7 @@ var failureCategories = []Category{MissingBinary, BootstrapFailure, MalformedInp
 var hints = map[Category]string{
 	MissingBinary:     "the cenci binary was not found; reinstall or update the cenci-watch plugin (cenci update)",
 	BootstrapFailure:  "installing the cenci binary failed; check the bootstrap log and network access, then restart the session",
-	MalformedInput:    "a hook sent input that cenci notify could not parse; update the agent client and the cenci-watch plugin",
+	MalformedInput:    "cenci notify could not parse a hook's input, or a Notification had no type; update the agent client and the cenci-watch plugin",
 	SocketUnavailable: "the cenci daemon socket is not reachable; run cenci daemon start",
 	DeliveryFailure:   "the daemon socket exists but delivery failed; check its permissions and run cenci daemon restart",
 	LastOK:            "last successful event delivery",

@@ -96,7 +96,7 @@ var terminalBackgroundTaskStatus = map[string]bool{
 	"paused":    true,
 }
 
-// lenientString reads a model-switch field that may hold any JSON value. It
+// lenientString reads a hook field that may hold any JSON value. It
 // returns the string for a JSON string, "" for an absent or null field, and
 // notString for any other JSON type, so a malformed value is visible to the
 // caller instead of failing the whole payload decode.
@@ -245,10 +245,9 @@ func runNotify(args []string) {
 		// Cwd is only compared against the opt-in watch.excludeCwd list; it
 		// never reaches IPC.
 		Cwd string `json:"cwd"`
-		// Notification fields
-		Notification struct {
-			Type string `json:"type"`
-		} `json:"notification"`
+		// Notification field. Raw JSON, read only for that event, so a
+		// non-string value never fails the whole payload decode.
+		NotificationType json.RawMessage `json:"notification_type"`
 		// PreToolUse fields
 		ToolName string `json:"tool_name"`
 		// UserPromptSubmit field. It is reduced to a compact label before IPC.
@@ -300,17 +299,19 @@ func runNotify(args []string) {
 	tmuxServerPID, _, _ := strings.Cut(tmuxRest, ",")
 
 	event := ipc.HookEvent{
-		EventType:        hookInput.HookEventName,
-		SessionID:        hookInput.SessionID,
-		Agent:            agentName,
-		TmuxPane:         tmuxPane,
-		TmuxSocket:       tmuxSocket,
-		TmuxServerPID:    tmuxServerPID,
-		NotificationType: hookInput.Notification.Type,
-		ToolName:         hookInput.ToolName,
-		IsInterrupt:      hookInput.IsInterrupt,
-		AgentID:          hookInput.AgentID,
-		Timestamp:        time.Now().UTC().Format(time.RFC3339),
+		EventType:     hookInput.HookEventName,
+		SessionID:     hookInput.SessionID,
+		Agent:         agentName,
+		TmuxPane:      tmuxPane,
+		TmuxSocket:    tmuxSocket,
+		TmuxServerPID: tmuxServerPID,
+		ToolName:      hookInput.ToolName,
+		IsInterrupt:   hookInput.IsInterrupt,
+		AgentID:       hookInput.AgentID,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if event.EventType == "Notification" {
+		event.NotificationType, _ = lenientString(hookInput.NotificationType)
 	}
 	if event.EventType == "SessionEnd" {
 		event.SessionEndReason = hookInput.Reason
@@ -394,4 +395,13 @@ func runNotify(args []string) {
 	// Delivery is silent and non-fatal. For the default socket it starts a
 	// missing daemon on demand and retries this exact event once.
 	daemon.DeliverEvent(*socketPath, event)
+
+	// A Notification with no usable kind changes no status. Recorded after
+	// delivery, so a newly written record is not older than this delivery's
+	// last-ok and reads as a current failure. RecordFailure does not rewrite a
+	// record younger than 60s, so a repeat drop keeps the older timestamp and
+	// can read as superseded by a later last-ok.
+	if event.EventType == "Notification" && event.NotificationType == "" {
+		hookhealth.RecordFailure(hookhealth.MalformedInput, agentName)
+	}
 }

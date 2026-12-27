@@ -256,8 +256,9 @@ above still hides an open question in these cases:
 
 - A subagent's question whose events carry no agent id. The daemon cannot tell it
   from the main agent's, so newer root `working` outdates it. A `Notification`
-  (`permission_prompt`, `agent_needs_input`, `elicitation_dialog`) is not known
-  to carry one: no test or recorded run shows that it does.
+  (`permission_prompt`, `agent_needs_input`, `elicitation_dialog`,
+  `elicitation_url_dialog`, `quota_auto_resume_stale`) is not known to carry
+  one: no test or recorded run shows that it does.
 - A Codex question followed by any newer turn. Codex reports `done` with the
   question unanswered, so the next `working` reads as newer work.
 - Core stamps new work, the clock then steps back, and the question arrives
