@@ -123,6 +123,27 @@ else: sys.exit(8)
         self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
         self.assertEqual(len(self.tabs()),1)
 
+    def test_lost_launch_finishes_before_reconciliation(self):
+        self.ms('start','pull')
+        self.prepare(1,['a'])
+        (self.root/'lost').touch()
+        self.call('open',1,'implement','standard',ok=False)
+        env=dict(self.env,HC_TERMINAL_ID='t1',HC_TERMINAL_SOCKET='/tmp/sock')
+        subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
+                       capture_output=True,check=True)
+        tabs=self.tabs()
+        tabs[0].update(state='finished',created_ms=999)
+        self.write('tabs',tabs)
+        self.ms('recover',1,ok=False)
+        tabs[0]['created_ms']=100
+        self.write('tabs',tabs)
+        self.env['CODEX_THREAD_ID']='resumed'
+        handle=self.ms('recover',1)['handle']
+        self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
+        self.call('open',1,'implement','standard',ok=False)
+        self.ms('set',1,'done',data='[]')
+        self.assertEqual(len(self.tabs()),1)
+
     def test_ownership_human_gate_native_blocks_and_fresh_reads(self):
         self.ms('start','merge')
         for i in range(1,6): self.prepare(i,[f'src/{i}'])
@@ -185,14 +206,24 @@ else: sys.exit(8)
         self.call('bind',1,'implement')
         handle=self.call('open',1,'implement','standard')
         env=dict(self.env,HC_TERMINAL_ID='t1',HC_TERMINAL_SOCKET='/tmp/sock')
-        subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
-                       capture_output=True,check=True)
+        registered=subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
+                                  text=True,capture_output=True,check=True)
+        worker=dict(self.env,CENCI_SANDBOX='1',CENCI_LAUNCH_ID=registered.stdout.strip())
         self.ms('start','pull')
         self.prepare(1,['lib'])
+        self.prepare(2,['other'])
+        self.assertIsNone(self.ms('next')['launch'])
         self.assertEqual(self.ms('recover',1)['handle'],handle)
         self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
+        self.assertEqual(self.ms('next')['launch']['id'],'2')
         self.call('open',1,'implement','standard',ok=False)
         self.assertEqual(len(self.tabs()),1)
+        def verify():
+            return subprocess.run(['node',route,'worker','1','implement','claude'],env=worker,cwd=self.root,
+                                  capture_output=True).returncode
+        self.assertEqual(verify(),0)
+        self.ms('revoke')
+        self.assertEqual(verify(),2)
 
     def test_two_issues_do_not_open_two_writers_for_the_same_pr(self):
         self.ms('start','pull')

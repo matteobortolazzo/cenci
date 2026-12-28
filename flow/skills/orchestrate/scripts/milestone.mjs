@@ -33,7 +33,10 @@ function history(main) {
       else if (event.op === 'reuse') rows.get(event.issue).reuse = event.reuse;
       else {
         const row = rows.get(event.issue);
-        if (event.op === 'reserve') row.pending = true;
+        if (event.op === 'reserve') {
+          row.pending = true;
+          row.reservation = event.reservation;
+        }
         else {
           requireValid((event.op === 'opened' && row.pending) ||
             (event.op === 'recover' && !row.handle));
@@ -64,12 +67,14 @@ function history(main) {
 
 const stopFile = (main,run) => path.join(plans(main), '.milestone-stopped-' + run);
 
-export function activeRun(main, r, stage) {
+export function activeRun(main, r, stage, handle) {
   const { grant, rows } = history(main);
   if (!grant) return;
-  requireValid(!grant.revoked && grant.repo === r.repo && [...rows.values()].some(row =>
-    row.assignment === r.run && row.stage === stage && (row.pending || row.handle)));
-  return grant.run;
+  const row = [...rows.values()].find(item => item.assignment === r.run);
+  requireValid(!grant.revoked && grant.repo === r.repo && row?.stage === stage &&
+    (handle ? row.handle === handle : row.reservation && (row.pending || row.handle)) &&
+    members(grant).get(row.issue)?.state === 'open');
+  return { milestone:grant.run, reservation:row.reservation };
 }
 
 function limits(workers = '5', implementations = '2') {
@@ -180,6 +185,15 @@ function snapshot(main, log) {
     const tab = live.get(row.id);
     live.delete(row.id);
     if (row.pending || tab || row.handle) {
+      if (tab) {
+        const rec = row.handle && loadTerminal(main,row.id,row.handle);
+        if (!rec || rec.address !== tab.address || rec.created !== tab.created_ms || rec.pid !== tab.pid) {
+          busy.push([]);
+          writers++;
+          add(row,'reconcile');
+          continue;
+        }
+      }
       if (writer(row.stage)) {
         busy.push(row.paths);
         writers++;
@@ -190,8 +204,6 @@ function snapshot(main, log) {
           finished(main,r,row.handle);
           add(row,'handoff');
         } else { open++; add(row,'reconcile'); }
-      } else if (!row.handle || loadTerminal(main,row.id,row.handle).address !== tab.address) {
-        add(row,'reconcile');
       } else {
         const state = tab.status?.state;
         add(row, state === 'done' || state === 'blocked' ? 'question' :
@@ -274,7 +286,7 @@ export function milestone(main, [op, number, ...args]) {
     requireValid(row && !row.handle && (writer(row.stage) || row.stage === 'refine'));
     const r = assignment(main,row.id,prStages.includes(row.stage) ? 'pr' : 'issue');
     requireValid(r.run === row.assignment);
-    const handle = reclaim(main,r,row.stage);
+    const handle = reclaim(main,r,row.stage,grant.run,row.reservation);
     append({ op, issue:a, handle });
     return { handle };
   }
@@ -335,7 +347,7 @@ export function admit(main, r, stage, invocation) {
   requireValid(next?.id === r.id && next.stage === stage && log.rows.get(next.issue).assignment === r.run);
   const { reuse } = log.rows.get(next.issue);
   if (reuse) requireValid(resumeDigest(main,r,invocation) === reuse.plan);
-  log.append({ op:'reserve', issue:next.issue });
+  log.append({ op:'reserve', issue:next.issue, reservation:nonce() });
   return handle => {
     const latest = history(main);
     requireValid(latest.grant?.run === log.grant.run && latest.rows.get(next.issue)?.pending);

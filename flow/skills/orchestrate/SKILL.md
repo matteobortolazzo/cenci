@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: "Use when the user delegates a cenci issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized."
+description: "Use when the user delegates a cenci milestone, issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized."
 compatibility: Requires cenci, Node 18+, Herdr Core and an interactive Claude Code or Codex session.
 argument-hint: "[issue|pr|milestone] <number> [goal and constraints]"
 user-invocable: true

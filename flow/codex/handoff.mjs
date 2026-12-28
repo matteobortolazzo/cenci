@@ -92,9 +92,12 @@ export function checkLaunch(main, r, stage, client) {
     requireValid(process.env.CENCI_SANDBOX === '1' && /^[a-f0-9]{32}$/.test(launch));
     requireValid(r && marker && marker.stage === stage && marker.agent === client
       && marker.id === r.id && marker.run === r.run);
-    if (marker.milestone !== undefined) {
-      requireValid(/^[a-f0-9]{32}$/.test(marker.milestone)
-        && !readRecord(path.join(plans(main), '.milestone-stopped-' + marker.milestone)));
+    const adoption = readRecord(path.join(plans(main), '.worker-' + fingerprint(launch) + '.adoption'));
+    if (adoption) requireValid(!marker.milestone && adoption.registration === fingerprint(JSON.stringify(marker)));
+    const milestone = adoption ? adoption.milestone : marker.milestone;
+    if (adoption || milestone !== undefined) {
+      requireValid(/^[a-f0-9]{32}$/.test(milestone)
+        && !readRecord(path.join(plans(main), '.milestone-stopped-' + milestone)));
     }
   }
 }

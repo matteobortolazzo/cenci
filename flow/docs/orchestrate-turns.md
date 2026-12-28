@@ -47,3 +47,22 @@ client to report it independently before the normal guarded release procedure
 can continue. An active viewer can take display control, so use this only
 after verifying the owner has released the tab. A client that stays in
 `done` still occupies its slot.
+
+## Reproduce milestone delivery
+
+Run `bash flow/tests/milestone-delivery.test.sh` from the repository root.
+It drives the installed entry points from the source tree against a disposable
+repository. It transfers an attended checkpoint, repairs the template, checks
+delegated pickup, restarts the coordinator and exercises publication, an
+implementation question, review repair, CI repair, squash merge and pull.
+The routing, checkpoint, hook, Git worktree, commits and fast-forward pull
+are real. Fixtures stand in for GitHub, Core, the sandbox and the two agents.
+The test checks the final bytes, launch sequence and mutation counts.
+
+`bash flow/tests/milestone.test.sh` adds five occupied tabs, two concurrent
+implementations, tighter limits, native blockers, conflicting paths,
+revocation and competing coordinators. For a native Claude parser check
+with a local model fixture, run
+`CENCI_TEST_CLAUDE_CLIENT=1 bash flow/tests/orchestrate-herdr.test.sh`.
+These checks do not establish that an authenticated agent completed a
+milestone unattended.

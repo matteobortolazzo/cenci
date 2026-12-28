@@ -130,8 +130,12 @@ Status-only requests never start a grant.
    membership, native blockers, linked PRs, worktrees, live capacity and
    reservations. They reserve before contacting Core. A missing result
    cannot free a slot. Use `milestone recover 28 42` for a pending launch
-   with a live post-audit registration. For a registered tab that predates
-   the grant, set its verified stage first and recover it the same way.
+   with a post-audit registration. The reservation receipt pins the exact
+   terminal even when it finished before the coordinator recovered. Treat
+   a recovered exit as a handoff and check the actual outcome. For a live
+   registered tab that predates the grant, set its verified stage first
+   and recover it the same way. Recovery binds that launch to revocation.
+   Until verified, unknown live writers reserve the entire repository.
    Preserve existing authority limits. Never replay on uncertainty.
    For an authorized Claude resume with a retained worktree and no active
    writer, verify the checkout, plan and scope, set `implement`, then use
@@ -463,7 +467,10 @@ in that sandbox instead of pickup. It must stop immediately. Rejection and
 pickup are mutually exclusive. The coordinator cannot issue either. After
 `delivery` reports `rejected`, reconcile ownership, worktrees, plans,
 GitHub writes, grants and PRs. Verify no side effects, resolve the cause and
-release the failed worker as below. After `finished` and fresh preflights,
+release the failed worker as below. After `finished` and fresh preflights
+on a milestone, repeat `milestone set` for the same stage and write paths
+to acknowledge the handoff. Renew `reuse` if required. Wait for this
+assignment to be selected by `milestone next`. For all assignments,
 use `retry <id> <old-handle> <same-access>` once in place of `invoke`.
 It binds one successor to the same assignment, command and constraints.
 Recover by name after a lost response. An old release, screen text, a missing

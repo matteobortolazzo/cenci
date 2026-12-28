@@ -118,18 +118,32 @@ export function loadTerminal(main, id, handle) {
 
 // A lost Core launch response can precede saveTerminal. The independent
 // post-audit worker registration must already bind this exact incarnation.
-export function reclaim(main, r, stage) {
-  const rec = inspect(r, stage, terminalName(r));
+export function reclaim(main, r, stage, milestone, reservation) {
+  const receipt = reservation && readRecord(path.join(plans(main), '.reservation-' + reservation));
+  if (reservation) requireValid(receipt);
+  const rec = receipt ? receipt.record : inspect(r, stage, terminalName(r));
+  requireValid(rec.id === r.id && rec.run === r.run && rec.stage === stage && rec.name === terminalName(r));
   const handle = handleFor(rec);
   const file = recordPath(main, handle);
   const ready = readRecord(file + '.ready');
   requireValid(/^[a-f0-9]{64}$/.test(ready?.fingerprint));
-  const registration = readRecord(path.join(plans(main), '.worker-' + ready.fingerprint));
+  const workerFile = path.join(plans(main), '.worker-' + ready.fingerprint);
+  const registration = readRecord(workerFile);
   const client = stage === 'refine' ? r.refiner : r.implementer;
   requireValid(registration?.run === r.run && registration.id === r.id &&
-    registration.stage === stage && registration.agent === client);
+    registration.stage === stage && registration.agent === client && registration.invocation === ready.invocation);
+  if (receipt) requireValid(receipt.fingerprint === ready.fingerprint &&
+    registration.milestone === milestone && registration.reservation === reservation);
+  else requireValid(!registration.milestone);
   if (!readRecord(file)) saveTerminal(main, rec);
-  requireValid(channel(main, r, stage, client, handle)?.ready.fingerprint === ready.fingerprint);
+  if (receipt && lookup(rec.address).state === 'finished') finished(main,r,handle);
+  else requireValid(channel(main, r, stage, client, handle)?.ready.fingerprint === ready.fingerprint);
+  if (!receipt) {
+    const file = workerFile + '.adoption';
+    const adoption = { milestone, registration:fingerprint(JSON.stringify(registration)) };
+    if (!readRecord(file)) createRecord(file, adoption);
+    requireValid(JSON.stringify(readRecord(file)) === JSON.stringify(adoption));
+  }
   return handle;
 }
 
@@ -141,10 +155,11 @@ export function recover(main, r, stage) {
 
 // The terminal can exist before open.sh has audited and selected a client.
 // Only its post-audit registration makes that incarnation eligible for input.
-export function registerTerminal(main, r, stage, fingerprint, access, invocation) {
+export function registerTerminal(main, r, stage, fingerprint, access, invocation, scope) {
   const rec = inspect(r, stage, process.env.HC_TERMINAL_ID);
   const handle = handleFor(rec);
   const prompt = invocation && registerInvocation(main, r, stage, access, invocation, handle, fingerprint);
+  if (scope) createRecord(path.join(plans(main), '.reservation-' + scope.reservation), { record:rec, fingerprint });
   createRecord(recordPath(main, handle) + '.ready', { fingerprint, delivery: prompt ? 2 : 1, invocation });
   return prompt;
 }

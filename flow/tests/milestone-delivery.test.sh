@@ -96,7 +96,7 @@ def page(items):
     assert "--paginate" in args
     print(json.dumps([items] if "--slurp" in args else items))
 if args[0] == "api" and "milestone=28" in args[1]:
-    page([issue])
+    page([] if (home / "removed").exists() else [issue])
 elif args[0] == "api" and "/42/dependencies/blocked_by" in args[1]:
     state = "closed" if (home / "dependency-closed").exists() else "open"
     page([dict(number=40,state=state)])
@@ -181,7 +181,7 @@ else: sys.exit(6)
         item = self.ms("next")["attention"][0]
         self.assertEqual((item["action"], item["handle"]), ("handoff", handle))
 
-    def refine(self):
+    def attended(self):
         # A previous attended session already prepared the proposal.
         launch = self.cli("register", "42", "refine", "codex")
         self.worker = dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=launch)
@@ -198,11 +198,17 @@ else: sys.exit(6)
                              "refine", "42", *args, worker=True, **kw)
         ck("init", "planned", "--plan-path", rel, "--plan-digest", pin)
         ck("block", "apply")
+        return ck, source, pin, old
+
+    def refine(self, ck, source, pin, old):
         handle = self.stage("refine")
         config = self.repo / ".cenci/config.json"
         config.write_text('{"refinement":{"autonomy":"lean","confirmBeforeApply":true}}')
         self.cli("grant-refine", "42", handle, pin, code=2)
         config.write_text('{"refinement":{"autonomy":"lean","confirmBeforeApply":false}}')
+        (self.home / "removed").touch()
+        self.cli("grant-refine", "42", handle, pin, code=2)
+        (self.home / "removed").unlink()
         self.cli("grant-refine", "42", handle, pin)
         self.cli("send", "42", handle, data=f"$cenci:refine 42 --delegated={handle} Apply orchestrate L stories.")
         history = self.home / ".codex/sessions/2026/12/28" / f"rollout-fixture-{thread}.jsonl"
@@ -270,13 +276,14 @@ else: sys.exit(6)
 
     def test_delivery(self):
         self.cli("bind", "42", "refine")
+        existing = self.attended()
         grant = self.ms("start", "pull", "5", "2")
         self.assertEqual((grant["workers"], grant["implementations"]), (5, 2))
         self.ms("set", "42", "refine", data="[]")
         self.assertIsNone(self.ms("next")["launch"])
         self.cli("open", "42", "refine", "standard", code=2)
         (self.home / "dependency-closed").touch()
-        self.refine()
+        self.refine(*existing)
         h = self.stage("implement", context=" --orchestrated=new Apply orchestrate L stories. " + "Constraints " * 400)
         self.answer(h)
         self.call("git", "worktree", "add", "-qb", branch, self.tree)
@@ -317,6 +324,31 @@ else: sys.exit(6)
         self.assertEqual((self.home / "mutations").read_text().splitlines(), ["published","created","merged"])
         self.assertEqual([t["stage"] for t in json.loads(self.tabs.read_text())],
                          ["refine","implement","review","address-review","ci-repair"])
+
+    def test_rejected_invocation_reuses_assignment_after_handoff(self):
+        self.cli("bind", "42", "implement")
+        self.ms("start", "pull")
+        (self.home / "dependency-closed").touch()
+        (self.home / "published").touch()
+        (self.home / "saved-body").write_text("verified")
+        self.ms("set", "42", "implement", data='["file"]')
+        self.cli("register", "42", "implement", "claude", code=2)
+        handle = self.cli("invoke", "42", "implement", "standard",
+                          data="/cenci:implement 42 --orchestrated=new")
+        pin = (self.home / "prompt").read_text().split("--invocation=")[1]
+        self.worker = dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=(self.home / "launch").read_text())
+        self.cli("reject-invocation", "42", "implement", pin, worker=True)
+        self.finish(handle)
+        retry = ("retry", "42", handle, "standard")
+        self.cli(*retry, code=2)
+        self.ms("set", "42", "implement", data='["file"]')
+        successor = self.cli(*retry)
+        self.worker["CENCI_LAUNCH_ID"] = (self.home / "launch").read_text()
+        new = (self.home / "prompt").read_text().split("--invocation=")[1]
+        self.cli("pickup", "42", "implement", new, worker=True)
+        self.assertEqual(self.cli("delivery", "42", successor), "picked-up")
+        self.cli(*retry, code=2)
+        self.assertEqual(len(json.loads(self.tabs.read_text())), 2)
 
     def test_revocation_prevents_pickup_and_new_grants(self):
         self.cli("bind", "42", "implement")

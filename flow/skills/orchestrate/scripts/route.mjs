@@ -198,7 +198,7 @@ function cli([op, ...args]) {
       count(op === 'grant-refine' ? 3 : 2);
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, 'refine', 'codex');
-      if (op === 'grant-refine') activeRun(main,r,'refine');
+      if (op === 'grant-refine') activeRun(main,r,'refine',b);
       return op === 'grant-refine' ? grantRefinement(main, r, b, c) : revokeRefinement(main, r, b);
     }
     case 'resume-delegated':
@@ -289,11 +289,12 @@ function cli([op, ...args]) {
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, b, c);
       const launch = nonce();
+      const scope = activeRun(main,r,b);
+      requireValid(!scope || d === 'herdr');
       createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)),
-        { stage: b, run: r.run, id: a, agent: c, invocation: args[5],
-          milestone: d === 'herdr' ? activeRun(main,r,b) : undefined });
+        { stage: b, run: r.run, id: a, agent: c, invocation: args[5], ...scope });
       if (d === 'herdr') {
-        const prompt = registerTerminal(main, r, b, fingerprint(launch), args[4], args[5]);
+        const prompt = registerTerminal(main, r, b, fingerprint(launch), args[4], args[5], scope);
         if (prompt) return launch + '\n' + prompt;
       }
       return launch; // captured only by open.sh, never included in the terminal receipt
@@ -333,7 +334,7 @@ function cli([op, ...args]) {
       count(op === 'question' ? 2 : 3);
       const { stage } = loadTerminal(main, a, b);
       const r = coordinatorAssignment(a, stage, 'claude');
-      if (op === 'answer') activeRun(main,r,stage);
+      if (op === 'answer') activeRun(main,r,stage,b);
       return exchange(main, r, stage, b, c);
     }
     case 'finished':
@@ -345,7 +346,7 @@ function cli([op, ...args]) {
       const r = assignment(main, a, kind(stage));
       if (op === 'finished') return finished(main, r, b);
       if (op === 'delivery') return delivery(main, r, stage, workerAgent(r, stage), b);
-      if (op === 'send') activeRun(main,r,stage);
+      if (op === 'send') activeRun(main,r,stage,b);
       return send(main, r, stage, workerAgent(r, stage), b, op === 'exit', grant => checkSource(main, r, grant));
     }
     case 'read': {
