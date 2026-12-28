@@ -378,7 +378,13 @@ cat issue""")
         config.parent.mkdir(exist_ok=True)
         config.write_text(json.dumps({"refinement": {"confirmBeforeApply": value}}))
 
-    def delegate(self, ok=True):
+    def grant(self, pin="new", ok=True):
+        self.env.setdefault("CODEX_THREAD_ID", "019c2b54-9913-711e-a615-7c58ac3469ac")
+        return self.cli("grant-refine", self.issue, self.handle, pin, ok=ok)
+
+    def delegate(self, ok=True, pin="new"):
+        if ok:
+            self.grant(pin)
         guide = (route.parents[1] / "references/coordinate.md").read_text()
         example = guide.split("### Delegated Codex refinement\n")[1].split("\n### ")[0]
         text = example.split("`$cenci:refine ")[1].split("`")[0]
@@ -408,10 +414,221 @@ cat issue""")
         orphan.unlink()
         self.assertFalse((self.root / "sent").exists())
         (self.root / "lost-response").touch()
+        self.grant()
         self.delegate(ok=False)
         self.assertTrue((self.root / "sent").exists())
         self.worker_cli(*grant, ok=False)
         self.delegate(ok=False)
+
+    def test_current_thread_mode_evidence_rejects_stale_and_plan_turns(self):
+        self.start_refinement()
+        self.policy(False)
+        self.delegate()
+        mode = ("delegated-mode", self.issue, self.handle)
+        self.worker_cli(*mode, ok=False)
+        thread = self.env["CODEX_THREAD_ID"]
+        session = self.root / ".codex/sessions/2026/12/28"
+        session.mkdir(parents=True)
+        file = session / f"rollout-2026-12-28T00-00-00-{thread}.jsonl"
+        def append(kind, **payload):
+            with file.open("a") as out:
+                print(json.dumps(dict(type=kind, payload=payload)), file=out)
+        append("session_meta", id=thread)
+        append("event_msg", type="task_started", turn_id="1")
+        append("turn_context", turn_id="1", collaboration_mode=dict(mode="default"))
+        self.assertEqual(self.worker_cli(*mode), "default")
+        append("event_msg", type="task_started", turn_id="2")
+        self.worker_cli(*mode, ok=False)
+        append("turn_context", turn_id="2", collaboration_mode=dict(mode="plan"))
+        self.worker_cli(*mode, ok=False)
+        append("event_msg", type="task_started", turn_id="3", collaboration_mode_kind="default")
+        append("turn_context", turn_id="3")
+        self.assertEqual(self.worker_cli(*mode), "default")
+        append("event_msg", type="task_complete", turn_id="3")
+        self.worker_cli(*mode, ok=False)
+        append("event_msg", type="task_started", turn_id="4", collaboration_mode_kind="plan")
+        append("turn_context", turn_id="4", collaboration_mode=dict(mode="default"))
+        self.worker_cli(*mode, ok=False)
+
+    def test_attended_candidate_uses_source_pinned_grant_and_revokes_in_place(self):
+        self.start_refinement()
+        self.policy(False)
+        self.notes["proposal"] = "Already prepared " * 1200
+        initial = self.resume()
+        encoded = self.worker_cli("encode-refine", self.issue, "codex", initial["basis"], "new",
+                                  data=json.dumps(self.notes))
+        pin, payload = encoded.split(":", 1)
+        self.save(status=dict(app="codex", state="done"))
+        (self.root / "screen").write_text("• " + pin + ":\n" + "\n  ".join(
+            payload[i:i+37] for i in range(0, len(payload), 37)) + "\n")
+        self.assertEqual(self.cli("save-refine", self.issue, self.handle, pin, "encoded"), pin)
+        self.assertEqual(self.resume(pin)["notes"], self.notes)
+        self.save()
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["pin"], pin)
+        self.grant(ok=False)
+        self.worker_cli("grant-refine", self.issue, self.handle, pin, ok=False)
+        self.delegate(pin=pin)
+        self.worker_cli("delegated-refine", self.issue, self.handle)
+        self.cli("revoke-refine", self.issue, self.handle)
+        self.worker_cli("delegated-refine", self.issue, self.handle, ok=False)
+        self.grant(pin, ok=False)
+        self.assertEqual(self.resume(pin)["notes"], self.notes)
+
+    def test_stale_evidence_requires_a_fresh_snapshot_without_automatic_reuse(self):
+        self.start_refinement()
+        self.policy(False)
+        pin = self.publish(self.pack(self.resume()))
+        (self.root / "issue").write_text(json.dumps(dict(self.source, body="Updated")))
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["status"], "stale")
+        self.delegate(pin=pin)
+        state = self.resume(pin)
+        self.assertEqual(state["status"], "stale")
+        self.assertNotIn("notes", state)
+        stage = ("stage-refine", self.issue, self.handle, state["basis"], pin)
+        self.worker_cli(*stage, data=json.dumps(dict(remaining=["Recheck"])), ok=False)
+        self.notes["remaining"] = ["Confirmed scope, recheck final gates"]
+        updated = self.worker_cli(*stage, data=json.dumps(self.notes))
+        self.assertNotEqual(updated, pin)
+
+    def test_supersede_attended_checkpoint_preserves_evidence_and_dependency_graph(self):
+        self.start_refinement()
+        self.policy(False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        def ck(op, *args, **kw):
+            with self.sandbox():
+                return self.invoke("node", checkpoint, op, ckpt, "refine", self.issue, *args, **kw)
+        rel = ".plans/codex/refine-42.md"
+        original = self.root / rel
+        original.parent.mkdir()
+        body = ("## Approved Plan\n### Size Estimate: L\nBound: mistaken split reason.\n"
+                "Rationale: tracking only\n### Suggested Split\n**Ticket 1 (1/2): A**\n"
+                "### Size\nM — Bound: medium. Rationale: fixture\n(P1) Criterion\n"
+                "**Ticket 2 (2/2): B**\n### Size\nS — Bound: small. Rationale: fixture\n"
+                "Depends on: 1 and #100\n(P2) Integration\n## Choices\nNo scope change\n")
+        original.write_text(self.worker_cli("header", "refine", self.issue) + "\n" + body)
+        old = original.read_bytes()
+        pin = self.invoke("node", checkpoint, "digest", rel)
+        ck("init", "planned", "--plan-path", rel, "--plan-digest", pin)
+        before = (self.root / ckpt).read_bytes()
+        creation = self.root / ".plans/.refine-42.checkpoint.json"
+        ledger = json.dumps(dict(schemaVersion=1, repo="org/demo", parent=42,
+                                 entries=[dict(slot=f"child-{k}-of-2", issueNumber=741+k,
+                                               nonce=str(k)*32, verification="verified", link="unlinked")
+                                          for k in (1, 2)])).encode()
+        creation.write_bytes(ledger)
+        revise = ("revise-refine", self.issue, self.handle)
+        self.worker_cli(*revise, pin, "repair", ok=False)
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["pin"], pin)
+        self.grant("0"*64, ok=False)
+        self.delegate(pin=pin)
+        self.assertEqual(json.loads(self.worker_cli("resume-delegated", self.issue, self.handle))["pin"], pin)
+        self.cli(*revise, pin, "repair", ok=False)
+        self.worker_cli(*revise, "0"*64, "repair", ok=False)
+        self.assertEqual((self.root / ckpt).read_bytes(), before)
+        revised = json.loads(self.worker_cli(*revise, pin, "repair"))
+        self.assertEqual(json.loads(self.worker_cli(*revise, pin, "repair")), revised)
+        self.assertEqual(original.read_bytes(), old)
+        self.assertIn(before, [p.read_bytes() for p in (self.root / ".plans").glob(".refine-*.snapshot")])
+        self.assertEqual(creation.read_bytes(), ledger)
+        self.assertNotEqual(revised["planDigest"], pin)
+        self.assertEqual(revised["planDigest"], json.loads(ck("verify"))["planDigest"])
+        replacement = (self.root / revised["planPath"]).read_text()
+        self.assertNotIn("apply=human-only", replacement)
+        self.assertIn("split parent: a tracking epic", replacement)
+        self.assertTrue(replacement.endswith(body[body.index("Rationale:"):]))
+        self.assertEqual(json.loads(self.cli("poll", self.issue))[0]["action"], "wait")
+        ck("advance", "apply", "--plan-path", rel, "--plan-digest", pin, ok=False)
+        ck("advance", "apply")
+        self.worker_cli(*revise, revised["planDigest"], "repair", ok=False)
+        # GitHub committed the first link but the previous worker lost its
+        # response. Exercise the real split helper on the resumed ledger.
+        self.stub("gh", """
+case "$*" in
+  'issue view 42 --repo org/demo --json subIssues')
+    if [ -f edits ]; then echo '{"subIssues":{"nodes":[{"number":742},{"number":743}]}}'
+    else echo '{"subIssues":{"nodes":[{"number":742}]}}'; fi ;;
+  'issue edit 743 --repo org/demo --parent 42') echo "$*" >> edits ;;
+  *) exit 2 ;;
+esac
+""")
+        ensure = route.parents[2] / "refine/scripts/ensure-issue.sh"
+        for k in (1, 2, 1, 2):
+            self.invoke("bash", ensure, "link", "--checkpoint", ".plans/.refine-42.checkpoint.json",
+                        "--repo", "org/demo", "--slot", f"child-{k}-of-2", "--parent", "42")
+        self.assertEqual((self.root / "edits").read_text().splitlines(), ["issue edit 743 --repo org/demo --parent 42"])
+        self.assertEqual([e["link"] for e in json.loads(creation.read_bytes())["entries"]], ["verified"]*2)
+        self.cli("revoke-refine", self.issue, self.handle)
+        ck("verify", ok=False)
+        ck("complete", "apply", ok=False)
+
+    def test_repair_only_the_named_child_template_without_touching_ownership_or_links(self):
+        self.start_refinement()
+        self.policy(False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        rel = ".plans/codex/refine-42.md"
+        plan = self.root / rel
+        plan.parent.mkdir()
+        body = ("## Approved Plan\n#### Parent items\n1. [acceptance criterion] Keep links\n"
+                "### Suggested Split\n**Ticket 1 (1/2): A**\nSeries: (1/2) — independent\n"
+                "### Size\nL — Bound: unsupported. Rationale: scope change\n"
+                "**Ticket 2 (2/2): B** — depends on Ticket 1\n"
+                "Series: (2/2) - previous: Ticket 1 \"A\" | next: none\n"
+                "### Goal\nKeep links\n### Size\nM - Bound: typo. Rationale: 12 files → include tests.\n"
+                "### Sizing Evidence\n12 files\n### Decisions\nNone.\n### Assumptions (auto-adopted)\nNone.\n"
+                "### Acceptance criteria\n- [ ] (P1) Keep links\n### Dependencies\nTicket 1, #100\n"
+                "## Choices\nNo scope change\n").replace("\n", "\r\n")
+        original = (self.worker_cli("header", "refine", self.issue) + "\r\n" + body).encode()
+        plan.write_bytes(original)
+        pin = self.invoke("node", checkpoint, "digest", rel)
+        with self.sandbox():
+            self.invoke("node", checkpoint, "init", ckpt, "refine", self.issue, "planned",
+                        "--plan-path", rel, "--plan-digest", pin)
+        self.delegate(pin=pin)
+        revise = ("revise-refine", self.issue, self.handle)
+        for kind in ("repair-child-1", "repair-child-3", "repair-child-02", "repair-child-2 new text"):
+            self.worker_cli(*revise, pin, kind, ok=False)
+        ledger = self.root / ".plans/.refine-42.checkpoint.json"
+        ledger.write_bytes(b'{"entries":[{"slot":"child-2-of-2","issueNumber":742}]}')
+        self.worker_cli(*revise, pin, "repair-child-2", ok=False)
+        self.assertIn(b"742", ledger.read_bytes())
+        ledger.rename(self.root / "simulated-prior-ledger")
+        revised = json.loads(self.worker_cli(*revise, pin, "repair-child-2"))
+        expected = body.replace("Series: (2/2) - ", "Series: (2/2) — ").replace(
+            "M - Bound: typo.", "M — Bound: <= 30 changed files, <= 2,000 changed lines, one feature slice, at most one migration.")
+        self.assertTrue((self.root / revised["planPath"]).read_bytes().endswith(expected.encode()))
+        self.assertEqual(original, plan.read_bytes())
+        self.assertEqual(json.loads(self.worker_cli(*revise, pin, "repair-child-2")), revised)
+        self.worker_cli(*revise, revised["planDigest"], "repair-child-2", ok=False)
+
+    def test_adopting_a_blocked_apply_reuses_the_proposal_without_granting_its_original_approval(self):
+        self.start_refinement()
+        self.policy(False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        rel = ".plans/codex/refine-42.md"
+        plan = self.root / rel
+        plan.parent.mkdir()
+        proposal = "\r\n## Approved Plan\r\nPrior evidence  → Q&A\r\n## Choices\r\nDecided\r\n"
+        plan.write_bytes((self.worker_cli("header", "refine", self.issue) + proposal).encode())
+        pin = self.invoke("node", checkpoint, "digest", rel)
+        with self.sandbox():
+            self.invoke("node", checkpoint, "init", ckpt, "refine", self.issue, "planned",
+                        "--plan-path", rel, "--plan-digest", pin)
+            self.invoke("node", checkpoint, "block", ckpt, "refine", self.issue, "apply")
+        self.delegate(pin=pin)
+        revise = ("revise-refine", self.issue, self.handle, pin, "adopt")
+        issue = self.root / "issue"
+        issue.write_text(json.dumps(dict(self.source, body="drift")))
+        self.worker_cli(*revise, ok=False)
+        issue.write_text(json.dumps(self.source))
+        revised = json.loads(self.worker_cli(*revise))
+        self.assertTrue((self.root / revised["planPath"]).read_bytes().endswith(proposal.encode()))
+        with self.sandbox():
+            self.invoke("node", checkpoint, "advance", ckpt, "refine", self.issue, "apply")
+            self.invoke("node", checkpoint, "complete", ckpt, "refine", self.issue, "apply")
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["status"], "complete")
 
     def test_default_mode_refinement_verifies_only_its_own_launch_and_checkpoint(self):
         self.start_refinement()

@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { assignment, ticket, validatePlan } from "./handoff.mjs";
+import { assignment, fingerprint, plans, requireValid, ticket, validatePlan } from "./handoff.mjs";
 
 const WORKFLOW_PHASES = {
   implement: ["planned", "worktree", "baseline", "tests", "implement", "refactor", "review", "docs", "pr"],
@@ -646,6 +646,9 @@ const out = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const missingState = (loc) => fail(3, loc.label, "no checkpoint found", "run init first");
 const NEEDS_FORCE = "re-run with --force to remove it";
 
+const canonical = id => `.plans/codex/refine-${id}.md`;
+export const revisionPath = (id, digest) => `.plans/.refine-${id}-${digest}.md`;
+
 function verifiedPlan(loc, identity, monitor = false) {
   const info = load(loc, identity);
   if (monitor && info === null) return null;
@@ -663,7 +666,8 @@ function verifiedPlan(loc, identity, monitor = false) {
   let delegated;
   try {
     delegated = validatePlan(loc.main, state.workflow, state.target, artifact.content.toString(), { monitor, checkpoint: true });
-    if (delegated && state.planPath !== `.plans/codex/refine-${state.target}.md`) {
+    if (delegated && state.planPath !== canonical(state.target)
+        && state.planPath !== revisionPath(state.target, state.planDigest)) {
       throw usageError("unexpected delegated refinement artifact");
     }
   } catch {
@@ -674,21 +678,61 @@ function verifiedPlan(loc, identity, monitor = false) {
 
 // Read-only monitor: a complete refinement can release the next assignment
 // only after checking the same artifact bytes as a human apply.
-export function refinementStatus(main, id) {
+export function refinementEvidence(main, id) {
   const identity = identityFrom(["refine", id], "verify");
   const file = `.cenci/checkpoints/refine-${id}.json`;
   const loc = locate(file, file, identity);
   if (main !== loc.main) throw usageError("checkout changed");
   const result = verifiedPlan(loc, identity, true);
-  if (!result) return "missing";
+  if (!result) return null;
   const { state } = result;
-  if (state.planPath !== `.plans/codex/refine-${id}.md` ||
+  if ((state.planPath !== canonical(id) && !(result.delegated && state.planPath === revisionPath(id, state.planDigest))) ||
       (state.status === "complete" && state.phase !== "apply")) {
     throw usageError("unexpected refinement plan or phase");
   }
+  const raw = readExisting(loc).text;
+  requireValid(JSON.stringify(JSON.parse(raw)) === JSON.stringify(state));
+  return { ...result, raw };
+}
+
+export function refinementStatus(main, id) {
+  const result = refinementEvidence(main, id);
+  if (!result) return "missing";
+  const { state } = result;
   // The original delegated worker owns the transition to apply. Never
   // instruct another worker to run a human apply in that interval.
   return result.delegated && state.status === "planned" ? "running" : state.status;
+}
+
+// Exclude ordinary advance/block/complete while switching the pointer.
+// No automatic lock stealing on a crash or across PID namespaces.
+function withRefinementLock(loc, fn) {
+  const lock = path.join(plans(loc.main), "." + loc.base + ".lock");
+  fs.writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
+  try {
+    return fn();
+  } finally {
+    fs.unlinkSync(lock);
+  }
+}
+
+export function replaceRefinement(main, id, expected, digest, check) {
+  const identity = identityFrom(["refine", id], "verify");
+  const file = `.cenci/checkpoints/refine-${id}.json`;
+  const loc = locate(file, file, identity);
+  requireValid(loc.main === main && DIGEST_RE.test(digest));
+  return withRefinementLock(loc, () => {
+    const { state, raw } = refinementEvidence(main, id);
+    requireValid(raw === expected && ["planned", "needs-input"].includes(state.status)
+      && !state.lastCompletedGate && state.planDigest !== digest);
+    const planPath = revisionPath(id, digest);
+    const { content } = readArtifact(main, planPath, file);
+    requireValid(fingerprint(content) === digest && validatePlan(main, "refine", id, content.toString(), { checkpoint: true }));
+    check();
+    const next = { ...state, planPath, planDigest: digest, phase: "planned", status: "planned", updatedAt: nowIso() };
+    writeAtomic(loc, next);
+    return next;
+  });
 }
 
 function run(argv) {
@@ -732,6 +776,13 @@ function run(argv) {
     return;
   }
 
+  const coordinated = identity.workflow === "refine" && ticket(identity.target)
+    && assignment(loc.main, identity.target, "issue", false);
+  if (coordinated) return withRefinementLock(loc, () => mutate(command, loc, identity, meta, flags, true));
+  return mutate(command, loc, identity, meta, flags, false);
+}
+
+function mutate(command, loc, identity, meta, flags, coordinated) {
   if (command === "clear") {
     const info = load(loc, identity, { tolerant: true });
     if (info === null) return;
@@ -783,10 +834,9 @@ function run(argv) {
     throw fail(2, loc.label, "legacy v1 checkpoint; run init to upgrade it", "checkpoint.mjs init <path> <workflow> <target> upgrades it in place");
   }
   const next = transition(info.state, command, identity.phase, meta, loc);
-  if (command === "complete" && identity.workflow === "refine" && ticket(identity.target)
-      && assignment(loc.main, identity.target, "issue", false)) {
+  if (coordinated) {
     const { state } = verifiedPlan(loc, identity);
-    if (state.status !== "running" || state.phase !== "apply" ||
+    if ((command === "complete" && (state.status !== "running" || state.phase !== "apply")) ||
         next.planDigest !== state.planDigest || next.planPath !== state.planPath) {
       throw fail(2, loc.label, "refinement apply is not running on this plan", "resume the assigned apply");
     }

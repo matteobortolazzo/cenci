@@ -515,6 +515,19 @@ A startup control found by the probe (or by this record) that is version-verifie
 `Followup` against the Plan-mode handoff, not added to the ticket that produced the record. Here
 the probe's only candidate (`codex features list: collaboration_modes removed true`) is not a version-verified startup control, so no `Followup` is filed.
 
+## Native Codex delegated refinement mode
+
+On Linux with Codex CLI 0.180.0, `python3 flow/codex/native-delegated-mode.py`
+verified Default mode in an active isolated `codex exec` turn. The probe uses
+a disposable home, no credentials and a loopback model endpoint without a
+service. It terminates its own client after reading the mode. No model response,
+workflow pickup, interactive mode switch or GitHub publication was exercised.
+
+The initial probe required mode on `turn_context` and failed. The native
+rollout supplied `collaboration_mode_kind: default` on `task_started`,
+then omitted mode on the same turn's `turn_context`. The updated probe passed
+with that event order. Plan, conflicting and stale evidence use fixtures.
+
 ## Native agent roles: inherit, override, unavailable model
 
 **Status: pending native run.** The runner `codex/native-agent-roles.test.sh` (#1191) exists, but

@@ -109,7 +109,9 @@ Never leave routine startup to the user.
   ```
 
   `wait` keeps the row live. For `needs-input` surface the blocking question.
-  `await-human-apply` means a persisted proposal only. After the persist
+  `await-human-apply` means a persisted attended proposal only. First
+  check **Delegated Codex refinement** for an authorized transition. For
+  work that remains attended, after the persist
   worker exits open a fresh worker in the same stage, then give the user
   the verified attach address and exact apply command in the assigned client.
   Never send it yourself. For `implement`, resume automatically at **Advance
@@ -299,14 +301,37 @@ budget handoff, even if other context must be dropped.
 
 ### Delegated Codex refinement
 
-For each new Codex refinement in an issue or milestone delegation that
+For each Codex refinement in an issue or milestone delegation that
 includes publishing the refinement, use Default mode when the main checkout's
 `.cenci/config.json` explicitly sets `refinement.confirmBeforeApply` to
 boolean `false`. Check the installed worker supports this route. Require a
-fresh assignment or unfinished investigation with no artifact or checkpoint.
+fresh verified launch for new work or a change of authority.
 For a review request, a reserved approval, an explicit Plan-mode request,
 a missing or invalid setting, or `true`, keep the attended route within the
 requested limits. Never convert an existing Plan session or attachment.
+
+An explicit milestone delivery request delegates publication of routine
+refinements under this policy. Record that scope once and narrow it immediately
+on withdrawal. For each assigned issue from the current milestone, use
+`route.mjs inspect-refine <id>` on the host. A current attended draft or a
+verified planned checkpoint is reusable evidence. For an attended proposal
+still in Plan mode, first save it as a draft as in **Refinement recovery**.
+Never issue an attended command or infer approval. Preserve the same assignment,
+verify the previous worker has finished and open a fresh Codex refiner.
+For a blocked apply first resolve the actual blocker and reconcile all existing
+writes. Never replace a running apply. A live delegated worker continues its
+own verified checkpoint. Follow **Recovery and release** for every handoff.
+
+From the host main checkout run `route.mjs grant-refine <id> <handle> <pin>`
+with the exact inspection result (`new` only for an empty assignment). This
+explicit transition records the coordinator identity, time, assignment, issue
+basis, prior digest and new launch. Keep this grant and pin in the handoff.
+Only the verified command dispatch activates the grant. On withdrawal run
+`route.mjs revoke-refine <id> <handle>` immediately even if the worker has
+exited. Revoke a prior grant before transfer. Revocation is permanent for
+that launch and never undoes writes. A later grant requires live authority
+and a fresh launch. On source drift, unavailable evidence or any verification
+failure preserve all state and reconcile before continuing.
 
 At the verified blank Default-mode prompt, substitute the actual terminal
 handle, repo and issue in
@@ -608,8 +633,8 @@ execute it and never infer approval from a draft, summary or attachment.
 
    | Result | Next step |
    |---|---|
-   | `planned` | Already persisted. Preserve the artifact. Use the fresh human-only Codex apply route. |
-   | `running` or `needs-input` | Reconcile the existing apply, live issue, ownership, children and creation checkpoint. Resolve any block with the human. Never start another writer or repeat a completed operation. |
+   | `planned` | Already persisted. Preserve the artifact. Use **Delegated Codex refinement** if authorized, otherwise use the fresh human-only Codex apply route. |
+   | `running` or `needs-input` | Reconcile the existing apply, live issue, ownership, children and creation checkpoint. Resolve routine blockers, reserve human-only decisions, and use **Delegated Codex refinement** for an eligible blocked proposal. Never start another writer or repeat a completed operation. |
    | `complete` | Verify the live result via `poll` and **Advance and verify**. Do not restart refinement. |
    | `empty` | No saved draft. Keep the returned `basis` and use `new` as the predecessor. |
    | `draft` | Verify the sources below. Resume only unfinished or invalidated work using the returned `basis` and `digest`. |
@@ -658,18 +683,22 @@ execute it and never infer approval from a draft, summary or attachment.
    literal stdin. It stages a private immutable copy under the shared
    `.plans/` and returns only its digest. Report the full digest on one
    line and wait for acknowledgement. The host checks the same registered
-   idle or working client and runs
+   idle, working or done client and runs
    `route.mjs save-refine <id> <handle> <digest> staged` from the main
    checkout. Require the exact digest back, acknowledge it in the tab,
    then have the worker verify `resume-refine` metadata before continuing.
    A staged copy alone is never a saved draft. Keep the worker open and
    reconcile any failure against the last verified digest.
 
-   **Other sessions, including Plan mode.** Return the complete compact
-   JSON packet verbatim outside the proposal in a fenced code block.
+   **Other sessions, including Plan mode.** For a read-only transfer use
+   `route.mjs encode-refine <id> <client> <basis> <previous>` with the same
+   input as `pack-refine`. Return its complete digest-prefixed base64 frame
+   verbatim outside the proposal in a fenced code block. For an older
+   worker that already returned compact JSON use the legacy form below.
    Keep the terminal open. Require the registered client in the same live
-   tab, either idle or working. From the host main checkout run
-   `route.mjs save-refine <id> <handle> <digest>` with the packet's digest.
+   tab, either idle, done or working. From the host main checkout run
+   `route.mjs save-refine <id> <handle> <digest> encoded` with the packet's
+   digest. Omit `encoded` only for legacy JSON.
    This reads up to 2,000 lines of the verified worker's terminal and checks
    the full packet. If the display truncates or decorates it, use
    `route.mjs save-refine <id> <handle>` with the exact worker packet on
@@ -695,8 +724,8 @@ execute it and never infer approval from a draft, summary or attachment.
    checkpoint and live links before any retry. Never infer a grant, resplit,
    delegated sizing choice or re-refinement permission. For a fresh worker
    use the original client launch with the live sizing instructions again.
-   For an interrupted delegated investigation with no artifact or checkpoint,
-   recheck the user's current delegation and use a fresh verified launch.
+   For an interrupted delegated investigation or eligible change of authority,
+   recheck the user's current delegation and use **Delegated Codex refinement**.
    For attended recovery Codex must present a new proposal in Plan mode and obtain same-session
    approval before persist if the original approval context was lost.
 

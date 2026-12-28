@@ -99,10 +99,17 @@ user-invocable: false
 The separate **Delegated refinement** operation in `refine/codex.md`
 takes precedence over the planning self-check and three-turn handoff only
 for a direct Default-mode `$cenci:refine <target> --delegated=<handle> Apply orchestrate L stories.`
-launch with optional context. In Plan or unknown mode refuse it before tools.
-Require its verified coordinator receipt, explicit false policy and own
+launch with optional context. In explicit Plan mode refuse it before tools.
+Only when the client omits mode for this operation, the dispatcher's read-only
+`delegated-mode` probe may establish Default mode from the same thread's open
+native turn. Missing, stale, contradictory or Plan evidence stops the worker.
+Require its live unrevoked coordinator grant and send receipt, explicit false policy and own
 Guard canary preflight. It uses a launch-bound checkpoint in place and
 never issues an attended command, accepts an attachment or creates a goal.
+Only **Delegated refinement** may use `revise-refine` instead of re-plan
+to supersede a verified planned or blocked proposal. The new checkpoint
+points to immutable `.plans/.refine-<id>-<digest>.md`. Verify and use
+`resolved.planPath`. The preserved original carries no approval for the revision.
 All ordinary planning, persist and apply invocations retain the rules below.
 
 This handoff is Codex-only: Claude Code has no collaboration-mode switch, and `phases/phase-1-plan.md` owns its approval, so Claude Code `SKILL.md` procedures stay unchanged. A planning workflow moves a plan from Plan mode to a fresh `apply` process in three steps, each in its own turn: plan in Plan mode, `persist` in Default mode, then `apply`. The plan travels in an artifact and its sha256 digest in the checkpoint, never in the conversation or a resumed session.

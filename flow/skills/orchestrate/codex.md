@@ -35,7 +35,9 @@ sandbox. Immediately follow **Start and verify the worker**. For Claude,
 use `invoke` with the authorized workflow on stdin at launch. For Codex,
 use `send` at the verified prompt. Check `delivery` and `read` for pickup.
 Require `picked-up` for Claude and delegated Codex refinement. Use **Delegated Codex refinement** when
-eligible. Leave attended Codex persist and apply to the human.
+eligible. Use the same procedure to grant, revoke or transfer refinement
+publication for a verified draft or checkpoint. Leave attended Codex persist
+and apply to the human.
 Keep **Context budgets** and the foreground loop active through approvals.
 Use **Refinement recovery** on entry and at each milestone, including before
 releasing a refiner. Only the guarded Default-mode host can save drafts.

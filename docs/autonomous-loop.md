@@ -128,6 +128,11 @@ When an issue or milestone delegation includes publishing refinements,
 an explicit `refinement.confirmBeforeApply: false` also enables
 [Default-mode Codex refinement](../flow/skills/orchestrate/references/coordinate.md#delegated-codex-refinement).
 The assigned worker saves, verifies and applies the proposal in one tab.
+Milestone delivery includes routine publication. The coordinator records a
+separate launch grant per issue, revokes it on withdrawal, and can transfer
+verified prior work without obtaining or reusing an attended approval.
+Revisions preserve earlier evidence and existing GitHub writes. Human-only
+decisions and explicit limits still take precedence.
 Leaving the setting out keeps the attended Codex handoff. Explicit Plan mode
 stays read-only. Consequential decisions and implementation approvals keep
 their own gates.

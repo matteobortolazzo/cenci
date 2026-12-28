@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { delegatedPickup, invocationStatus, registerInvocation } from './invocation.mjs';
-import { command, createRecord, fingerprint, plans, readRecord, requireDelegationPolicy, requireValid } from '../../../codex/handoff.mjs';
+import { command, createRecord, fingerprint, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
 
 export function core(...args) {
   return runCore(args);
@@ -170,6 +170,7 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
   requireValid(text.trim() && text.length <= 2048 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text));
   const workflow = !exit && /^\s*[/!$]|cenci:/i.test(text);
   const delegated = stage === 'refine' && client === 'codex' && text.startsWith('$cenci:refine ');
+  let grant;
   if (workflow) {
     // Claude workflow entry requires direct invocation through open.sh.
     requireValid(client === 'codex');
@@ -182,12 +183,13 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
     requireValid(!/cenci:|--plan-only|--delegated/i.test(args));
     if (delegated) {
       requireValid(process.cwd() === main);
-      requireDelegationPolicy(main);
-      beforeDelegation();
+      grant = refinementGrant(main, r, handle);
+      beforeDelegation(grant);
     }
   }
   const live = channel(main, r, stage, client, handle);
   requireValid(live?.status?.state === 'idle' && live.status.app);
+  if (grant) requireValid(grant.fingerprint === live.ready.fingerprint);
   if (workflow || exit) {
     if (workflow) requireValid(live.ready.delivery === 1);
     // Revalidate the caller and record attribution in the worker's shared
@@ -206,6 +208,7 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
   runCore(['send', '--if', 'idle', '--', live.address, text], workflow || exit);
   if (delegated) {
     createRecord(live.attempt + '.delegated', {
+      grant: fingerprint(JSON.stringify(grant)),
       fingerprint: live.ready.fingerprint, turn: live.turn, assignment: fingerprint(JSON.stringify(r)),
     });
   }
