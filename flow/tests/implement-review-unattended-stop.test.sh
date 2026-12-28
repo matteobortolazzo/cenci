@@ -241,7 +241,7 @@ assert_contains "${STOP}" 'takes precedence over carrying any finding verbatim' 
   "the comment must state secrecy precedence over verbatim findings"
 
 # 6. Phase 6 + 7's pre-PR pass.
-assert_contains "${PHASE67_CONTENT}" 'acceptance-verdict.sh" "$RUN_DIR/acceptance.md" --allow-pending-pr' \
+assert_contains "${PHASE67_CONTENT}" 'acceptance-verdict.sh" "<run-dir>/acceptance.md" --allow-pending-pr' \
   "phase 6+7's mechanical check must run with --allow-pending-pr"
 assert_contains "${PHASE67_CONTENT}" 'this is the **pre-PR** pass of the implement pipeline, so the `pending-pr` status is available to it' \
   "phase 6+7 must tell the reviewer this is the pre-PR pass"
@@ -251,7 +251,7 @@ assert_contains "${PHASE67_CONTENT}" '`pending-pr` rows never block either and n
   "phase 6+7 must keep pending-pr rows out of the fix round"
 
 # 7. Phase 9: pending list, checklist line, hold before creation and before arming.
-assert_contains "${PHASE9_CONTENT}" 'acceptance-verdict.sh" "$RUN_DIR/acceptance.md" --ui --allow-pending-pr' \
+assert_contains "${PHASE9_CONTENT}" 'acceptance-verdict.sh" "<run-dir>/acceptance.md" --ui --allow-pending-pr' \
   "phase 9's post-gist re-run must carry --ui --allow-pending-pr"
 assert_contains "${PHASE9_CONTENT}" '### Pending PR-time items' \
   "phase 9's PR body must carry a Pending PR-time items subsection under ## Acceptance"
