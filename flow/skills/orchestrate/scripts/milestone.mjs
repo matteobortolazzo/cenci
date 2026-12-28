@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assignment, command, createRecord, fingerprint, nonce, plans, readRecord, requireValid, ticket }
   from '../../../codex/handoff.mjs';
-import { core, finished, loadTerminal, prStages, terminalName } from './herdr.mjs';
+import { core, finished, loadTerminal, prStages, reclaim, terminalName } from './herdr.mjs';
+import { resumeDigest } from './invocation.mjs';
 
 const actions = ['refine', 'implement', 'human', 'done', 'resume', 'supervise', ...prStages];
 const writer = stage => stage === 'implement' || prStages.includes(stage);
@@ -28,11 +29,14 @@ function history(main) {
       else if (event.op === 'revoke') grant.revoked = true;
       else if (event.op === 'end') grant = null;
       else if (event.op === 'set') rows.set(event.row.issue, event.row);
+      else if (event.op === 'note') rows.get(event.issue).note = event.note;
+      else if (event.op === 'reuse') rows.get(event.issue).reuse = event.reuse;
       else {
         const row = rows.get(event.issue);
         if (event.op === 'reserve') row.pending = true;
         else {
-          requireValid(event.op === 'opened' && row.pending);
+          requireValid((event.op === 'opened' && row.pending) ||
+            (event.op === 'recover' && !row.handle));
           row.handle = event.handle;
           row.pending = false;
         }
@@ -54,7 +58,18 @@ function history(main) {
     try { fs.linkSync(tmp, file(index++)); } finally { fs.unlinkSync(tmp); }
     apply(event);
   }
+  if (grant && readRecord(stopFile(main,grant.run))) grant.revoked = true;
   return { grant, rows, append };
+}
+
+const stopFile = (main,run) => path.join(plans(main), '.milestone-stopped-' + run);
+
+export function activeRun(main, r, stage) {
+  const { grant, rows } = history(main);
+  if (!grant) return;
+  requireValid(!grant.revoked && grant.repo === r.repo && [...rows.values()].some(row =>
+    row.assignment === r.run && row.stage === stage && (row.pending || row.handle)));
+  return grant.run;
 }
 
 function limits(workers = '5', implementations = '2') {
@@ -70,8 +85,13 @@ function repository(main) {
 }
 
 function pages(repo, endpoint) {
-  const result = JSON.parse(command('gh', ['api', 'repos/' + repo + '/issues' + endpoint,
-    '--paginate', '--slurp']));
+  // Filter on each page so bodies and unrelated fields never consume the
+  // helper's bounded stdout buffer. gh disallows --slurp with --jq.
+  const filter = endpoint.startsWith('?')
+    ? 'map(select(.pull_request==null)|{number,state,sub_issues_summary,milestone:{number:.milestone.number},labels:[.labels[]|{name}]})'
+    : 'map({state})';
+  const result = command('gh', ['api', 'repos/' + repo + '/issues' + endpoint,
+    '--paginate', '--jq', filter + '|tojson']).split('\n').map(line => JSON.parse(line));
   requireValid(Array.isArray(result) && result.length && result.every(Array.isArray));
   return result.flat();
 }
@@ -102,25 +122,41 @@ function overlap(left, right) {
 
 function pullRequests(repo) {
   const prs = JSON.parse(command('gh', ['pr', 'list', '--repo', repo, '--state', 'open',
-    '--limit','1000','--json','number,closingIssuesReferences']));
+    '--limit','1000','--json','number,headRefName,closingIssuesReferences']));
   requireValid(Array.isArray(prs) && prs.length < 1000);
   const map = new Map();
   for (const pr of prs) {
     requireValid(ticket(String(pr.number)) && Array.isArray(pr.closingIssuesReferences));
+    const ids = new Set();
+    const branch = /^feature\/([1-9]\d*)-/.exec(pr.headRefName);
+    if (branch) ids.add(branch[1]);
     for (const issue of pr.closingIssuesReferences) {
       requireValid(ticket(String(issue.number)));
-      const id = String(issue.number);
+      requireValid(typeof issue.url === 'string');
+      if (issue.url.toLowerCase() === 'https://github.com/' + repo + '/issues/' + issue.number)
+        ids.add(String(issue.number));
+    }
+    for (const id of ids) {
       map.set(id, map.has(id) ? 'multiple' : String(pr.number));
     }
   }
   return map;
 }
 
+function checkouts(main) {
+  return command('git', ['worktree','list','--porcelain','-z'], main).split('\0\0').map(row => row.split('\0'));
+}
+
+function matching(trees, issue) {
+  return trees.filter(fields => fields.some(s => s.startsWith('branch refs/heads/feature/' + issue + '-')
+    || (s.startsWith('worktree ') && s.includes('/.worktrees/' + issue + '-'))));
+}
+
 function snapshot(main, log) {
   const { grant, rows } = log;
   const issues = members(grant);
   const prs = pullRequests(grant.repo);
-  const trees = command('git', ['worktree','list','--porcelain','-z'], main).split('\0');
+  const trees = checkouts(main);
   const tracked = new Map();
   for (const file of fs.readdirSync(plans(main))) {
     const m = /^\.orchestrate-(issue|pr)-(\d+)\.json$/.exec(file);
@@ -167,16 +203,22 @@ function snapshot(main, log) {
     if (row.stage === 'done') continue;
     if (!issue || issue.state !== 'open') { add(row,'reconcile'); continue; }
     const pr = prs.get(row.issue);
-    const tree = trees.some(s => s.startsWith('branch refs/heads/feature/' + row.issue + '-')
-      || (s.startsWith('worktree ') && s.includes('/.worktrees/' + row.issue + '-')));
+    const matches = matching(trees,row.issue);
+    const tree = matches.length > 0;
+    if (row.reuse && row.reuse.tree !== fingerprint(JSON.stringify(matches))) {
+      busy.push(row.paths);
+      add(row,'reconcile');
+      continue;
+    }
     if (row.stage === 'human' || row.stage === 'resume' || row.stage === 'supervise'
-        || (pr && !prStages.includes(row.stage)) || (tree && !prStages.includes(row.stage))) {
-      if (tree || pr || row.stage === 'resume') busy.push(row.paths);
+        || (pr && !prStages.includes(row.stage)) || (tree && !row.reuse && !prStages.includes(row.stage))) {
+      const repairing = pr && [...rows.values()].some(other => other.id === pr && prStages.includes(other.stage));
+      if (!repairing && (tree || pr || row.stage === 'resume')) busy.push(row.paths);
       if (!pr && (tree || row.stage === 'resume')) writers++;
       add(row,row.stage === 'human' ? 'human' : pr ? 'supervise' : 'resume');
       continue;
     }
-    if (prStages.includes(row.stage)) requireValid(pr === row.id);
+    if (prStages.includes(row.stage) && pr !== row.id) { add(row,'reconcile'); continue; }
     if (row.stage === 'implement' && (issue.sub_issues_summary?.total !== 0 ||
         !issue.labels.some(l => l.name === 'Refined'))) { held.push(row.issue); continue; }
     candidates.push(row);
@@ -190,15 +232,16 @@ function snapshot(main, log) {
   attention.sort((a,b) => priority.indexOf(a.action) - priority.indexOf(b.action) || Number(a.id)-Number(b.id));
   const drain = open > grant.workers || writers > grant.implementations;
   let launch = null;
-  candidates.sort((a,b) => actions.indexOf(b.stage) - actions.indexOf(a.stage) || Number(a.issue)-Number(b.issue));
-  if (open < grant.workers && !drain) for (const row of candidates) {
+  candidates.sort((a,b) => Number(!!b.reuse) - Number(!!a.reuse) ||
+    actions.indexOf(b.stage) - actions.indexOf(a.stage) || Number(a.issue)-Number(b.issue));
+  if (!grant.revoked && open < grant.workers && !drain) for (const row of candidates) {
     if (writer(row.stage) && (writers >= grant.implementations || busy.some(p => overlap(row.paths,p)))) continue;
     const deps = pages(grant.repo, '/' + row.issue + '/dependencies/blocked_by?per_page=100');
     if (!deps.every(d => d.state === 'closed')) { held.push(row.issue); continue; }
     launch = { id: row.id, stage: row.stage, issue: row.issue };
     break;
   }
-  return { grant, open, writers, drain, attention, held, launch,
+  return { grant, open, writers, drain, attention, held, launch, progress:Object.fromEntries(rows),
     unclassified: [...issues].filter(([id,i]) => i.state === 'open' && !rows.has(id)).map(([id]) => id) };
 }
 
@@ -218,20 +261,63 @@ export function milestone(main, [op, number, ...args]) {
   }
   requireValid(grant?.repo === repo && grant.number === number);
   if (op === 'end') {
-    requireValid(!args.length && !snapshot(main,log).open && [...rows.values()].every(row =>
-      grant.revoked || row.stage === 'done'));
+    const state = snapshot(main,log);
+    requireValid(!args.length && !state.open && (grant.revoked ||
+      (!state.unclassified.length && [...rows.values()].every(row => row.stage === 'done'))));
+    if (!grant.revoked) createRecord(stopFile(main,grant.run),{ ended:true });
     append({ op });
     return { ended:true };
   }
-  requireValid(!grant.revoked);
   if (op === 'next' && !args.length) return snapshot(main,log);
-  if (op === 'revoke' && !args.length) { append({op}); return grant; }
+  if (op === 'recover' && args.length === 1) {
+    const row = rows.get(a);
+    requireValid(row && !row.handle && (writer(row.stage) || row.stage === 'refine'));
+    const r = assignment(main,row.id,prStages.includes(row.stage) ? 'pr' : 'issue');
+    requireValid(r.run === row.assignment);
+    const handle = reclaim(main,r,row.stage);
+    append({ op, issue:a, handle });
+    return { handle };
+  }
+  requireValid(!grant.revoked);
+  if (op === 'revoke' && !args.length) {
+    createRecord(stopFile(main,grant.run),{ revoked:true, at:new Date().toISOString() });
+    append({op});
+    return grant;
+  }
   if (op === 'limits' && args.length === 2) { append({op,limits:limits(a,b)}); return grant; }
+  if (op === 'note' && args.length === 1) {
+    const note = fs.readFileSync(0,'utf8').trim();
+    requireValid(rows.has(a) && note && !/[\p{C}]/u.test(note) && Buffer.byteLength(note) <= 1024);
+    append({ op, issue:a, note });
+    return { recorded:true };
+  }
+  if (op === 'authority' && args.length === 2) {
+    const row = rows.get(a);
+    requireValid(row && !row.pending && !['human','resume','refine'].includes(row.stage)
+      && members(grant).has(a) && (grant.through === 'pull' || grant.through === 'merge' && b === 'merge')
+      && ['merge','pull'].includes(b));
+    if (row.handle) finished(main,assignment(main,row.id,prStages.includes(row.stage) ? 'pr' : 'issue'),row.handle);
+    return grant;
+  }
+  if (op === 'reuse' && args.length === 2) {
+    const row = rows.get(a);
+    requireValid(row?.stage === 'implement' && !row.pending && !row.handle && /^[a-f0-9]{64}$/.test(b));
+    const trees = matching(checkouts(main),a);
+    requireValid(trees.length === 1 && trees[0].length === 3);
+    const [where,head,branch] = trees[0];
+    const dir = where.slice('worktree '.length);
+    requireValid(where.startsWith('worktree ' + main + '/.worktrees/' + a + '-') &&
+      fs.realpathSync(dir) === dir && /^HEAD [a-f0-9]{40,64}$/.test(head)
+      && branch === 'branch refs/heads/feature/' + path.basename(dir));
+    append({ op, issue:a, reuse:{ tree:fingerprint(JSON.stringify(trees)), plan:b } });
+    return { pinned:true };
+  }
   requireValid(op === 'set' && ticket(a) && actions.includes(b) && args.length === (prStages.includes(b) ? 3 : 2));
   const old = rows.get(a);
   const id = c ?? a;
   const r = assignment(main,id,c ? 'pr' : 'issue');
-  requireValid(!old?.pending && members(grant).has(a));
+  requireValid(!old?.pending && members(grant).has(a) &&
+    ![...rows.values()].some(other => other.issue !== a && other.id === id));
   if (old?.handle) finished(main,assignment(main,old.id,prStages.includes(old.stage) ? 'pr' : 'issue'),old.handle);
   const row = { issue:a, id, stage:b, paths:pathsFromInput(), assignment:r.run };
   append({ op, row });
@@ -240,16 +326,20 @@ export function milestone(main, [op, number, ...args]) {
 
 // Legacy single-target coordination has no active milestone. With an active
 // grant even a direct open must win the same reservation as the next pass.
-export function admit(main, r, stage) {
+export function admit(main, r, stage, invocation) {
   const log = history(main);
   if (!log.grant) return handle => handle;
   host(main);
   requireValid(!log.grant.revoked && log.grant.repo === r.repo);
   const next = snapshot(main,log).launch;
   requireValid(next?.id === r.id && next.stage === stage && log.rows.get(next.issue).assignment === r.run);
+  const { reuse } = log.rows.get(next.issue);
+  if (reuse) requireValid(resumeDigest(main,r,invocation) === reuse.plan);
   log.append({ op:'reserve', issue:next.issue });
   return handle => {
-    log.append({ op:'opened', issue:next.issue, handle });
+    const latest = history(main);
+    requireValid(latest.grant?.run === log.grant.run && latest.rows.get(next.issue)?.pending);
+    latest.append({ op:'opened', issue:next.issue, handle });
     return handle;
   };
 }

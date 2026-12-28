@@ -85,6 +85,10 @@ export function checkLaunch(main, r, stage, client) {
     requireValid(process.env.CENCI_SANDBOX === '1' && /^[a-f0-9]{32}$/.test(launch));
     requireValid(r && marker && marker.stage === stage && marker.agent === client
       && marker.id === r.id && marker.run === r.run);
+    if (marker.milestone !== undefined) {
+      requireValid(/^[a-f0-9]{32}$/.test(marker.milestone)
+        && !readRecord(path.join(plans(main), '.milestone-stopped-' + marker.milestone)));
+    }
   }
 }
 

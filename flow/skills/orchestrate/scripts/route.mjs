@@ -1,6 +1,6 @@
 // Host coordinator and worker gates. Dispatchers never infer consent from
 // process state. All decisions are re-derived from the shared checkout.
-import { admit, milestone } from './milestone.mjs';
+import { activeRun, admit, milestone } from './milestone.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -105,7 +105,9 @@ function open(id, stage, access, invoke = false, previous) {
   // One live terminal per assignment. A lost response must be reconciled
   // by name, never retried with a fresh name.
   const name = terminalName(r);
-  const opened = admit(main, r, stage);
+  const opened = admit(main, r, stage, extra[0]);
+  if (previous) createRecord(path.join(plans(main), '.terminal-' + previous + '.retry'),
+    { pin:extra[0], actor:actor() });
   const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
     ...placement, '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage, ...extra));
   requireValid(/^t[a-z0-9]+$/.test(result.address));
@@ -195,6 +197,7 @@ function cli([op, ...args]) {
       count(op === 'grant-refine' ? 3 : 2);
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, 'refine', 'codex');
+      if (op === 'grant-refine') activeRun(main,r,'refine');
       return op === 'grant-refine' ? grantRefinement(main, r, b, c) : revokeRefinement(main, r, b);
     }
     case 'resume-delegated':
@@ -286,7 +289,8 @@ function cli([op, ...args]) {
       const r = coordinatorAssignment(a, b, c);
       const launch = nonce();
       createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)),
-        { stage: b, run: r.run, id: a, agent: c, invocation: args[5] });
+        { stage: b, run: r.run, id: a, agent: c, invocation: args[5],
+          milestone: d === 'herdr' ? activeRun(main,r,b) : undefined });
       if (d === 'herdr') {
         const prompt = registerTerminal(main, r, b, fingerprint(launch), args[4], args[5]);
         if (prompt) return launch + '\n' + prompt;
@@ -328,6 +332,7 @@ function cli([op, ...args]) {
       count(op === 'question' ? 2 : 3);
       const { stage } = loadTerminal(main, a, b);
       const r = coordinatorAssignment(a, stage, 'claude');
+      if (op === 'answer') activeRun(main,r,stage);
       return exchange(main, r, stage, b, c);
     }
     case 'finished':
@@ -339,6 +344,7 @@ function cli([op, ...args]) {
       const r = assignment(main, a, kind(stage));
       if (op === 'finished') return finished(main, r, b);
       if (op === 'delivery') return delivery(main, r, stage, workerAgent(r, stage), b);
+      if (op === 'send') activeRun(main,r,stage);
       return send(main, r, stage, workerAgent(r, stage), b, op === 'exit', grant => checkSource(main, r, grant));
     }
     case 'read': {

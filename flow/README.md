@@ -104,7 +104,17 @@ reports `done`. No tab focus is needed. A choice only you may make still opens a
 human-only gate it gives a recommendation and the exact action you must take.
 See [Core turn checks](docs/orchestrate-turns.md) for client requirements,
 the opt-in smoke test and what it verifies.
-A plain issue, PR or milestone request goes through a reviewed PR under the existing
+A bare `$cenci:orchestrate milestone 28` delegates the whole milestone,
+including policy-permitted merge and fast-forward pull. To stop earlier, say
+`stop before merge`. To adjust concurrency, include e.g. `at most four tabs
+and one implementation`. The defaults are five open workers and two concurrent
+implementations. Waiting and completed turns still count until release.
+The [scheduler](skills/orchestrate/references/coordinate.md#milestone-scheduling)
+resumes the saved grant, worker handles and next decisions in the same checkout.
+It runs in the foreground. After a coordinator restart, resume the same
+milestone. A revoked grant cannot launch a replacement.
+
+A plain issue or PR request goes through a reviewed PR under the existing
 automerge policy. For delivery, “act on my behalf” or “through merge” also
 authorizes a direct squash merge when the repo permits it and the reviewed
 head passes all gates. The coordinator follows pending CI, repairs and queued

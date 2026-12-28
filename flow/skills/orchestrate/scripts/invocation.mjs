@@ -47,6 +47,10 @@ function request(main, r, stage, pin) {
   }
 }
 
+export function resumeDigest(main, r, pin) {
+  return request(main, r, 'implement', pin).command.match(/ --orchestrated=([a-f0-9]{64})(?: |$)/)?.[1];
+}
+
 export function stageInvocation(main, r, stage, access, actor, previous) {
   let input;
   if (previous) {
@@ -65,8 +69,8 @@ export function stageInvocation(main, r, stage, access, actor, previous) {
   requireValid(Buffer.byteLength(raw) <= limit);
   fs.writeFileSync(requestFile(main, pin), raw, { mode: 0o600, flag: 'wx' });
   request(main, r, stage, pin);
-  // Reserve before Core sees the successor. A lost response means reconcile.
-  if (previous) createRecord(terminal(main, previous) + '.retry', { pin, actor });
+  // The caller reserves the retry only after winning milestone admission.
+  if (previous) requireValid(!readRecord(terminal(main, previous) + '.retry'));
   return pin;
 }
 

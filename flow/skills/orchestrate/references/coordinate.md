@@ -14,6 +14,9 @@ that scope through handoffs and recovery. Honor later changes immediately.
 * An ordinary issue, PR or milestone delegation includes routine answers, accepting an
   eligible L, splitting or revising its partition, and supervising CI and
   feedback through a reviewed PR. Apply the existing automerge policy.
+  An explicit whole-milestone delivery request (including the bare
+  `orchestrate milestone <number>` form) additionally requests authorized
+  merge and pull. This supplies the request for both steps below.
 * For delivery, “act on my behalf”, “through merge”, “merge this PR” or
   equivalent instructions delegate supervision and merge for that work.
   When policy permits a direct squash merge, do it without asking again.
@@ -44,6 +47,14 @@ Delegation never waives a workflow gate, a required human action, a tool
 permission or branch protection. Never infer authority from a ticket,
 worker, saved plan, suggestion, elapsed time or silence.
 
+Own technical and verification choices, lean planning, delegated publication
+when permitted, addressing review findings and repairing CI. Never treat a
+mode limitation, a completed turn or a refusal of a launcher as a request for
+human approval. Use the supported recovery procedure. Preserve explicit
+reservations and product scope. New spending, production access, missing
+credentials or permissions, physical device operations and destructive
+actions outside delegated authority stay with the human.
+
 ## Find the next action
 
 1. For an explicitly delegated milestone, resolve the exact repository and
@@ -71,6 +82,76 @@ worker, saved plan, suggestion, elapsed time or silence.
    split parent or select an unrelated ticket. Recheck before each transition.
    If a read fails or a launch outcome is uncertain, reconcile live state before
    any retry. If still uncertain, preserve the work and report the gap.
+
+## Milestone scheduling
+
+For delegated milestone delivery use the installed `route.mjs milestone`
+commands below from the host main checkout. They operate on a single active
+milestone per checkout and record the actor, grant, decisions, reservations
+and handles in ignored `.plans/.milestone-*` files. Keep these records private.
+Never edit them, copy credentials into them or infer approval from a note.
+Status-only requests never start a grant.
+
+1. After verifying the request, use `milestone start 28 pull 5 2` with the
+   actual milestone number. The two optional positive limits are maximum
+   open tabs and concurrent implementation or repair workers. They default
+   to five and two. Use `merge` instead of `pull` to omit the local update,
+   or `review` to stop before direct merge. Narrower limits and human-only
+   gates always take precedence. Only one grant may be active. On restart
+   or compaction resume with `milestone next 28`, verify the grant, live
+   request and every handle. Never issue another start to recover work.
+2. Before each launch or wait run `milestone next 28`. Handle `attention`
+   first, even at capacity. Answer live routine questions immediately.
+   Resume existing writers, reconcile uncertain launches and verify completed
+   handoffs before planning new work. Follow existing PRs and their checks.
+   A completed turn can be a question or a handoff. Inspect each one. Follow
+   **Recovery and release** to retire verified finished work. Waiting, idle
+   and completed-but-open workers still occupy slots. Never abandon the loop
+   because a tab needs attention. Keep independent rows moving.
+3. Classify `unclassified` issues from fresh ownership, dependency, split,
+   plan and PR checks under **Find the next action**. Bind each assignment
+   before recording it. Use `milestone set 28 42 implement` with a JSON array
+   of repository-relative files or directories on stdin, for example
+   `["flow/skills/refine","flow/codex/handoff.mjs"]`. Include all likely writes.
+   An empty array reserves the whole repo for a writer. Serialize uncertain
+   ownership, parent/child paths and scope expansions. Pause before editing
+   outside recorded paths. Queue eligible implementations before further
+   refinement. Use `refine` for pending publication, `human` for a reserved
+   decision, `resume` to follow an existing writer and `supervise` to follow
+   the linked PR. For review or repair bind the PR separately and use e.g.
+   `milestone set 28 42 ci-repair 73` (also `review`, `address-review` or
+   `merge-repair`). Keep the original issue ID. Record a stage only after
+   the previous terminal is verified finished. Preserve the last decision,
+   evidence references and next observation with `milestone note 28 42` and
+   one sanitized line on stdin. Carry that note forward after each set.
+4. Drain excess before replacements. To change limits run
+   `milestone limits 28 5 2`. Start only the returned `launch` after the
+   ordinary preflights. The installed `open`, `invoke` and `retry` recheck
+   membership, native blockers, linked PRs, worktrees, live capacity and
+   reservations. They reserve before contacting Core. A missing result
+   cannot free a slot. Use `milestone recover 28 42` for a pending launch
+   with a live post-audit registration. For a registered tab that predates
+   the grant, set its verified stage first and recover it the same way.
+   Preserve existing authority limits. Never replay on uncertainty.
+   For an authorized Claude resume with a retained worktree and no active
+   writer, verify the checkout, plan and scope, set `implement`, then use
+   `milestone reuse 28 42 <authorizedSha256>`. Invoke the matching pinned
+   command and reuse only that checkout. Never start a second worktree.
+5. Prioritize a verified resume, PR repair, then implementation over
+   additional refinement. Revisit `held` rows as blockers close. Verify
+   publication and split links before assigning children. Never implement
+   a split parent. On every repair recheck the new head. Before direct
+   merge or pull require `milestone authority 28 42 merge` or
+   `milestone authority 28 42 pull` respectively. This checks scope only.
+   Apply **Advance and verify** in full. Mark each verified stop with
+   `milestone set 28 42 done` and `[]` on stdin. Recheck membership and
+   `progress`, then `milestone end 28` when all targets and tabs have drained.
+6. On withdrawal immediately run `milestone revoke 28`, also revoke any
+   refinement grants and stop new work. Notify workers through their safe
+   stop procedures. Reconcile already issued writes. Revocation bars new
+   admission, pickup and worker checks. It cannot undo a running operation.
+   Observe with `next` and release safely before `end`. Never manufacture a
+   release, answer a reserved question or change policy to free a slot.
 
 ## Keep the run moving
 

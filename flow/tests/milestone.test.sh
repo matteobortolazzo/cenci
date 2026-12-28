@@ -18,15 +18,17 @@ class Milestone(unittest.TestCase):
 if sys.argv[1:3]==['pr','list']:
     print(Path('prs').read_text())
 elif 'milestone=28' in sys.argv[2]:
-    print(json.dumps([json.loads(Path('issues').read_text())]))
+    issues=json.loads(Path('issues').read_text())
+    print(json.dumps(issues[:4]))
+    print(json.dumps(issues[4:]))
 elif '/dependencies/blocked_by' in sys.argv[2]:
-    print(json.dumps([json.loads(Path('blocks').read_text()).get(sys.argv[2].split('/')[4],[])]))
+    print(json.dumps(json.loads(Path('blocks').read_text()).get(sys.argv[2].split('/')[4],[])))
 else: sys.exit(9)
 """)
         self.stub('herdr-core', """
 tabs=json.loads(Path('tabs').read_text())
 if sys.argv[1]=='ls': print(json.dumps(dict(terminals=tabs)))
-elif sys.argv[1]=='get': print(json.dumps(next(t for t in tabs if t['address']==sys.argv[2])))
+elif sys.argv[1]=='get': print(json.dumps(next(t for t in tabs if sys.argv[2] in [t['name'],t['address']])))
 elif sys.argv[1]=='run':
     name=sys.argv[sys.argv.index('--name')+1]
     addr='t'+str(len(tabs)+1)
@@ -101,7 +103,7 @@ else: sys.exit(8)
         self.call('open',9,'refine','standard',ok=False)
         self.assertEqual(len(self.tabs()),5)
         self.ms('revoke')
-        self.ms('next',ok=False)
+        self.assertIsNone(self.ms('next')['launch'])
         self.call('open',9,'refine','standard',ok=False)
 
     def test_lost_launch_is_reserved_even_after_restart(self):
@@ -113,13 +115,20 @@ else: sys.exit(8)
         self.call('open',1,'implement','standard',ok=False)
         self.assertEqual(len(self.tabs()),1)
         self.assertIn('reconcile',[item['action'] for item in self.ms('next')['attention']])
+        self.ms('recover',1,ok=False)
+        env=dict(self.env,HC_TERMINAL_ID='t1',HC_TERMINAL_SOCKET='/tmp/sock')
+        subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
+                       capture_output=True,check=True)
+        handle=self.ms('recover',1)['handle']
+        self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
+        self.assertEqual(len(self.tabs()),1)
 
     def test_ownership_human_gate_native_blocks_and_fresh_reads(self):
         self.ms('start','merge')
         for i in range(1,6): self.prepare(i,[f'src/{i}'])
         self.ms('set',1,'human',data='[]')
         self.write('blocks',{'2':[dict(state='open')]})
-        self.write('prs',[dict(number=51,closingIssuesReferences=[dict(number=3)])])
+        self.write('prs',[dict(number=51,closingIssuesReferences=[dict(number=3,url='https://github.com/org/demo/issues/3')])])
         self.issues[3]['sub_issues_summary']['total']=2
         self.write('issues',self.issues)
         self.git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','base')
@@ -148,6 +157,51 @@ else: sys.exit(8)
         self.call('open',1,'implement','standard',ok=False)
         self.ms('set',1,'done',data='[]')
         self.assertIsNone(self.ms('next')['launch'])
+        self.ms('end',ok=False)
+
+    def test_explicit_reuse_requires_the_same_retained_tree_and_authorized_command(self):
+        self.ms('start','pull')
+        self.prepare(1,['src'])
+        self.git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','base')
+        self.git('worktree','add','-qb','feature/1-existing','.worktrees/1-existing')
+        self.assertIsNone(self.ms('next')['launch'])
+        self.ms('reuse',1,'a'*64)
+        self.call('invoke',1,'implement','standard',data='/cenci:implement 1 --orchestrated=new',ok=False)
+        self.assertEqual(self.ms('next')['launch']['id'],'1')
+        self.git('-C','.worktrees/1-existing','-c','user.name=Test','-c','user.email=test@example.org',
+                 'commit','--allow-empty','-qm','externally changed')
+        self.assertIsNone(self.ms('next')['launch'])
+        self.assertEqual(self.tabs(),[])
+
+    def test_review_only_does_not_authorize_merge(self):
+        self.ms('start','review')
+        self.prepare(1,['src'])
+        self.ms('authority',1,'merge',ok=False)
+        self.ms('authority',1,'pull',ok=False)
+        self.ms('note',1,data='reviewing head')
+        self.assertEqual(self.ms('next')['progress']['1']['note'],'reviewing head')
+
+    def test_existing_registered_tab_survives_start_and_cannot_reopen(self):
+        self.call('bind',1,'implement')
+        handle=self.call('open',1,'implement','standard')
+        env=dict(self.env,HC_TERMINAL_ID='t1',HC_TERMINAL_SOCKET='/tmp/sock')
+        subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
+                       capture_output=True,check=True)
+        self.ms('start','pull')
+        self.prepare(1,['lib'])
+        self.assertEqual(self.ms('recover',1)['handle'],handle)
+        self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
+        self.call('open',1,'implement','standard',ok=False)
+        self.assertEqual(len(self.tabs()),1)
+
+    def test_two_issues_do_not_open_two_writers_for_the_same_pr(self):
+        self.ms('start','pull')
+        self.call('bind',71,'address-review')
+        self.write('prs',[dict(number=71,closingIssuesReferences=[
+          dict(number=i,url=f'https://github.com/org/demo/issues/{i}') for i in [1,2]])])
+        self.ms('set',1,'ci-repair',71,data='["x"]')
+        self.ms('set',2,'review',71,data='["x"]',ok=False)
+        self.assertEqual(self.ms('next')['launch']['id'],'71')
 
 unittest.main()
 PY

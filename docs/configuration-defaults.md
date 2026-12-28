@@ -378,6 +378,13 @@ it. #1755 verifies the removal after the fact.
 
 ### Run and setup flags
 
+The foreground orchestrator also accepts per-milestone concurrency limits
+in the delegation. `flow/skills/orchestrate/scripts/milestone.mjs` stores
+them with the grant. The defaults are five open workers and two concurrent
+implementations, including repair workers. These are independent of
+dispatch capacity and the implementer's subagent limits. See
+[Milestone scheduling](../flow/skills/orchestrate/references/coordinate.md#milestone-scheduling).
+
 The `cenci run` flags in `watch/run_cmd.go`, the autonomy setup flags in
 `watch/autonomy_cmd.go`, and the configure invocation arguments in
 `flow/skills/configure/SKILL.md`.

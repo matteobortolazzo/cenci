@@ -26,6 +26,10 @@ merge as soon as its gates pass. Use `AskUserQuestion` immediately for
 questions or confirmations only the user can resolve, including recovery.
 If unavailable, return the proposed answer and blocker.
 
+For milestone delivery, follow **Milestone scheduling** in the shared guide.
+Use the durable grant, service live questions and resume existing work first.
+Run eligible implementation ahead of new refinement.
+
 For **Open a worker**, own each handoff independently. Run the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core

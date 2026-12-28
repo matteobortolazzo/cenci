@@ -116,6 +116,23 @@ export function loadTerminal(main, id, handle) {
   return rec;
 }
 
+// A lost Core launch response can precede saveTerminal. The independent
+// post-audit worker registration must already bind this exact incarnation.
+export function reclaim(main, r, stage) {
+  const rec = inspect(r, stage, terminalName(r));
+  const handle = handleFor(rec);
+  const file = recordPath(main, handle);
+  const ready = readRecord(file + '.ready');
+  requireValid(/^[a-f0-9]{64}$/.test(ready?.fingerprint));
+  const registration = readRecord(path.join(plans(main), '.worker-' + ready.fingerprint));
+  const client = stage === 'refine' ? r.refiner : r.implementer;
+  requireValid(registration?.run === r.run && registration.id === r.id &&
+    registration.stage === stage && registration.agent === client);
+  if (!readRecord(file)) saveTerminal(main, rec);
+  requireValid(channel(main, r, stage, client, handle)?.ready.fingerprint === ready.fingerprint);
+  return handle;
+}
+
 export function recover(main, r, stage) {
   const handle = handleFor(inspect(r, stage, terminalName(r)));
   loadTerminal(main, r.id, handle);

@@ -23,6 +23,10 @@ and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Surface human-only actions immediately in
 the root conversation through the client's available user-input mechanism.
 
+For milestone delivery, follow **Milestone scheduling** in the shared guide.
+Use the durable grant, service live questions and resume existing work first.
+Run eligible implementation ahead of new refinement.
+
 For **Open a worker**, own each handoff independently. Keep the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
