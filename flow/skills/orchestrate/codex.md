@@ -29,7 +29,8 @@ installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
 tab in the caller's space through `scripts/open.sh` and the audited cenci
 sandbox. Immediately follow **Start and verify the worker**. At the verified
 prompt, use `send` for the authorized workflow and check `delivery` and
-`read` for evidence it started. Leave Codex persist and apply to the human.
+`read` for evidence it started. Use **Delegated Codex refinement** when
+eligible. Leave attended Codex persist and apply to the human.
 Keep **Context budgets** and the foreground loop active through approvals.
 Use **Refinement recovery** on entry and at each milestone, including before
 releasing a refiner. Only the guarded Default-mode host can save drafts.
@@ -40,7 +41,10 @@ Give the worker the **L stories** rule with every refinement and planning
 request. Keep Plan mode read-only during sizing recovery too.
 For delegated sizing, substitute the verified repository and source issue in
 the examples and append any user constraints. Omit the second sentence when
-sizing decisions are reserved. At the verified Codex prompt enter
+sizing decisions are reserved. For eligible delegated refinement send the
+guide's `--delegated=<handle>` command in Default mode and monitor that
+worker through completion. This takes precedence over the attended examples
+and approval handoff below. At the verified attended Codex prompt enter
 `/plan $cenci:refine 42 Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.`,
 `/plan $cenci:implement 42 Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.` or
 `/plan $cenci:address-review 73` for the selected stage. For draft-only

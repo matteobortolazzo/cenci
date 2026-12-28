@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { command, createRecord, plans, readRecord, requireValid } from '../../../codex/handoff.mjs';
+import { command, createRecord, fingerprint, plans, readRecord, requireDelegationPolicy, requireValid } from '../../../codex/handoff.mjs';
 
 export function core(...args) {
   const env = { ...process.env };
@@ -145,19 +145,26 @@ export function delivery(main, r, stage, client, handle) {
   return status?.state === 'working' ? 'working' : 'unconfirmed';
 }
 
-export function send(main, r, stage, client, handle, exit = false) {
+export function send(main, r, stage, client, handle, exit = false, beforeDelegation) {
   // One literal line. No terminal escapes, pasted line breaks, forced sends,
   // human-only persist/apply commands or plain attended Claude implementation.
   const text = exit ? '/exit' : fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');
   requireValid(text.trim() && text.length <= 2048 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text));
   const workflow = !exit && /^\s*[/!$]|cenci:/i.test(text);
+  const delegated = stage === 'refine' && client === 'codex' && text.startsWith('$cenci:refine ');
   if (workflow) {
     const planning = ['refine', 'implement', 'address-review'].includes(stage);
     const prefix = client === 'codex' ? (planning ? '/plan $cenci:' : '$cenci:') : '/cenci:';
-    const command = prefix + stage + ' ' + r.id;
+    const command = delegated ? '$cenci:refine ' + r.id + ' --delegated=' + handle + ' Apply orchestrate L stories.'
+      : prefix + stage + ' ' + r.id;
     requireValid(text === command || text.startsWith(command + ' '));
     const args = text.slice(command.length);
-    requireValid(!/cenci:|--plan-only/i.test(args));
+    requireValid(!/cenci:|--plan-only|--delegated/i.test(args));
+    if (delegated) {
+      requireValid(process.cwd() === main);
+      requireDelegationPolicy(main);
+      beforeDelegation();
+    }
     if (client === 'claude' && stage === 'implement') {
       requireValid(/^ --orchestrated=(new|[a-f0-9]{64})( |$)/.test(args));
     }
@@ -174,5 +181,10 @@ export function send(main, r, stage, client, handle, exit = false) {
       && current.turn === live.turn && current.ready.fingerprint === live.ready.fingerprint);
   }
   core('send', '--if', 'idle', '--', live.address, text);
+  if (delegated) {
+    createRecord(live.attempt + '.delegated', {
+      fingerprint: live.ready.fingerprint, turn: live.turn, assignment: fingerprint(JSON.stringify(r)),
+    });
+  }
   return 'submitted';
 }

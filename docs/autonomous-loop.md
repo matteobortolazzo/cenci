@@ -124,6 +124,14 @@ merges, once the merge policy and fleet switch are enabled. Conversely,
 planning while refinement withholds merge grants. `planning.attended` affects
 planning only. Neither planning mode nor final refinement review grants automerge.
 
+When an issue or milestone delegation includes publishing refinements,
+an explicit `refinement.confirmBeforeApply: false` also enables
+[Default-mode Codex refinement](../flow/skills/orchestrate/references/coordinate.md#delegated-codex-refinement).
+The assigned worker saves, verifies and applies the proposal in one tab.
+Leaving the setting out keeps the attended Codex handoff. Explicit Plan mode
+stays read-only. Consequential decisions and implementation approvals keep
+their own gates.
+
 Planning, refinement and merge policy belong to the repository.
 Refinement settings are read from the local checkout and have no fleet counterpart.
 Planning pickup and automerge each have a fleet-wide kill switch on your machine: they can only ever

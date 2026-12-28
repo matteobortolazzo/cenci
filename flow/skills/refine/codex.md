@@ -1,6 +1,56 @@
 # Codex refine procedure
 
-Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`).
+Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`). For the separate Default-mode coordinator operation follow **Delegated refinement** first.
+
+## Delegated refinement
+
+Only the direct Default-mode invocation defined by the dispatcher's
+`--delegated=<handle>` exception uses this procedure. It takes precedence
+over the attended Plan, persist and fresh apply instructions below, including
+their handoff and approval wording. It never accepts an attachment or issues
+those commands. Keep all other refinement gates. Never change mode yourself.
+
+1. Run `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"`. Use the installed
+   `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" delegated-refine <id> <handle>`.
+   Require success and preserve its exact `phase=delegated` header. This
+   checks the assigned sandbox launch, the coordinator's successful send
+   and explicit `refinement.confirmBeforeApply: false`. Repeat before each
+   write batch and on re-entry. Stop on failure or change. Run the
+   `codex-runtime` Guard canary preflight in this worker before any mutation,
+   including staging. Require `CANARY_STATUS=active` and repeat in each
+   mutating turn. Never use a host result. Resolve the ordinary policy below
+   and stop if it requires final confirmation.
+2. Strip only the control token from the live context. Follow **Worker
+   boundary**, **Coordinated budget and recovery** and the full preparation
+   below in Default mode. Use **Delegated Default-mode transport** at each
+   milestone. Render the complete proposal, manifest and choices outside
+   a Plan-mode block. Relay routine questions as numbered text to the
+   coordinator and wait for its live reply. Keep human-only choices, safety
+   questions and unresolved tradeoffs with the user. Never infer answers
+   from the launch or treat the draft as permission.
+3. After resolving all questions and checks, budget for all remaining
+   writes and read-back. Use the runtime's refinement artifact and checkpoint
+   paths. With no existing artifact or checkpoint, write the exact header,
+   `## Target`, `## Approved Plan` (the complete settled proposal) and
+   `## Choices` (including sizing and delegated answers). Never overwrite
+   earlier work. Use `node "${PLUGIN_ROOT}/codex/checkpoint.mjs"` for
+   `digest <artifact>`, then
+   `init <ckpt> refine <id> planned --plan-path <artifact> --plan-digest <digest>`.
+4. In this worker immediately run `verify <ckpt> refine <id>` with that
+   helper. Require the exact saved digest, header and proposal. Read only
+   the verified artifact for execution. Follow the normal apply re-fetch,
+   pre-write, ownership, split, policy and verification steps below.
+   Run `advance <ckpt> refine <id> apply` before the first GitHub write and
+   `complete <ckpt> refine <id> apply` only after successful live read-back.
+   Report the verified result to the coordinator. Never implement source.
+5. On interruption preserve the worker and any partial state. Only the
+   original verified launch may continue its delegated checkpoint. Repeat
+   step 1 and verification, reconcile live writes and the creation checkpoint,
+   then resume the unfinished gate. Never repeat a create, replace an orphan,
+   replay completed work or start a competing writer. On lost authority,
+   missing context or any failed check stop for reconciliation.
+
+## Attended entry and shared refinement checks
 
 **Worker boundary.** After the shared entry checks for planning, persist or
 apply, and again before each write batch, run

@@ -88,6 +88,49 @@ export function checkLaunch(main, r, stage, client) {
   }
 }
 
+// Only an explicit repository opt-in permits skipping the attended handoff.
+// The ordinary refinement policy's missing-key default is not delegation.
+export function requireDelegationPolicy(main) {
+  const dir = path.join(main, '.cenci');
+  requireValid(fs.lstatSync(dir).isDirectory());
+  const fd = fs.openSync(path.join(dir, 'config.json'),
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    requireValid(stat.isFile() && stat.size <= (1 << 20));
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(fd));
+    requireValid(JSON.parse(raw)?.refinement?.confirmBeforeApply === false);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// A reservation alone cannot prove Core accepted the delegated invocation.
+// Keep the receipt bound to this terminal, launch and complete assignment.
+export function delegatedHeader(main, id, handle, monitor = false) {
+  requireValid(/^[a-f0-9]{32}$/.test(handle));
+  const r = assignment(main, id);
+  requireValid(r.refiner === 'codex' && r.first !== 'implement');
+  const file = path.join(plans(main), '.terminal-' + handle);
+  const terminal = readRecord(file);
+  const ready = readRecord(file + '.ready');
+  const attempt = readRecord(file + '.dispatch');
+  const sent = readRecord(file + '.dispatch.delegated');
+  requireValid(terminal?.id === id && terminal.stage === 'refine' && terminal.run === r.run
+    && fingerprint(JSON.stringify(terminal)).slice(0, 32) === handle);
+  requireValid(ready?.delivery === 1 && /^[a-f0-9]{64}$/.test(ready.fingerprint)
+    && attempt?.fingerprint === ready.fingerprint && Number.isSafeInteger(attempt.turn)
+    && attempt.turn >= 0 && sent?.turn === attempt.turn
+    && sent?.fingerprint === ready.fingerprint && sent.assignment === fingerprint(JSON.stringify(r)));
+  if (!monitor) {
+    checkLaunch(main, r, 'refine', 'codex');
+    requireValid(fingerprint(process.env.CENCI_LAUNCH_ID) === ready.fingerprint);
+    requireDelegationPolicy(main);
+  }
+  return 'CENCI-HANDOFF workflow=refine target=' + id + ' phase=delegated agent=codex'
+    + ' handle=' + handle + ' run=' + r.run + ' repo=' + r.repo + ' writes=refinement-only';
+}
+
 export function header(main, workflow, target, monitor = false) {
   requireValid(['refine', 'implement', 'address-review', 'configure', 'maintain', 'refactor'].includes(workflow));
   requireValid(typeof target === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(target) && !target.includes('..'));
@@ -110,10 +153,13 @@ export function header(main, workflow, target, monitor = false) {
   ].join(' ');
 }
 
-export function validatePlan(main, workflow, target, text, monitor = false) {
+export function validatePlan(main, workflow, target, text, { monitor = false, checkpoint = false } = {}) {
   const lines = text.split(/\r?\n/);
   const markers = lines.filter(line => /^\s*CENCI-HANDOFF\b/.test(line));
-  requireValid(markers.length === 1 && markers[0] === header(main, workflow, target, monitor));
+  requireValid(markers.length === 1);
+  const delegated = checkpoint && workflow === 'refine' && markers[0].match(/ handle=([a-f0-9]{32}) /);
+  requireValid(markers[0] === (delegated ? delegatedHeader(main, target, delegated[1], monitor)
+    : header(main, workflow, target, monitor)));
   let start = 0;
   if (workflow === 'implement' && lines[0] === '---') {
     start = lines.indexOf('---', 1) + 1;
@@ -121,4 +167,5 @@ export function validatePlan(main, workflow, target, text, monitor = false) {
   }
   requireValid(lines.slice(start).find(line => line.trim()) === markers[0]);
   requireValid(lines.slice(lines.indexOf(markers[0]) + 1).some(line => line.trim()));
+  return Boolean(delegated);
 }

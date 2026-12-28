@@ -28,6 +28,23 @@ def prose(path, heading=None):
 
 
 class Approval(unittest.TestCase):
+    def test_delegated_refinement_verifies_the_launch_before_any_writes(self):
+        dispatcher = prose("refine/SKILL.md").split("**Client dispatch**")[0]
+        self.assertIn("Only in explicit Default mode", dispatcher)
+        self.assertLess(dispatcher.index("--delegated="), dispatcher.index("1. A planning request"))
+        for entry in ("SKILL.md", "codex.md"):
+            self.assertIn("**Delegated Codex refinement**", prose("orchestrate/" + entry))
+        guide = prose("orchestrate/references/coordinate.md", "Delegated Codex refinement")
+        self.assertIn("refinement.confirmBeforeApply", guide)
+        self.assertIn("Never convert an existing Plan session or attachment", guide)
+        procedure = prose("refine/codex.md", "Delegated refinement")
+        steps = ["require-runtime.sh", "delegated-refine <id> <handle>", "Guard canary preflight",
+                 "Delegated Default-mode transport", "init <ckpt>", "verify <ckpt>",
+                 "advance <ckpt>", "complete <ckpt>"]
+        positions = [procedure.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("Never implement source", procedure)
+
     def test_coordinator_never_sends_plain_attended_implement(self):
         claude = prose("orchestrate/SKILL.md")
         self.assertIn("plan-check <id> --require-authorized", claude)

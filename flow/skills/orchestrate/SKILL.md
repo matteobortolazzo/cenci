@@ -32,7 +32,8 @@ installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
 tab in the caller's space through `scripts/open.sh` and the audited cenci
 sandbox. Immediately follow **Start and verify the worker**. At the verified
 prompt, use `send` for the authorized workflow and check `delivery` and
-`read` for evidence it started. Leave Codex persist and apply to the human.
+`read` for evidence it started. Use **Delegated Codex refinement** when
+eligible. Leave attended Codex persist and apply to the human.
 Keep **Context budgets** and the foreground loop active through approvals.
 Use **Refinement recovery** on entry and at each milestone, including before
 releasing a refiner. Only the host coordinator saves a draft.

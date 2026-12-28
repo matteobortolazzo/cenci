@@ -85,7 +85,7 @@ esac
 case "$1" in
   audit) [ -z "${TMUX:-}${TMUX_PANE:-}${CENCI_LAUNCH_ID:-}" ] || exit 1; echo "$AUDIT" ;;
   open)
-    [ "$#" = 2 ] && [ "$2" = "${EXPECT:-xa}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
+    [ "$*" = "open ${EXPECT:---agent codex}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
     if [ -n "${ROUTE:-}" ]; then
       CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker "$ISSUE" "$STAGE" "$CLIENT" > verified
       # Bridge this mock container's private environment to its next CLI call.
@@ -365,6 +365,154 @@ cat issue""")
                     self.assertEqual(self.resume(pin), {"status": "planned"})
                 else:
                     self.pack(state, ok=False)
+
+    def policy(self, value):
+        config = self.root / ".cenci/config.json"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(json.dumps({"refinement": {"confirmBeforeApply": value}}))
+
+    def delegate(self, ok=True):
+        guide = (route.parents[1] / "references/coordinate.md").read_text()
+        example = guide.split("### Delegated Codex refinement\n")[1].split("\n### ")[0]
+        text = example.split("`$cenci:refine ")[1].split("`")[0]
+        text = "$cenci:refine " + text.replace("<handle>", self.handle)
+        self.assertEqual(text, f"$cenci:refine 42 --delegated={self.handle} Apply orchestrate L stories. "
+                         "Coordinator answers sizing for org/demo#42.")
+        self.cli("send", self.issue, self.handle, data=text, ok=ok)
+        if ok:
+            self.assertEqual((self.root / "sent").read_text(), text)
+
+    def test_delegation_requires_explicit_policy_and_a_confirmed_host_send(self):
+        self.start_refinement()
+        grant = ("delegated-refine", self.issue, self.handle)
+        self.delegate(ok=False)
+        for value in (True, "false", None, 0):
+            self.policy(value)
+            self.delegate(ok=False)
+        self.policy(False)
+        self.worker_cli(*grant, ok=False)
+        for option in ("apply", "persist"):
+            self.cli("send", self.issue, self.handle, data=f"$cenci:refine {option} 42", ok=False)
+        orphan = self.root / ".plans/codex/refine-42.md"
+        orphan.parent.mkdir()
+        orphan.write_text("Uncheckpointed proposal")
+        self.delegate(ok=False)
+        self.assertEqual(orphan.read_text(), "Uncheckpointed proposal")
+        orphan.unlink()
+        self.assertFalse((self.root / "sent").exists())
+        (self.root / "lost-response").touch()
+        self.delegate(ok=False)
+        self.assertTrue((self.root / "sent").exists())
+        self.worker_cli(*grant, ok=False)
+        self.delegate(ok=False)
+
+    def test_default_mode_refinement_verifies_only_its_own_launch_and_checkpoint(self):
+        self.start_refinement()
+        self.policy(False)
+        self.delegate()
+        grant = ("delegated-refine", self.issue, self.handle)
+        self.cli(*grant, ok=False)
+        header = self.worker_cli(*grant)
+        self.assertIn("phase=delegated", header)
+        self.worker_cli("check", "refine", self.issue, data=header + "\nProposal", ok=False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        rel = ".plans/codex/refine-42.md"
+        plan = self.root / rel
+        plan.parent.mkdir()
+        content = header + "\n## Target\n42\n## Approved Plan\nProposal\n## Choices\nSettled\n"
+        plan.write_text(content)
+        def action():
+            return json.loads(self.cli("poll", self.issue))[0]["action"]
+        def ck(op, *args, **kw):
+            return self.invoke("node", checkpoint, op, ".cenci/checkpoints/refine-42.json",
+                               "refine", self.issue, *args, **kw)
+        with self.sandbox():
+            pin = self.invoke("node", checkpoint, "digest", rel)
+            ck("init", "planned", "--plan-path", rel, "--plan-digest", pin)
+            ck("verify")
+        reservation = self.root / ".plans" / (".terminal-" + self.handle + ".dispatch")
+        reservation.rename(self.root / "missing-attempt")
+        self.worker_cli(*grant, ok=False)
+        self.assertEqual(action(), "hold")
+        (self.root / "missing-attempt").rename(reservation)
+        other = self.cli("register", self.issue, "refine", "codex")
+        with patch.dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=other):
+            self.cli(*grant, ok=False)
+            ck("verify", ok=False)
+        self.assertEqual(action(), "wait")
+        self.policy(True)
+        self.worker_cli(*grant, ok=False)
+        with self.sandbox():
+            ck("verify", ok=False)
+        self.policy(False)
+        with self.sandbox():
+            ck("advance", "apply")
+            ck("verify")
+            ck("complete", "apply")
+        self.assertEqual(action(), "hold")
+        (self.root / "issue").write_text(json.dumps(dict(self.source, labels=[dict(name="Refined")])))
+        self.assertEqual(action(), "implement")
+        self.policy(True)
+        self.assertEqual(action(), "implement", "policy changes do not undo completed writes")
+        plan.write_text(content + "changed")
+        self.assertEqual(action(), "hold")
+
+    def test_staged_packet_bypasses_terminal_truncation_and_stays_unapproved(self):
+        self.start_refinement()
+        self.policy(False)
+        initial = self.resume()
+        stage = ("stage-refine", self.issue, self.handle, initial["basis"], "new")
+        self.notes["proposal"] = "Long line with  spaces → $(touch forbidden)\n" * 3900
+        data = json.dumps(self.notes)
+        self.worker_cli(*stage, data=data, ok=False)
+        self.delegate()
+        pin = self.worker_cli(*stage, data=data)
+        self.assertRegex(pin, r"^[a-f0-9]{64}$")
+        self.assertEqual(self.worker_cli(*stage, data=data), pin)
+        self.assertEqual(self.resume(), initial)
+        (self.root / "screen").write_text("• … truncated …\n")
+        save = ("save-refine", self.issue, self.handle)
+        self.cli(*save, "0" * 64, "staged", ok=False)
+        self.cli(*save, pin, ok=False)
+        self.assertEqual(self.cli(*save, pin, "staged"), pin)
+        self.assertEqual(self.cli(*save, pin, "staged"), pin)
+        self.assertEqual(self.resume(pin)["notes"], self.notes)
+        self.assertEqual(json.loads(self.cli("poll", self.issue))[0]["action"], "wait")
+        self.assertFalse((self.root / ".cenci/checkpoints").exists())
+
+    def test_staged_bytes_cannot_change_or_cross_a_source_revision(self):
+        self.start_refinement()
+        self.policy(False)
+        self.delegate()
+        state = self.resume()
+        pin = self.worker_cli("stage-refine", self.issue, self.handle, state["basis"], "new",
+                              data=json.dumps(self.notes))
+        save = ("save-refine", self.issue, self.handle, pin, "staged")
+        [file] = (self.root / ".plans").glob(".transfer-*")
+        original = file.read_bytes()
+        file.write_bytes(original.replace(b"No polling", b"Keep polling"))
+        self.cli(*save, ok=False)
+        file.unlink()
+        (self.root / "other").write_bytes(original)
+        file.symlink_to(self.root / "other")
+        self.cli(*save, ok=False)
+        file.unlink()
+        file.write_bytes(original)
+        (self.root / "issue").write_text(json.dumps(dict(self.source, body="Changed")))
+        self.cli(*save, ok=False)
+        self.assertEqual(self.resume()["status"], "empty")
+
+    def test_terminal_bullet_and_continuation_padding_preserve_exact_note_bytes(self):
+        self.start_refinement()
+        self.notes["proposal"] = "Indented   words\n" * 20
+        packet = self.pack(self.resume())
+        pin = json.loads(packet)["digest"]
+        screen = self.root / "screen"
+        save = ("save-refine", self.issue, self.handle, pin)
+        for content in (packet.replace("words", "wrong"), packet):
+            screen.write_text("• " + "\n  ".join(content[i:i+48] for i in range(0, len(content), 48)) + "\n")
+            self.cli(*save, ok=content == packet)
+        self.assertEqual(self.resume(pin)["notes"], self.notes)
 
     def test_coordinator_can_capture_a_wrapped_packet_without_transcribing_the_proposal(self):
         self.start_refinement()
