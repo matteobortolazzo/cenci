@@ -356,6 +356,7 @@ companion) for every skill, including the internal ones not listed above.
 - `docs/guard-diagnostics.md`
 - `docs/guard-guidance.md`
 - `docs/model-escalation.md`
+- `docs/orchestrate-turns.md`
 - `docs/pipeline-safety.md`
 - `docs/shell-scripting-gotchas.md`
 - `docs/skill-authoring.md`
