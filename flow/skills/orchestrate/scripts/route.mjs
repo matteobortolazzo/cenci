@@ -6,12 +6,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
-import { exchange } from './questions.mjs';
-import { focus } from './focus.mjs';
 import { packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket, uncheckpointed } from './refinement.mjs';
-import { actor, channel, core, CoreLookupError, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
-  saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
+import { actor, channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
+  saveTerminal, send, tabArgs, terminalName, CoreLookupError } from './herdr.mjs';
+import { exchange } from './questions.mjs';
+import { focus } from './focus.mjs';
 import { pickup, pickupDelegation, requirePickup, stageInvocation } from './invocation.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
