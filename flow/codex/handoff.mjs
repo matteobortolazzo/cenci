@@ -76,9 +76,16 @@ export function bind(main, id, first, refiner, implementer) {
   return r;
 }
 
+export class BoundLaunchError extends Error {
+  constructor() {
+    super('orchestrate: target is bound. Recover or launch through the coordinator using route.mjs, never cenci run.');
+  }
+}
+
 export function checkLaunch(main, r, stage, client) {
   const launch = process.env.CENCI_LAUNCH_ID;
   const marker = launch && readRecord(path.join(plans(main), '.worker-' + fingerprint(launch)));
+  if (r && !marker) throw new BoundLaunchError();
   if (marker || r) {
     // A matching assignment on the host is not a worker launch. Standalone
     // sessions (no binding and no registered launch) still work on either side.

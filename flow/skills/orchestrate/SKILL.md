@@ -30,6 +30,10 @@ For milestone delivery, follow **Milestone scheduling** in the shared guide.
 Use the durable grant, service live questions and resume existing work first.
 Run eligible implementation ahead of new refinement.
 
+Never use `cenci run` on a bound target. It lacks coordinator registration.
+To return to standalone runs, follow the owner's release procedure in
+**Open a worker** and preserve the archived binding.
+
 For **Open a worker**, own each handoff independently. Run the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
