@@ -23,6 +23,10 @@ and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Surface human-only actions immediately in
 the root conversation through the client's available user-input mechanism.
 
+Never use `cenci run` on a bound target. It lacks coordinator registration.
+To return to standalone runs, follow the owner's release procedure in
+**Open a worker** and preserve the archived binding.
+
 For **Open a worker**, own each handoff independently. Keep the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core

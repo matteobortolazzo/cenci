@@ -1,5 +1,6 @@
 // Host coordinator and worker gates. Dispatchers never infer consent from
 // process state. All decisions are re-derived from the shared checkout.
+import { BoundLaunchError } from '../../../codex/handoff.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -329,6 +330,6 @@ try {
 } catch (error) {
   const reason = error instanceof ReadFailure ? 'read failed at ' + error.message
     : 'cannot verify assignment, approval or worker';
-  console.error('orchestrate: ' + reason + '. Reconcile before retrying.');
+  console.error(error instanceof BoundLaunchError ? error.message : 'orchestrate: ' + reason + '. Reconcile before retrying.');
   process.exitCode = 2;
 }
