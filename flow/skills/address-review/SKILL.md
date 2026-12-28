@@ -22,6 +22,12 @@ allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr 
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `address-review/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
 
+**Coordinated Claude invocation.** If the incoming command contains
+`--invocation`, first follow **Claude pickup** in
+`orchestrate/references/coordinate.md` with stage `address-review`.
+Stop before any work on failure. Use the verified arguments and constraints
+below. This never grants human approval.
+
 > **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. One exception is the finite receipt branch below, which runs unattended and asks nothing. The other is a verified coordinator binding (**PR binding check** under `## Context`): a bound Claude worker asks in plain text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. That exception takes precedence over "Never ask in plain text" (#979), and a human-only choice listed there stays an `AskUserQuestion` menu.
 
 Read the `subagent-safety` reference skill before delegating work to subagents.

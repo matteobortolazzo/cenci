@@ -10,6 +10,12 @@ allowed-tools: Bash(printenv CENCI_RUN_REPO)
 
 # Repair pull request merge conflicts
 
+**Coordinated Claude invocation.** If the incoming command contains
+`--invocation`, first follow **Claude pickup** in
+`orchestrate/references/coordinate.md` with stage `merge-repair`.
+Stop before any work on failure. Use the verified arguments and constraints
+below. This never grants human approval.
+
 Babysit launches this workflow as a one-shot Claude Opus print-mode worker even
 when its other repairs use Codex or OpenCode. Never wait for interactive input:
 report a blocked decision or tool-permission denial and exit so the supervisor

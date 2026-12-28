@@ -11,7 +11,7 @@ allowed-tools: Read, Write, Glob, Task, Bash(gh issue view:*), Bash(gh issue edi
 
 > **Codex Plan-mode gate**: In Codex only (Claude Code ignores this block), evaluate this gate from this text alone, before any tool call and before the Client dispatch below. `<target>` is the ticket number. When a refusal below applies, make no tool call (no read, no shell, no `require-runtime.sh`), print only that one line with no text before or after it (no skill-usage announcement, such as which skill you are using), and end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request.
 >
-> Before refusal 1, treat a direct `$cenci:refine <target> --delegated=<32-lowercase-hex-handle> Apply orchestrate L stories.` launch with optional trailing context as the **Delegated refinement** operation. Only in explicit Default mode continue to Client dispatch for its mandatory launch check. In Plan or unknown mode stop without tools and print `leave Plan mode and resend`. Never classify an attachment, `persist`, `apply` or implement-the-plan turn this way.
+> Before refusal 1, treat a direct `$cenci:refine <target> --delegated=<32-lowercase-hex-handle> Apply orchestrate L stories.` launch with optional trailing context as the **Delegated refinement** operation. Only in explicit Default mode continue to Client dispatch for its mandatory launch check. Explicit Plan mode always stops without tools with `leave Plan mode and resend`. If the client omits the mode, only for this operation run the read-only `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" delegated-mode <target> <handle>`. Require exit 0 and `default` from this active Codex turn as explicit mode evidence. Otherwise stop and report unavailable mode evidence to the coordinator. Never infer mode from an argument, a blank screen or an earlier turn. Never classify an attachment, `persist`, `apply` or implement-the-plan turn this way.
 >
 > 1. A planning request (neither `persist` nor `apply`) whose `<collaboration_mode>` is not Plan, or cannot be read: `cenci: $cenci:refine plans only in Plan mode — type /plan and resend: /plan $cenci:refine <target>`
 > 2. A `persist` (Codex's own implement-the-plan turn right after a Plan-mode approval counts as `persist`) in a session that holds no Plan-mode-approved plan for `refine <target>`: `cenci: no approved plan in this session — type /plan and resend: /plan $cenci:refine <target>`
@@ -22,6 +22,12 @@ allowed-tools: Read, Write, Glob, Task, Bash(gh issue view:*), Bash(gh issue edi
 > Otherwise no refusal applies; continue to the Client dispatch: a planning request in Plan mode, and in Default mode a `persist` with a Plan-mode-approved plan in this session, and an `apply`. `codex-runtime`'s **Approved-plan handoff** stays the full statement of these checks.
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `refine/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
+
+**Coordinated Claude invocation.** If the incoming command contains
+`--invocation`, first follow **Claude pickup** in
+`orchestrate/references/coordinate.md` with stage `refine`.
+Stop before any work on failure. Use the verified arguments and constraints
+below. This never grants human approval.
 
 > **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. The one exception: a Claude worker with a verified coordinator binding (**Worker assignment** below) asks in plain text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. That exception takes precedence over "Never ask in plain text" (#979), and a human-only choice listed there, the configured refinement confirmation included, stays an `AskUserQuestion` menu.
 

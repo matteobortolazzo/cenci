@@ -27,10 +27,13 @@ For **Open a worker**, own each handoff independently. Keep the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
 tab in the caller's space through `scripts/open.sh` and the audited cenci
-sandbox. Immediately follow **Start and verify the worker**. At the verified
-prompt, use `send` for the authorized workflow and check `delivery` and
-`read` for evidence it started. Use **Delegated Codex refinement** when
-eligible. Leave attended Codex persist and apply to the human.
+sandbox. Immediately follow **Start and verify the worker**. For Claude,
+use `invoke` with the authorized workflow on stdin at launch. For Codex,
+use `send` at the verified prompt. Check `delivery` and `read` for pickup.
+Require `picked-up` for Claude and delegated Codex refinement. Use **Delegated Codex refinement** when
+eligible. Use the same procedure to grant, revoke or transfer refinement
+publication for a verified draft or checkpoint. Leave attended Codex persist
+and apply to the human.
 Keep **Context budgets** and the foreground loop active through approvals.
 Use **Refinement recovery** on entry and at each milestone, including before
 releasing a refiner. Only the guarded Default-mode host can save drafts.

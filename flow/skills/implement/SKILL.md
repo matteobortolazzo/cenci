@@ -23,6 +23,12 @@ allowed-tools: Read, Write, Edit, Bash, Glob, Grep, Task, AskUserQuestion, mcp__
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `implement/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
 
+**Coordinated Claude invocation.** If the incoming command contains
+`--invocation`, first follow **Claude pickup** in
+`orchestrate/references/coordinate.md` with stage `implement`.
+Stop before any work on failure. Use the verified arguments and constraints
+below. This never grants human approval.
+
 > **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. This also governs the `phases/*.md` files this skill invokes. A phase's defined unattended path takes precedence for the session it covers — Phase 1's `## Unattended Escalation Path`, Phase 6 + 7's `## Unattended Review Stop` and Phase 9's `## Rebase Conflicts` lean branch post to the ticket and stop instead of asking in the pane, as does Phase 9's `## Unattended Publish Stop`. Phase 1's `## Pane Stop Question` is the one lean-planning path that asks in the pane instead: it applies only in a lean ticket-mode session whose Step D resolved `stopQuestions` to `pane` (`CENCI_STOP_QUESTIONS` exactly `pane` beside the dispatch pin), and only after the anchored draft and the ticket question are posted and the stage is recorded (`cenci pipeline await-input <id>`); it asks through `AskUserQuestion` like every other question. Every other menu gate takes `## Unattended Gate Stop` below when the unattended predicate is true. The one exception to asking through `AskUserQuestion` in an attended session: a Claude worker with a verified coordinator binding (**Worker assignment** below) asks in plain text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. That exception takes precedence over "Never ask in plain text" (#979), a human-only choice listed there stays an `AskUserQuestion` menu, and a worker that is also pinned unattended takes the unattended path instead.
 
 Read the `subagent-safety` reference skill before delegating work to subagents.

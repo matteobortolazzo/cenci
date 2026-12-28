@@ -18,8 +18,40 @@ those commands. Keep all other refinement gates. Never change mode yourself.
    write batch and on re-entry. Stop on failure or change. Run the
    `codex-runtime` Guard canary preflight in this worker before any mutation,
    including staging. Require `CANARY_STATUS=active` and repeat in each
-   mutating turn. Never use a host result. Resolve the ordinary policy below
-   and stop if it requires final confirmation.
+   mutating turn. Never use a host result. On first entry after that canary
+   run `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" pickup <id> refine <handle>`.
+   Require exit 0 and `picked-up`, retain the coordinator actor and never
+   repeat pickup on resume. Resolve the ordinary policy below
+   and stop if it requires final confirmation. Recheck the dispatcher's mode
+   evidence on each turn. The grant cannot waive a human-only decision.
+   Use `route.mjs resume-delegated <id> <handle>` to inspect existing work
+   before starting anything new.
+   * For `empty` or `draft`, use step 2. Reuse verified answers, inventory
+     and the exact prior candidate. Do not repeat completed investigation.
+   * For `stale`, follow **Refinement recovery** to compare pinned evidence,
+     reconcile source changes and stage a full revalidated snapshot. Never
+     promote stale notes into a proposal automatically.
+   * For `planned` or `needs-input`, check the returned digest and plan
+     against live state. Resolve the original block, including any reserved
+     human decision. Verify the entire child partition and dependency set,
+     inventory, permissions, policy and creation ledger. Ask the coordinator
+     for routine decisions. Reuse all still-valid checks and answers.
+     When adopting another launch's proposal or an attended proposal, run
+     `route.mjs revise-refine <id> <handle> <pin> adopt`. Use `repair` in
+     place of `adopt` for an invalid parent size bound, including the split
+     reason. The same worker can also repair its own rejected proposal.
+     This preserves earlier artifacts and the creation ledger, archives
+     the previous checkpoint and replaces only the handoff and, for repair,
+     the bound line. A new digest invalidates prior approval. Never clear or
+     patch the original. On a lost response check `resume-delegated` for
+     the new owner and digest. Repeat the same operation only to verify
+     an identical revision. Stop on any conflict or unsupported correction.
+     Repeat every changed gate, then continue at step 4 with the new digest
+     and plan path. For an unchanged checkpoint already owned by this
+     launch, resume directly at step 4 after reconciling live writes.
+   * For `running`, only its original worker can reconcile and resume.
+     For `complete` verify read-back and return. Any other state or failure
+     stops for reconciliation.
 2. Strip only the control token from the live context. Follow **Worker
    boundary**, **Coordinated budget and recovery** and the full preparation
    below in Default mode. Use **Delegated Default-mode transport** at each
@@ -40,11 +72,14 @@ those commands. Keep all other refinement gates. Never change mode yourself.
    helper. Require the exact saved digest, header and proposal. Read only
    the verified artifact for execution. Follow the normal apply re-fetch,
    pre-write, ownership, split, policy and verification steps below.
+   Recheck `delegated-refine` before each write. Reconcile any existing
+   GitHub edits, nonces and links, skipping verified operations and stopping
+   on uncertain outcomes. Preserve `ensure-issue.sh` state through recovery.
    Run `advance <ckpt> refine <id> apply` before the first GitHub write and
    `complete <ckpt> refine <id> apply` only after successful live read-back.
    Report the verified result to the coordinator. Never implement source.
 5. On interruption preserve the worker and any partial state. Only the
-   original verified launch may continue its delegated checkpoint. Repeat
+   original verified launch may continue the unchanged delegated checkpoint. Repeat
    step 1 and verification, reconcile live writes and the creation checkpoint,
    then resume the unfinished gate. Never repeat a create, replace an orphan,
    replay completed work or start a competing writer. On lost authority,

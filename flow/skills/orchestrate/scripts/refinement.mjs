@@ -53,7 +53,7 @@ export function refinementBudget(main, args) {
 
 // Drafts are evidence only. Bind each revision to the checkout and live
 // issue the worker investigated, including changes within one timestamp.
-function sourceBasis(main, r) {
+export function sourceBasis(main, r) {
   const issue = JSON.parse(command('gh', ['issue', 'view', r.id, '--repo', r.repo,
     '--json', 'number,title,body,state,updatedAt'], main));
   // The remote read can outlive an assignment change, even on the same run.
@@ -181,6 +181,25 @@ function capturedPacket(screen, expected) {
   return line.slice(start, end + suffix.length);
 }
 
+// Plan mode cannot stage a file. Armoring compact JSON removes all
+// whitespace from the alphabet, including whitespace within string values.
+export function encodePacket(packet) {
+  return packet.digest + ':' + Buffer.from(JSON.stringify(packet)).toString('base64') + ':end';
+}
+
+function decodePacket(screen, expected) {
+  requireValid(digest(expected));
+  const normalized = screen.replace(/\s/g, '');
+  const marker = expected + ':';
+  const start = normalized.lastIndexOf(marker);
+  const end = normalized.indexOf(':end', start);
+  requireValid(start >= 0 && end > start);
+  const encoded = normalized.slice(start + marker.length, end);
+  const bytes = Buffer.from(encoded, 'base64');
+  requireValid(bytes.toString('base64') === encoded);
+  return utf8.decode(bytes);
+}
+
 // The delegated Default-mode worker can stage bytes in the shared checkout.
 // Only save-refine publishes an acknowledged revision into the draft chain.
 function transferFile(handle, pin) {
@@ -206,7 +225,7 @@ export function stageRefinement(main, handle, packet) {
 
 export function saveRefinement(main, r, verifyWorker, input, expected, mode) {
   const raw = input === undefined ? readText(0).trim()
-    : mode === 'staged' ? input : capturedPacket(input, expected);
+    : mode === 'staged' ? input : mode === 'encoded' ? decodePacket(input, expected) : capturedPacket(input, expected);
   const next = parsePacket(r, raw);
   requireValid(expected === undefined || next.digest === expected);
   requireValid(next.basis === sourceBasis(main, r));
@@ -219,7 +238,7 @@ export function saveRefinement(main, r, verifyWorker, input, expected, mode) {
   return next.digest;
 }
 
-function publish(main, file, raw) {
+export function publish(main, file, raw) {
   // Link a complete, synced file without replacing a concurrent winner.
   // A crash before publication leaves only an ignored, unreferenced temp.
   const temp = path.join(plans(main), '.draft-' + nonce() + '.tmp');

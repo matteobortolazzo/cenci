@@ -5,6 +5,7 @@ here="$(dirname "${BASH_SOURCE[0]}")" || exit 2
 python3 - "$here/../skills/orchestrate/scripts/route.mjs" <<'PY'
 import json
 import os
+import runpy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shlex
@@ -85,9 +86,15 @@ esac
 case "$1" in
   audit) [ -z "${TMUX:-}${TMUX_PANE:-}${CENCI_LAUNCH_ID:-}" ] || exit 1; echo "$AUDIT" ;;
   open)
+    if [ "$#" = 4 ] && [ "$2" = cf ] && [ "$3" = -- ]; then
+      printf '%s' "$4" > initial
+      set -- open cf
+    fi
     [ "$*" = "open ${EXPECT:---agent codex}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
     if [ -n "${ROUTE:-}" ]; then
-      CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker "$ISSUE" "$STAGE" "$CLIENT" > verified
+      if [ ! -f initial ]; then
+        CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker "$ISSUE" "$STAGE" "$CLIENT" > verified
+      fi
       # Bridge this mock container's private environment to its next CLI call.
       (umask 077; printf '%s' "$CENCI_RUN_LAUNCH_ID" > mock-launch)
     fi
@@ -371,7 +378,13 @@ cat issue""")
         config.parent.mkdir(exist_ok=True)
         config.write_text(json.dumps({"refinement": {"confirmBeforeApply": value}}))
 
-    def delegate(self, ok=True):
+    def grant(self, pin="new", ok=True):
+        self.env.setdefault("CODEX_THREAD_ID", "019c2b54-9913-711e-a615-7c58ac3469ac")
+        return self.cli("grant-refine", self.issue, self.handle, pin, ok=ok)
+
+    def delegate(self, ok=True, pin="new"):
+        if ok:
+            self.grant(pin)
         guide = (route.parents[1] / "references/coordinate.md").read_text()
         example = guide.split("### Delegated Codex refinement\n")[1].split("\n### ")[0]
         text = example.split("`$cenci:refine ")[1].split("`")[0]
@@ -401,10 +414,181 @@ cat issue""")
         orphan.unlink()
         self.assertFalse((self.root / "sent").exists())
         (self.root / "lost-response").touch()
+        self.grant()
         self.delegate(ok=False)
         self.assertTrue((self.root / "sent").exists())
         self.worker_cli(*grant, ok=False)
         self.delegate(ok=False)
+
+    def test_current_thread_mode_evidence_rejects_stale_and_plan_turns(self):
+        self.start_refinement()
+        self.policy(False)
+        self.delegate()
+        mode = ("delegated-mode", self.issue, self.handle)
+        self.worker_cli(*mode, ok=False)
+        thread = self.env["CODEX_THREAD_ID"]
+        session = self.root / ".codex/sessions/2026/12/28"
+        session.mkdir(parents=True)
+        file = session / f"rollout-2026-12-28T00-00-00-{thread}.jsonl"
+        def append(kind, **payload):
+            with file.open("a") as out:
+                print(json.dumps(dict(type=kind, payload=payload)), file=out)
+        append("session_meta", id=thread)
+        append("event_msg", type="task_started", turn_id="1")
+        append("turn_context", turn_id="1", collaboration_mode=dict(mode="default"))
+        self.assertEqual(self.worker_cli(*mode), "default")
+        append("event_msg", type="task_started", turn_id="2")
+        self.worker_cli(*mode, ok=False)
+        append("turn_context", turn_id="2", collaboration_mode=dict(mode="plan"))
+        self.worker_cli(*mode, ok=False)
+        append("event_msg", type="task_started", turn_id="3", collaboration_mode_kind="default")
+        append("turn_context", turn_id="3")
+        self.assertEqual(self.worker_cli(*mode), "default")
+        append("event_msg", type="task_complete", turn_id="3")
+        self.worker_cli(*mode, ok=False)
+        append("event_msg", type="task_started", turn_id="4", collaboration_mode_kind="plan")
+        append("turn_context", turn_id="4", collaboration_mode=dict(mode="default"))
+        self.worker_cli(*mode, ok=False)
+
+    def test_attended_candidate_uses_source_pinned_grant_and_revokes_in_place(self):
+        self.start_refinement()
+        self.policy(False)
+        self.notes["proposal"] = "Already prepared " * 1200
+        initial = self.resume()
+        encoded = self.worker_cli("encode-refine", self.issue, "codex", initial["basis"], "new",
+                                  data=json.dumps(self.notes))
+        pin, payload = encoded.split(":", 1)
+        self.save(status=dict(app="codex", state="done"))
+        (self.root / "screen").write_text("• " + pin + ":\n" + "\n  ".join(
+            payload[i:i+37] for i in range(0, len(payload), 37)) + "\n")
+        self.assertEqual(self.cli("save-refine", self.issue, self.handle, pin, "encoded"), pin)
+        self.assertEqual(self.resume(pin)["notes"], self.notes)
+        self.save()
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["pin"], pin)
+        self.grant(ok=False)
+        self.worker_cli("grant-refine", self.issue, self.handle, pin, ok=False)
+        self.delegate(pin=pin)
+        self.worker_cli("delegated-refine", self.issue, self.handle)
+        self.cli("revoke-refine", self.issue, self.handle)
+        self.worker_cli("delegated-refine", self.issue, self.handle, ok=False)
+        self.grant(pin, ok=False)
+        self.assertEqual(self.resume(pin)["notes"], self.notes)
+
+    def test_stale_evidence_requires_a_fresh_snapshot_without_automatic_reuse(self):
+        self.start_refinement()
+        self.policy(False)
+        pin = self.publish(self.pack(self.resume()))
+        (self.root / "issue").write_text(json.dumps(dict(self.source, body="Updated")))
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["status"], "stale")
+        self.delegate(pin=pin)
+        state = self.resume(pin)
+        self.assertEqual(state["status"], "stale")
+        self.assertNotIn("notes", state)
+        stage = ("stage-refine", self.issue, self.handle, state["basis"], pin)
+        self.worker_cli(*stage, data=json.dumps(dict(remaining=["Recheck"])), ok=False)
+        self.notes["remaining"] = ["Confirmed scope, recheck final gates"]
+        updated = self.worker_cli(*stage, data=json.dumps(self.notes))
+        self.assertNotEqual(updated, pin)
+
+    def test_supersede_attended_checkpoint_preserves_evidence_and_dependency_graph(self):
+        self.start_refinement()
+        self.policy(False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        def ck(op, *args, **kw):
+            with self.sandbox():
+                return self.invoke("node", checkpoint, op, ckpt, "refine", self.issue, *args, **kw)
+        rel = ".plans/codex/refine-42.md"
+        original = self.root / rel
+        original.parent.mkdir()
+        body = ("## Approved Plan\n### Size Estimate: L\nBound: mistaken split reason.\n"
+                "Rationale: tracking only\n### Suggested Split\n**Ticket 1 (1/2): A**\n"
+                "### Size\nM — Bound: medium. Rationale: fixture\n(P1) Criterion\n"
+                "**Ticket 2 (2/2): B**\n### Size\nS — Bound: small. Rationale: fixture\n"
+                "Depends on: 1 and #100\n(P2) Integration\n## Choices\nNo scope change\n")
+        original.write_text(self.worker_cli("header", "refine", self.issue) + "\n" + body)
+        old = original.read_bytes()
+        pin = self.invoke("node", checkpoint, "digest", rel)
+        ck("init", "planned", "--plan-path", rel, "--plan-digest", pin)
+        before = (self.root / ckpt).read_bytes()
+        creation = self.root / ".plans/.refine-42.checkpoint.json"
+        ledger = json.dumps(dict(schemaVersion=1, repo="org/demo", parent=42,
+                                 entries=[dict(slot=f"child-{k}-of-2", issueNumber=741+k,
+                                               nonce=str(k)*32, verification="verified", link="unlinked")
+                                          for k in (1, 2)])).encode()
+        creation.write_bytes(ledger)
+        revise = ("revise-refine", self.issue, self.handle)
+        self.worker_cli(*revise, pin, "repair", ok=False)
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["pin"], pin)
+        self.grant("0"*64, ok=False)
+        self.delegate(pin=pin)
+        self.assertEqual(json.loads(self.worker_cli("resume-delegated", self.issue, self.handle))["pin"], pin)
+        self.cli(*revise, pin, "repair", ok=False)
+        self.worker_cli(*revise, "0"*64, "repair", ok=False)
+        self.assertEqual((self.root / ckpt).read_bytes(), before)
+        revised = json.loads(self.worker_cli(*revise, pin, "repair"))
+        self.assertEqual(json.loads(self.worker_cli(*revise, pin, "repair")), revised)
+        self.assertEqual(original.read_bytes(), old)
+        self.assertIn(before, [p.read_bytes() for p in (self.root / ".plans").glob(".refine-*.snapshot")])
+        self.assertEqual(creation.read_bytes(), ledger)
+        self.assertNotEqual(revised["planDigest"], pin)
+        self.assertEqual(revised["planDigest"], json.loads(ck("verify"))["planDigest"])
+        replacement = (self.root / revised["planPath"]).read_text()
+        self.assertNotIn("apply=human-only", replacement)
+        self.assertIn("split parent: a tracking epic", replacement)
+        self.assertTrue(replacement.endswith(body[body.index("Rationale:"):]))
+        self.assertEqual(json.loads(self.cli("poll", self.issue))[0]["action"], "wait")
+        ck("advance", "apply", "--plan-path", rel, "--plan-digest", pin, ok=False)
+        ck("advance", "apply")
+        self.worker_cli(*revise, revised["planDigest"], "repair", ok=False)
+        # GitHub committed the first link but the previous worker lost its
+        # response. Exercise the real split helper on the resumed ledger.
+        self.stub("gh", """
+case "$*" in
+  'issue view 42 --repo org/demo --json subIssues')
+    if [ -f edits ]; then echo '{"subIssues":{"nodes":[{"number":742},{"number":743}]}}'
+    else echo '{"subIssues":{"nodes":[{"number":742}]}}'; fi ;;
+  'issue edit 743 --repo org/demo --parent 42') echo "$*" >> edits ;;
+  *) exit 2 ;;
+esac
+""")
+        ensure = route.parents[2] / "refine/scripts/ensure-issue.sh"
+        for k in (1, 2, 1, 2):
+            self.invoke("bash", ensure, "link", "--checkpoint", ".plans/.refine-42.checkpoint.json",
+                        "--repo", "org/demo", "--slot", f"child-{k}-of-2", "--parent", "42")
+        self.assertEqual((self.root / "edits").read_text().splitlines(), ["issue edit 743 --repo org/demo --parent 42"])
+        self.assertEqual([e["link"] for e in json.loads(creation.read_bytes())["entries"]], ["verified"]*2)
+        self.cli("revoke-refine", self.issue, self.handle)
+        ck("verify", ok=False)
+        ck("complete", "apply", ok=False)
+
+    def test_adopting_a_blocked_apply_reuses_the_proposal_without_granting_its_original_approval(self):
+        self.start_refinement()
+        self.policy(False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        rel = ".plans/codex/refine-42.md"
+        plan = self.root / rel
+        plan.parent.mkdir()
+        proposal = "\r\n## Approved Plan\r\nPrior evidence  → Q&A\r\n## Choices\r\nDecided\r\n"
+        plan.write_bytes((self.worker_cli("header", "refine", self.issue) + proposal).encode())
+        pin = self.invoke("node", checkpoint, "digest", rel)
+        with self.sandbox():
+            self.invoke("node", checkpoint, "init", ckpt, "refine", self.issue, "planned",
+                        "--plan-path", rel, "--plan-digest", pin)
+            self.invoke("node", checkpoint, "block", ckpt, "refine", self.issue, "apply")
+        self.delegate(pin=pin)
+        revise = ("revise-refine", self.issue, self.handle, pin, "adopt")
+        issue = self.root / "issue"
+        issue.write_text(json.dumps(dict(self.source, body="drift")))
+        self.worker_cli(*revise, ok=False)
+        issue.write_text(json.dumps(self.source))
+        revised = json.loads(self.worker_cli(*revise))
+        self.assertTrue((self.root / revised["planPath"]).read_bytes().endswith(proposal.encode()))
+        with self.sandbox():
+            self.invoke("node", checkpoint, "advance", ckpt, "refine", self.issue, "apply")
+            self.invoke("node", checkpoint, "complete", ckpt, "refine", self.issue, "apply")
+        self.assertEqual(json.loads(self.cli("inspect-refine", self.issue))["status"], "complete")
 
     def test_default_mode_refinement_verifies_only_its_own_launch_and_checkpoint(self):
         self.start_refinement()
@@ -414,6 +598,11 @@ cat issue""")
         self.cli(*grant, ok=False)
         header = self.worker_cli(*grant)
         self.assertIn("phase=delegated", header)
+        self.assertEqual(self.cli("delivery", self.issue, self.handle), "unconfirmed")
+        pickup = ("pickup", self.issue, "refine", self.handle)
+        self.cli(*pickup, ok=False)
+        self.worker_cli(*pickup)
+        self.assertEqual(self.cli("delivery", self.issue, self.handle), "picked-up")
         self.worker_cli("check", "refine", self.issue, data=header + "\nProposal", ok=False)
         checkpoint = route.parents[3] / "codex/checkpoint.mjs"
         rel = ".plans/codex/refine-42.md"
@@ -643,10 +832,14 @@ cat issue""")
         self.cli("send", "42", h, data="$cenci:refine apply 42", ok=False)
         self.cli("exit", "42", h)
         self.assertEqual((self.root / "sent").read_text(), "/exit")
+        for suffix in (".dispatch", ".exit"):
+            record = json.loads((self.root / ".plans" / (".terminal-" + h + suffix)).read_text())
+            self.assertEqual(record["actor"], {"role": "coordinator", "terminal": "t9"})
+        self.cli("exit", "42", h, ok=False)
 
     def test_following_the_documented_example_starts_the_assigned_workflow(self):
         guide = (route.parents[1] / "references/coordinate.md").read_text()
-        example = guide.split("## Start and verify the worker\n")[1].split("### Recovery and release\n")[0]
+        example = guide.split("**Codex.** Opening a tab")[1].split("### Recovery and release\n")[0]
         steps = []
         handle = None
         for line in example.splitlines():
@@ -803,37 +996,112 @@ cat issue""")
         self.env.update(CLIENT="claude", STAGE="implement", EXPECT="cf",
                         AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
         self.save()
-        impl = self.cli("open", "42", "implement", "standard")
-        self.assertEqual(json.loads((self.root / "verified").read_text())["implementer"], "claude")
-        self.cli("send", "42", impl, data="/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.")
-        self.assertTrue((self.root / "sent").read_text().startswith("/cenci:implement 42 --orchestrated=new"))
+        impl = self.cli("invoke", "42", "implement", "standard",
+                        data="/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.")
+        digest = (self.root / "initial").read_text().split("--invocation=")[1]
+        self.worker_cli("worker", "42", "implement", "claude", ok=False)
+        self.worker_cli("pickup", "42", "implement", digest)
+        self.assertEqual(json.loads(self.worker_cli("worker", "42", "implement", "claude"))["implementer"], "claude")
+        self.assertEqual(self.cli("delivery", "42", impl), "picked-up")
 
-    def test_idle_claude_is_not_work_and_recovery_cannot_replay_the_workflow(self):
+    def claude_implementation(self):
         run = json.loads(self.cli("bind", "43", "implement"))["run"]
         self.env.update(EXPECT="cf", NAME="cenci-" + run[:20],
+                        CLIENT="claude", ISSUE="43", STAGE="implement", ROUTE=str(route),
+                        HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET="/tmp/fake",
                         AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        (self.root / "caller").write_text(json.dumps(dict(address="t9", state="live")))
         self.live.update(name=self.env["NAME"], turn=5)
         self.save()
-        h = self.cli("open", "43", "implement", "standard")
+        return ("invoke", "43", "implement", "standard")
+
+    def test_long_constraints_never_pasted_and_only_bound_workflow_can_pick_up(self):
+        invoke = self.claude_implementation()
+        command = "/cenci:implement 43 --orchestrated=" + "a" * 64 + " --draft-handoff"
+        constraints = 'Apply orchestrate L stories. ' + 'Keep "→" $(touch forbidden) ' * 500
+        h = self.cli(*invoke, data=command + " " + constraints)
         self.assertTrue((self.root / "opened").exists())
         self.assertFalse((self.root / "sent").exists())
+        initial = (self.root / "initial").read_text()
+        self.assertRegex(initial, "^" + command + " --invocation=[a-f0-9]{64}$")
+        digest = initial.split("--invocation=")[1]
         self.assertEqual(self.cli("recover", "43", "implement"), h)
-        self.assertEqual(self.cli("delivery", "43", h), "unsent")
-        text = "/cenci:implement 43 --orchestrated=new Apply orchestrate L stories."
-        self.assertEqual(self.cli("send", "43", h, data=text), "submitted")
-        self.assertEqual((self.root / "sent").read_text(), text)
         self.assertEqual(self.cli("delivery", "43", h), "unconfirmed")
         self.save(status=dict(state="working", app="claude-code"))
-        self.assertEqual(self.cli("delivery", "43", h), "working")
+        self.assertEqual(self.cli("delivery", "43", h), "unconfirmed")
         self.save(turn=6)
-        self.assertEqual(self.cli("delivery", "43", h), "turn-advanced")
+        self.assertEqual(self.cli("delivery", "43", h), "unconfirmed")
+        self.cli("pickup", "43", "implement", digest, ok=False)
+        self.worker_cli("pickup", "43", "implement", "0" * 64, ok=False)
+        self.worker_cli("pickup", "43", "refine", digest, ok=False)
+        self.worker_cli("pickup", "42", "implement", digest, ok=False)
+        wrong = self.cli("register", "43", "implement", "claude")
+        with patch.dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=wrong):
+            self.cli("pickup", "43", "implement", digest, ok=False)
+        request = self.root / ".plans" / (".invocation-" + digest)
+        packet = request.read_bytes()
+        request.write_bytes(packet.replace(b"Keep", b"Skip"))
+        self.worker_cli("pickup", "43", "implement", digest, ok=False)
+        request.write_bytes(packet)
+        result = json.loads(self.worker_cli("pickup", "43", "implement", digest))
+        self.assertEqual(result["command"], command)
+        self.assertEqual(result["constraints"], constraints)
+        self.assertEqual(result["actor"], dict(role="coordinator", terminal="t9"))
+        self.assertEqual(self.cli("delivery", "43", h), "picked-up")
+        self.worker_cli("pickup", "43", "implement", digest, ok=False)
+        self.worker_cli("reject-invocation", "43", "implement", digest, ok=False)
         self.cli("send", "43", h, data="Use the project gate.")
-        self.cli("send", "43", h, data=text, ok=False)
-        self.assertEqual((self.root / "sent").read_text(), "Use the project gate.")
+        self.cli("send", "43", h, data=command, ok=False)
+        self.assertTrue((self.root / "sent").read_text().startswith('<hc from="t9">'))
+        self.save(state="finished")
+        self.cli("retry", "43", h, "standard", ok=False)
         self.save(created_ms=1234568)
         self.cli("delivery", "43", h, ok=False)
-        fresh = self.cli("open", "43", "implement", "standard")
-        self.assertEqual(self.cli("delivery", "43", fresh), "unsent")
+
+    def test_retry_requires_explicit_sandbox_rejection_finished_and_single_successor(self):
+        invoke = self.claude_implementation()
+        command = "/cenci:implement 43 --orchestrated=new"
+        h = self.cli(*invoke, data=command)
+        digest = (self.root / "initial").read_text().split("--invocation=")[1]
+        retry = ("retry", "43", h, "standard")
+        self.save(state="finished")
+        self.cli(*retry, ok=False)
+        self.save()
+        self.cli("reject-invocation", "43", "implement", digest, ok=False)
+        self.worker_cli("reject-invocation", "43", "implement", digest)
+        self.worker_cli("worker", "43", "implement", "claude", ok=False)
+        self.worker_cli("pickup", "43", "implement", digest, ok=False)
+        self.assertEqual(self.cli("delivery", "43", h), "rejected")
+        self.cli(*retry, ok=False)
+        self.save(state="finished")
+        self.cli("retry", "43", h, "openai", ok=False)
+        self.save(created_ms=1234568)
+        (self.root / "terminal").rename(self.root / "next-terminal")
+        self.save(state="finished")
+        fresh = self.cli(*retry)
+        self.assertNotEqual(fresh, h)
+        successor = (self.root / "initial").read_text().split("--invocation=")[1]
+        self.assertNotEqual(successor, digest)
+        self.worker_cli("pickup", "43", "implement", digest, ok=False)
+        self.worker_cli("pickup", "43", "implement", successor)
+        self.assertEqual(self.cli("delivery", "43", fresh), "picked-up")
+        self.save(state="finished")
+        self.cli(*retry, ok=False)
+
+    def test_direct_review_and_repair_are_pinned_to_their_stage(self):
+        run = json.loads(self.cli("bind", "44", "address-review"))["run"]
+        self.env.update(EXPECT="cf", NAME="cenci-" + run[:20], ROUTE=str(route),
+                        AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        for generation, stage in enumerate(("review", "address-review", "ci-repair", "merge-repair"), 1):
+            self.save(name=self.env["NAME"], created_ms=1000 + generation)
+            command = "/cenci:" + stage + " 44"
+            h = self.cli("invoke", "44", stage, "standard", data=command)
+            initial = (self.root / "initial").read_text()
+            self.assertRegex(initial, "^" + command + " --invocation=[a-f0-9]{64}$")
+            digest = initial.split("--invocation=")[1]
+            self.worker_cli("pickup", "44", "implement", digest, ok=False)
+            self.worker_cli("pickup", "44", stage, digest)
+            self.assertEqual(self.cli("delivery", "44", h), "picked-up")
 
     def test_lost_send_result_is_ambiguous_even_after_recovery(self):
         h = self.open()
@@ -911,11 +1179,14 @@ cat issue""")
         h = self.cli("open", "43", "implement", "standard")
         for text in ("/cenci:implement 43", "/cenci:implement 43 --orchestrated=short",
                      "/plan $cenci:implement 43", "/cenci:refine 43", "/cenci:implement 42 --orchestrated=new"):
-            self.cli("send", "43", h, data=text, ok=False)
+            self.cli("invoke", "43", "implement", "standard", data=text, ok=False)
         self.assertFalse((self.root / "sent").exists())
         text = "/cenci:implement 43 --orchestrated=new Apply orchestrate L stories."
-        self.cli("send", "43", h, data=text)
-        self.assertEqual((self.root / "sent").read_text(), text)
+        self.cli("send", "43", h, data=text, ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        for bad in (" --orchestrated=new", " --plan-only", " --invocation=fake", "\n/exit", "\x1b[A"):
+            self.cli("invoke", "43", "implement", "standard", data=text + bad, ok=False)
+        self.assertFalse((self.root / "initial").exists())
 
     def test_review_and_ci_repair_use_bound_herdr_client_and_keep_stage(self):
         run = json.loads(self.cli("bind", "44", "address-review", "claude", "codex"))["run"]
@@ -940,5 +1211,17 @@ cat issue""")
         self.assertFalse((self.root / "opened").exists())
 
 
-unittest.main()
+if os.environ.get("CENCI_TEST_CLAUDE_CLIENT") == "1":
+    native = runpy.run_path(str(route.parents[3] / "tests/orchestrate-client-smoke.py"))
+    def smoke(self):
+        invoke = self.claude_implementation()
+        text = "/cenci:implement 43 --orchestrated=new Apply orchestrate L stories. " + "Scope " * 1200
+        h = self.cli(*invoke, data=text)
+        with self.sandbox():
+            native["check"](route, self.root, self.env["CENCI_LAUNCH_ID"])
+        self.assertEqual(self.cli("delivery", "43", h), "picked-up")
+    Herdr.test_native = smoke
+    unittest.main(argv=[sys.argv[0], "Herdr.test_native"])
+else:
+    unittest.main()
 PY

@@ -30,10 +30,13 @@ For **Open a worker**, own each handoff independently. Run the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
 tab in the caller's space through `scripts/open.sh` and the audited cenci
-sandbox. Immediately follow **Start and verify the worker**. At the verified
-prompt, use `send` for the authorized workflow and check `delivery` and
-`read` for evidence it started. Use **Delegated Codex refinement** when
-eligible. Leave attended Codex persist and apply to the human.
+sandbox. Immediately follow **Start and verify the worker**. For Claude,
+use `invoke` with the authorized workflow on stdin at launch. For Codex,
+use `send` at the verified prompt. Check `delivery` and `read` for pickup.
+Require `picked-up` for Claude and delegated Codex refinement. Use **Delegated Codex refinement** when
+eligible. Use the same procedure to grant, revoke or transfer refinement
+publication for a verified draft or checkpoint. Leave attended Codex persist
+and apply to the human.
 Keep **Context budgets** and the foreground loop active through approvals.
 Use **Refinement recovery** on entry and at each milestone, including before
 releasing a refiner. Only the host coordinator saves a draft.
@@ -44,7 +47,7 @@ Give the worker the **L stories** rule with every refinement and planning
 request, including lean runs that can continue without a prompt.
 For delegated sizing, substitute the verified repository and source issue in
 the examples and append any user constraints. Omit the second sentence when
-sizing decisions are reserved. At the verified Claude prompt use
+sizing decisions are reserved. On stdin to `invoke` use
 `/cenci:refine 42 Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.`
 or `/cenci:address-review 73` as appropriate. Finish refinement before
 starting a separate planning session.
@@ -56,7 +59,7 @@ Verify that the worker's installed `implement` supports coordinated launches
 before sending anything. Recheck ownership and `cenci pipeline plan-check <id>`
 before every handoff, including recovery.
 
-* For `none` with no existing work, send
+* For `none` with no existing work, invoke
   `/cenci:implement 42 --orchestrated=new Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.`
   Let an authorized lean run continue in place. Keep the sizing check even
   for tickets that appear trivial.
