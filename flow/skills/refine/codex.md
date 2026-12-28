@@ -39,10 +39,17 @@ those commands. Keep all other refinement gates. Never change mode yourself.
      When adopting another launch's proposal or an attended proposal, run
      `route.mjs revise-refine <id> <handle> <pin> adopt`. Use `repair` in
      place of `adopt` for an invalid parent size bound, including the split
-     reason. The same worker can also repair its own rejected proposal.
+     reason. For one S or M child K use `repair-child-K` (for example
+     `repair-child-2`) with that same digest. This restores the exact
+     `### Size` bound and normalizes the `Series:` separator, preserving
+     the letter, rationale, sibling order, ownership, criteria and dependencies.
+     Only use this before any child creation attempt, after confirming no
+     prior writes or creation ledger. A pending nonce may have reached GitHub.
+     For multiple defects re-verify the new digest between operations.
+     The same worker can also repair its own rejected proposal.
      This preserves earlier artifacts and the creation ledger, archives
-     the previous checkpoint and replaces only the handoff and, for repair,
-     the bound line. A new digest invalidates prior approval. Never clear or
+     the previous checkpoint and replaces only the handoff and selected
+     template fields. A new digest invalidates prior approval. Never clear or
      patch the original. On a lost response check `resume-delegated` for
      the new owner and digest. Repeat the same operation only to verify
      an identical revision. Stop on any conflict or unsupported correction.

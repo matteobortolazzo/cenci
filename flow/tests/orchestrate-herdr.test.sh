@@ -569,6 +569,46 @@ esac
         ck("verify", ok=False)
         ck("complete", "apply", ok=False)
 
+    def test_repair_only_the_named_child_template_without_touching_ownership_or_links(self):
+        self.start_refinement()
+        self.policy(False)
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        rel = ".plans/codex/refine-42.md"
+        plan = self.root / rel
+        plan.parent.mkdir()
+        body = ("## Approved Plan\n#### Parent items\n1. [acceptance criterion] Keep links\n"
+                "### Suggested Split\n**Ticket 1 (1/2): A**\nSeries: (1/2) — independent\n"
+                "### Size\nL — Bound: unsupported. Rationale: scope change\n"
+                "**Ticket 2 (2/2): B** — depends on Ticket 1\n"
+                "Series: (2/2) - previous: Ticket 1 \"A\" | next: none\n"
+                "### Goal\nKeep links\n### Size\nM - Bound: typo. Rationale: 12 files → include tests.\n"
+                "### Sizing Evidence\n12 files\n### Decisions\nNone.\n### Assumptions (auto-adopted)\nNone.\n"
+                "### Acceptance criteria\n- [ ] (P1) Keep links\n### Dependencies\nTicket 1, #100\n"
+                "## Choices\nNo scope change\n").replace("\n", "\r\n")
+        original = (self.worker_cli("header", "refine", self.issue) + "\r\n" + body).encode()
+        plan.write_bytes(original)
+        pin = self.invoke("node", checkpoint, "digest", rel)
+        with self.sandbox():
+            self.invoke("node", checkpoint, "init", ckpt, "refine", self.issue, "planned",
+                        "--plan-path", rel, "--plan-digest", pin)
+        self.delegate(pin=pin)
+        revise = ("revise-refine", self.issue, self.handle)
+        for kind in ("repair-child-1", "repair-child-3", "repair-child-02", "repair-child-2 new text"):
+            self.worker_cli(*revise, pin, kind, ok=False)
+        ledger = self.root / ".plans/.refine-42.checkpoint.json"
+        ledger.write_bytes(b'{"entries":[{"slot":"child-2-of-2","issueNumber":742}]}')
+        self.worker_cli(*revise, pin, "repair-child-2", ok=False)
+        self.assertIn(b"742", ledger.read_bytes())
+        ledger.rename(self.root / "simulated-prior-ledger")
+        revised = json.loads(self.worker_cli(*revise, pin, "repair-child-2"))
+        expected = body.replace("Series: (2/2) - ", "Series: (2/2) — ").replace(
+            "M - Bound: typo.", "M — Bound: <= 30 changed files, <= 2,000 changed lines, one feature slice, at most one migration.")
+        self.assertTrue((self.root / revised["planPath"]).read_bytes().endswith(expected.encode()))
+        self.assertEqual(original, plan.read_bytes())
+        self.assertEqual(json.loads(self.worker_cli(*revise, pin, "repair-child-2")), revised)
+        self.worker_cli(*revise, revised["planDigest"], "repair-child-2", ok=False)
+
     def test_adopting_a_blocked_apply_reuses_the_proposal_without_granting_its_original_approval(self):
         self.start_refinement()
         self.policy(False)

@@ -74,6 +74,41 @@ export function revokeRefinement(main, r, handle) {
   return 'revoked';
 }
 
+function template(size) {
+  const doc = fs.readFileSync(fileURLToPath(new URL('../../../docs/ticket-sizing.md', import.meta.url)), 'utf8');
+  const bound = doc.split('### The bound lines, verbatim')[1].split('### Size Estimate: ' + size + '\n')[1].split('\n')[0];
+  requireValid(bound.startsWith('Bound: '));
+  return { doc, bound };
+}
+
+// Use the original digest and one numbered child as the edit specification.
+// No free-form replacement text, inferred sibling order or size change.
+function repairChild(text, k) {
+  const lines = text.split('\n');
+  const indices = re => lines.flatMap((line, i) => re.test(line) ? [i] : []);
+  const split = indices(/^### Suggested Split\r?$/);
+  const choices = indices(/^## Choices\r?$/);
+  requireValid(split.length === 1 && choices.length === 1 && split[0] < choices[0]);
+  const slots = indices(/^\*\*Ticket /).filter(i => i > split[0] && i < choices[0]);
+  requireValid(slots.length >= 2 && k <= slots.length && slots.every((i, j) =>
+    lines[i].startsWith('**Ticket ' + (j + 1) + ' (' + (j + 1) + '/' + slots.length + '): ')));
+  const start = slots[k - 1], end = slots[k] ?? choices[0];
+  const sizes = indices(/^### Size\r?$/).filter(i => i > start && i < end);
+  const series = indices(/^Series: /).filter(i => i > start && i < end);
+  requireValid(sizes.length === 1 && series.length === 1 && series[0] === start + 1);
+  const s = series[0], b = sizes[0] + 1;
+  const prefix = 'Series: (' + k + '/' + slots.length + ') ';
+  requireValid(lines[s].startsWith(prefix) && /^[-–—] (?:independent|previous: .+ \| next: .+)\r?$/.test(lines[s].slice(prefix.length)));
+  requireValid(b + 1 < end && /^### Sizing Evidence\r?$/.test(lines[b + 1]));
+  const match = /^([SM]) [-–—] Bound: (.+?)( Rationale: \S.*\r?)$/.exec(lines[b]);
+  requireValid(match && !/Rationale:|\(P\d+\)|#|depends on|ticket \d/i.test(match[2]));
+  lines[b] = match[1] + ' — ' + template(match[1]).bound + match[3];
+  lines[s] = prefix + '—' + lines[s].slice(prefix.length + 1);
+  const revised = lines.join('\n');
+  requireValid(revised !== text);
+  return revised;
+}
+
 // Only replace a size template. Never take a replacement body from stdin:
 // dependency lists, child identities, nonces, criteria and ownership cannot
 // silently change during a mechanical repair.
@@ -83,9 +118,7 @@ function repair(text) {
   requireValid(heading >= 0 && /^Bound: /.test(lines[heading + 1])
     && /^Rationale: /.test(lines[heading + 2]));
   const size = lines[heading].trimEnd().at(-1);
-  const doc = fs.readFileSync(fileURLToPath(new URL('../../../docs/ticket-sizing.md', import.meta.url)), 'utf8');
-  let bound = doc.split('### The bound lines, verbatim')[1].split('### Size Estimate: ' + size + '\n')[1].split('\n')[0];
-  requireValid(bound.startsWith('Bound: '));
+  let { doc, bound } = template(size);
   if (size === 'L') {
     const children = text.split(/^### Suggested Split\r?$/m);
     requireValid(children.length === 2);
@@ -115,7 +148,8 @@ function immutable(main, rel, raw) {
 }
 
 export function reviseRefinement(main, r, handle, pin, kind) {
-  requireValid(/^[a-f0-9]{64}$/.test(pin) && ['adopt', 'repair'].includes(kind));
+  const child = /^repair-child-([1-9]\d{0,5})$/.exec(kind);
+  requireValid(/^[a-f0-9]{64}$/.test(pin) && (child || ['adopt', 'repair'].includes(kind)));
   const header = delegatedHeader(main, r.id, handle);
   const grant = refinementGrant(main, r, handle);
   const { state, raw, artifact } = refinementEvidence(main, r.id);
@@ -131,10 +165,17 @@ export function reviseRefinement(main, r, handle, pin, kind) {
   requireValid(state.planDigest === pin && ['planned', 'needs-input'].includes(state.status) && !state.lastCompletedGate);
   const original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(artifact.content);
   const sameWorker = original.startsWith(header + '\n') || original.startsWith(header + '\r\n');
-  if (sameWorker) requireValid(kind === 'repair');
+  if (sameWorker) requireValid(kind !== 'adopt');
   else checkSource(main, r, grant);
   const revised = original.replace(/^CENCI-HANDOFF [^\r\n]+/m, header);
-  const proposal = kind === 'repair' ? repair(revised) : revised;
+  const proposal = child ? repairChild(revised, Number(child[1])) : kind === 'repair' ? repair(revised) : revised;
+  // Even a pending creation nonce may have reached GitHub. Keep the child
+  // bytes fixed once the creation ledger exists, including across retries.
+  const checkLedger = () => {
+    if (child) requireValid(!fs.lstatSync(path.join(plans(main), '.refine-' + r.id + '.checkpoint.json'),
+      { throwIfNoEntry: false }));
+  };
+  checkLedger();
   const next = result(fingerprint(proposal));
   immutable(main, '.plans/.refine-' + r.run + '-' + fingerprint(raw) + '.snapshot', raw);
   immutable(main, next.planPath, proposal);
@@ -143,6 +184,7 @@ export function reviseRefinement(main, r, handle, pin, kind) {
   requireValid(JSON.stringify(readRecord(file)) === JSON.stringify(record));
   replaceRefinement(main, r.id, raw, next.planDigest, () => {
     requireValid(header === delegatedHeader(main, r.id, handle));
+    checkLedger();
   });
   return next;
 }
