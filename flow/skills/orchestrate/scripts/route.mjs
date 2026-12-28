@@ -9,8 +9,9 @@ import { delegatedMode } from '../../../codex/delegated-mode.mjs';
 import { checkSource, grantRefinement, inspectRefinement, reviseRefinement, revokeRefinement } from './refine-grant.mjs';
 import { encodePacket, packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket } from './refinement.mjs';
-import { channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
+import { actor, channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
   saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
+import { pickup, pickupDelegation, requirePickup, stageInvocation } from './invocation.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
 
@@ -79,22 +80,30 @@ function coordinatorAssignment(id, stage, client) {
   return checkStage(r, stage, client ?? workerAgent(r, stage));
 }
 
-function worker(id, stage, client, required = true) {
+function worker(id, stage, client, required = true, starting = false) {
   const r = assignment(main, id, kind(stage), required);
   checkLaunch(main, r, stage, client);
+  if (r && client === 'claude' && !starting) requirePickup(main, r, stage);
   return checkStage(r, stage, client);
 }
 
-function open(id, stage, access) {
+function open(id, stage, access, invoke = false, previous) {
   requireValid(process.cwd() === main);
   requireValid(['standard', 'openai', 'azure', 'both'].includes(access));
   const r = coordinatorAssignment(id, stage);
   const client = workerAgent(r, stage);
+  const placement = tabArgs();
+  const extra = [];
+  if (invoke) {
+    requireValid(client === 'claude');
+    if (previous) finished(main, r, previous);
+    extra.push(stageInvocation(main, r, stage, access, actor(), previous));
+  }
   // One live terminal per assignment. A lost response must be reconciled
   // by name, never retried with a fresh name.
   const name = terminalName(r);
   const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
-    ...tabArgs(), '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage));
+    ...placement, '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage, ...extra));
   requireValid(/^t[a-z0-9]+$/.test(result.address));
   return saveTerminal(main, inspect(r, stage, result.address));
 }
@@ -243,13 +252,32 @@ function cli([op, ...args]) {
       return worker(a, b, c, false);
     }
     case 'register': {
-      requireValid(args.length === 3 || (args.length === 4 && d === 'herdr'));
+      requireValid(args.length === 3 || (d === 'herdr' &&
+        (args.length === 4 || (args.length === 6 && c === 'claude'))));
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, b, c);
       const launch = nonce();
-      createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)), { stage: b, run: r.run, id: a, agent: c });
-      if (d === 'herdr') registerTerminal(main, r, b, fingerprint(launch));
+      createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)),
+        { stage: b, run: r.run, id: a, agent: c, invocation: args[5] });
+      if (d === 'herdr') {
+        const prompt = registerTerminal(main, r, b, fingerprint(launch), args[4], args[5]);
+        if (prompt) return launch + '\n' + prompt;
+      }
       return launch; // captured only by open.sh, never included in the terminal receipt
+    }
+    case 'invoke':
+      count(3);
+      return open(a, b, c, true);
+    case 'retry':
+      count(3);
+      return open(a, loadTerminal(main, a, b).stage, c, true, b);
+    case 'pickup':
+    case 'reject-invocation': {
+      count(3);
+      if (op === 'pickup' && b === 'refine' && /^[a-f0-9]{32}$/.test(c)) {
+        return pickupDelegation(main, a, c);
+      }
+      return pickup(main, worker(a, b, 'claude', true, true), b, c, op === 'reject-invocation');
     }
     case 'open':
       count(3);

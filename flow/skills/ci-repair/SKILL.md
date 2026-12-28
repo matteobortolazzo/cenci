@@ -9,6 +9,12 @@ allowed-tools: Bash(printenv CENCI_RUN_REPO), Bash(mktemp -d "${TMPDIR:-/tmp}/ce
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `ci-repair/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
 
+**Coordinated Claude invocation.** If the incoming command contains
+`--invocation`, first follow **Claude pickup** in
+`orchestrate/references/coordinate.md` with stage `ci-repair`.
+Stop before any work on failure. Use the verified arguments and constraints
+below. This never grants human approval.
+
 For Claude and Codex, apply the diagnosis trigger in the plugin's
 `docs/model-escalation.md`: after two failed attempts at the same unexplained
 defect, delegate a bounded second opinion to `domain-specialist` with logs,

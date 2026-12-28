@@ -3,9 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { delegatedPickup, invocationStatus, registerInvocation } from './invocation.mjs';
 import { command, createRecord, fingerprint, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
 
 export function core(...args) {
+  return runCore(args);
+}
+
+function runCore(args, literal = false) {
   const env = { ...process.env };
   // A herdr-core call can start Core, which must not keep this run's repository
   // pin. Same rule as WithoutRepoPin in watch/internal/herdr/terminal.go.
@@ -16,12 +21,19 @@ export function core(...args) {
     requireValid(/^t[a-z0-9]+$/.test(env.HC_TERMINAL_ID) && socket && path.isAbsolute(socket)
       && (!env.HC_SOCKET || env.HC_SOCKET === socket));
     env.HC_SOCKET = socket;
-    // Core prefixes messages from other terminals with <hc from=...>.
-    // Keep commands literal for both clients and preserve attribution on answers.
-    if (args[0] === 'send' && /^(?:\/|\$cenci:)/.test(args.at(-1))) delete env.HC_TERMINAL_ID;
+    // Core 0.1.20 wraps inter-terminal messages in <hc>. Only the audited
+    // literal path below may use the protocol's local framing. Never use
+    // this for answers, Claude workflows or general Core calls.
+    if (literal) delete env.HC_TERMINAL_ID;
   }
   // The first row's padding identifies the indentation of a wrapped draft.
   return command('herdr-core', args, undefined, env, { trim: args[0] !== 'read' });
+}
+
+export function actor() {
+  const terminal = process.env.HC_TERMINAL_ID || null;
+  const session = process.env.CODEX_THREAD_ID || process.env.CLAUDE_CODE_SESSION_ID;
+  return { role: 'coordinator', terminal, session: !terminal && session ? fingerprint(session) : undefined };
 }
 
 export function tabArgs() {
@@ -98,9 +110,12 @@ export function recover(main, r, stage) {
 
 // The terminal can exist before open.sh has audited and selected a client.
 // Only its post-audit registration makes that incarnation eligible for input.
-export function registerTerminal(main, r, stage, fingerprint) {
+export function registerTerminal(main, r, stage, fingerprint, access, invocation) {
   const rec = inspect(r, stage, process.env.HC_TERMINAL_ID);
-  createRecord(recordPath(main, handleFor(rec)) + '.ready', { fingerprint, delivery: 1 });
+  const handle = handleFor(rec);
+  const prompt = invocation && registerInvocation(main, r, stage, access, invocation, handle, fingerprint);
+  createRecord(recordPath(main, handle) + '.ready', { fingerprint, delivery: prompt ? 2 : 1, invocation });
+  return prompt;
 }
 
 export function finished(main, r, handle) {
@@ -125,7 +140,8 @@ export function channel(main, r, stage, client, handle) {
   requireValid(/^[a-f0-9]{64}$/.test(fingerprint));
   const registration = readRecord(path.join(plans(main), '.worker-' + fingerprint));
   requireValid(registration.id === r.id && registration.run === r.run
-    && registration.agent === client && registration.stage === stage);
+    && registration.agent === client && registration.stage === stage
+    && registration.invocation === ready.invocation);
   if (status?.app) requireValid(status.app === client || (client === 'claude' && status.app === 'claude-code'));
   return { address: rec.address, ready, status, turn, attempt: file + '.dispatch' };
 }
@@ -134,6 +150,7 @@ export function delivery(main, r, stage, client, handle) {
   const live = channel(main, r, stage, client, handle);
   if (!live) return 'waiting';
   const { ready, status, turn, attempt } = live;
+  if (ready.delivery === 2) return invocationStatus(main, r, stage, handle, ready);
   // Older helpers did not record sends. A missing receipt on those workers
   // says nothing about whether the original workflow was delivered.
   if (ready.delivery !== 1) return 'unconfirmed';
@@ -141,6 +158,7 @@ export function delivery(main, r, stage, client, handle) {
   if (!sent) return status?.app && status.state === 'idle' ? 'unsent' : 'waiting';
   requireValid(sent.fingerprint === ready.fingerprint && Number.isSafeInteger(sent.turn)
     && sent.turn >= 0 && turn >= sent.turn);
+  if (delegatedPickup(attempt, sent)) return 'picked-up';
   if (turn > sent.turn) return 'turn-advanced';
   return status?.state === 'working' ? 'working' : 'unconfirmed';
 }
@@ -154,8 +172,10 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
   const delegated = stage === 'refine' && client === 'codex' && text.startsWith('$cenci:refine ');
   let grant;
   if (workflow) {
+    // Claude workflow entry requires direct invocation through open.sh.
+    requireValid(client === 'codex');
     const planning = ['refine', 'implement', 'address-review'].includes(stage);
-    const prefix = client === 'codex' ? (planning ? '/plan $cenci:' : '$cenci:') : '/cenci:';
+    const prefix = planning ? '/plan $cenci:' : '$cenci:';
     const command = delegated ? '$cenci:refine ' + r.id + ' --delegated=' + handle + ' Apply orchestrate L stories.'
       : prefix + stage + ' ' + r.id;
     requireValid(text === command || text.startsWith(command + ' '));
@@ -166,23 +186,26 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
       grant = refinementGrant(main, r, handle);
       beforeDelegation(grant);
     }
-    if (client === 'claude' && stage === 'implement') {
-      requireValid(/^ --orchestrated=(new|[a-f0-9]{64})( |$)/.test(args));
-    }
   }
   const live = channel(main, r, stage, client, handle);
   requireValid(live?.status?.state === 'idle' && live.status.app);
   if (grant) requireValid(grant.fingerprint === live.ready.fingerprint);
-  if (workflow) {
-    requireValid(live.ready.delivery === 1);
+  if (workflow || exit) {
+    if (workflow) requireValid(live.ready.delivery === 1);
+    // Revalidate the caller and record attribution in the worker's shared
+    // checkout *before* any literal framing. No arbitrary text here.
+    tabArgs();
+    requireValid(process.env.HC_TERMINAL_ID !== live.address);
     // Reserve once *before* calling Core. A crash or lost response can
     // never turn into a second workflow submission on the same terminal.
-    createRecord(live.attempt, { fingerprint: live.ready.fingerprint, turn: live.turn });
+    const file = exit ? recordPath(main, handle) + '.exit' : live.attempt;
+    createRecord(file, { fingerprint: live.ready.fingerprint, turn: live.turn, actor: actor(),
+      command: fingerprint(text), assignment: fingerprint(JSON.stringify(r)) });
     const current = channel(main, r, stage, client, handle);
     requireValid(current?.status?.state === 'idle' && current.status.app === live.status.app
       && current.turn === live.turn && current.ready.fingerprint === live.ready.fingerprint);
   }
-  core('send', '--if', 'idle', '--', live.address, text);
+  runCore(['send', '--if', 'idle', '--', live.address, text], workflow || exit);
   if (delegated) {
     createRecord(live.attempt + '.delegated', {
       grant: fingerprint(JSON.stringify(grant)),
