@@ -26,6 +26,10 @@ merge as soon as its gates pass. Use `AskUserQuestion` immediately for
 questions or confirmations only the user can resolve, including recovery.
 If unavailable, return the proposed answer and blocker.
 
+Never use `cenci run` on a bound target. It lacks coordinator registration.
+To return to standalone runs, follow the owner's release procedure in
+**Open a worker** and preserve the archived binding.
+
 For **Open a worker**, own each handoff independently. Run the coordinator
 on the host. Never start a bare Claude or Codex worker there. Use only the
 installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
