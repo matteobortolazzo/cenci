@@ -54,13 +54,23 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 def run(root, port):
-    env = dict(PATH=os.environ["PATH"], HOME=root, XDG_STATE_HOME=root + "/state",
+    env = dict(PATH=root + os.pathsep + os.environ["PATH"], HOME=root, XDG_STATE_HOME=root + "/state",
                XDG_CONFIG_HOME=root + "/config", XDG_RUNTIME_DIR=root, XDG_DATA_HOME=root + "/data",
                XDG_CACHE_HOME=root + "/cache", HC_SESSION="test", HC_TEST_ISOLATED="1",
                SHELL="/bin/sh", TERM="xterm-256color",
                ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", ANTHROPIC_AUTH_TOKEN="fixture",
                DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", NO_PROXY="127.0.0.1",
                HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
+    env["CODEX_THREAD_ID"] = "fixture-coordinator"
+    gh = Path(root, "gh")
+    gh.write_text("""#!/bin/sh
+case "$1" in
+    pr) echo '[]' ;;
+    api) echo '[{"number":42,"milestone":{"number":28},"state":"open","labels":[{"name":"Refined"}]}]' ;;
+    *) exit 2 ;;
+esac
+""")
+    gh.chmod(0o700)
 
     def cmd(*args, data=""):
         return subprocess.run(args, cwd=root, env=env, input=data, capture_output=True,
@@ -102,6 +112,12 @@ os.execlp("claude", "claude", "--plugin-dir", flow, "--strict-mcp-config", "--to
             if (row.get("status") or {}).get("state") == "done":
                 pending = json.loads(cli("question", "42", handle) or "null")
                 if pending:
+                    cli("milestone", "start", "28", "pull")
+                    cli("milestone", "set", "28", "42", "implement", data='["file"]')
+                    assert json.loads(cli("milestone", "recover", "28", "42"))["handle"] == handle
+                    status = json.loads(cli("milestone", "next", "28"))
+                    assert status["open"] == status["writers"] == 1
+                    assert status["attention"][0]["action"] == "question"
                     assert pending["question"] == request.split("\n")[1]
                     assert cli("answer", "42", handle, pending["token"], data=response) == "queued"
                     if received.wait(20):
@@ -118,6 +134,8 @@ os.execlp("claude", "claude", "--plugin-dir", flow, "--strict-mcp-config", "--to
                             if row["state"] == "finished":
                                 assert released
                                 assert cli("finished", "42", handle) == "finished"
+                                status = json.loads(cli("milestone", "next", "28"))
+                                assert status["open"] == 0 and status["attention"][0]["action"] == "handoff"
                                 print("Claude exited through the verified handoff.")
                                 return
                     break

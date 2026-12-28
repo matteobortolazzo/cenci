@@ -33,9 +33,14 @@ function history(main) {
       else if (event.op === 'reuse') rows.get(event.issue).reuse = event.reuse;
       else {
         const row = rows.get(event.issue);
-        if (event.op === 'reserve') {
+        if (event.op === 'abort') {
+          requireValid(row.pending);
+          row.pending = false;
+          row.aborted = event.address;
+        } else if (event.op === 'reserve') {
           row.pending = true;
           row.reservation = event.reservation;
+          row.command = event.command;
         }
         else {
           requireValid((event.op === 'opened' && row.pending) ||
@@ -177,7 +182,11 @@ function snapshot(main, log) {
     const r = tracked.get(tab.name);
     if (!r || tab.state === 'finished') continue;
     requireValid(tab.state === 'live' && !live.has(r.id));
-    live.set(r.id, tab);
+    // Core ls is a summary. Only get carries the PID and creation time.
+    requireValid(/^t[a-z0-9]+$/.test(tab.address));
+    const detail = JSON.parse(core('get',tab.address,'--json'));
+    requireValid(detail.address === tab.address && detail.name === tab.name && detail.state === 'live');
+    live.set(r.id, detail);
     open++;
   }
   const add = (row, action) => attention.push({ id: row.id, issue: row.issue, stage: row.stage, handle: row.handle, action });
@@ -211,6 +220,7 @@ function snapshot(main, log) {
       }
       continue;
     }
+    if (row.aborted) { add(row,'reconcile'); continue; }
     const issue = issues.get(row.issue);
     if (row.stage === 'removed' || row.stage === 'done') {
       if (row.stage === 'removed' ? issue : !issue || issue.state === 'open' && grant.through !== 'review')
@@ -302,9 +312,26 @@ export function milestone(main, [op, number, ...args]) {
   if (op === 'next' && !args.length) return snapshot(main,log);
   if (op === 'recover' && args.length === 1) {
     const row = rows.get(a);
-    requireValid(row && !row.handle && (writer(row.stage) || row.stage === 'refine'));
+    requireValid(row && !row.handle && !row.aborted && (writer(row.stage) || row.stage === 'refine'));
     const r = assignment(main,row.id,prStages.includes(row.stage) ? 'pr' : 'issue');
     requireValid(r.run === row.assignment);
+    if (row.pending && !readRecord(path.join(plans(main), '.reservation-' + row.reservation))) {
+      // An audit can exit before registration. Only an immutable match of the
+      // exact reserved argv (including its nonce) can retire the reservation.
+      const { terminals } = JSON.parse(core('ls','--all','--json'));
+      const matching = terminals.filter(tab => tab.name === terminalName(r));
+      requireValid(matching.every(tab => tab.state === 'finished'));
+      const failed = matching.filter(tab => {
+        requireValid(/^t[a-z0-9]+$/.test(tab.address));
+        const detail = JSON.parse(core('get',tab.address,'--json'));
+        return detail.address === tab.address && detail.name === tab.name && detail.state === 'finished'
+          && detail.reason === 'exited' && Number.isInteger(detail.exit_code) && detail.exit_code !== 0
+          && Array.isArray(detail.argv) && fingerprint(JSON.stringify(detail.argv)) === row.command;
+      });
+      requireValid(failed.length === 1 && !readRecord(path.join(plans(main), '.reservation-' + row.reservation)));
+      append({ op:'abort', issue:a, address:failed[0].address });
+      return { status:'exited-before-registration' };
+    }
     const handle = reclaim(main,r,row.stage,grant.run,row.reservation);
     append({ op, issue:a, handle });
     return { handle };
@@ -324,7 +351,7 @@ export function milestone(main, [op, number, ...args]) {
   }
   if (op === 'authority' && args.length === 2) {
     const row = rows.get(a);
-    requireValid(row && !row.pending && !['human','resume','refine'].includes(row.stage)
+    requireValid(row && !row.pending && !row.aborted && !['human','resume','refine','removed'].includes(row.stage)
       && members(grant).has(a) && (grant.through === 'pull' || grant.through === 'merge' && b === 'merge')
       && ['merge','pull'].includes(b));
     if (row.handle) finished(main,assignment(main,row.id,prStages.includes(row.stage) ? 'pr' : 'issue'),row.handle);
@@ -358,7 +385,7 @@ export function milestone(main, [op, number, ...args]) {
 
 // Legacy single-target coordination has no active milestone. With an active
 // grant even a direct open must win the same reservation as the next pass.
-export function admit(main, r, stage, invocation) {
+export function admit(main, r, stage, invocation, argv) {
   const log = history(main);
   if (!log.grant) return handle => handle;
   host(main);
@@ -367,10 +394,13 @@ export function admit(main, r, stage, invocation) {
   requireValid(next?.id === r.id && next.stage === stage && log.rows.get(next.issue).assignment === r.run);
   const { reuse } = log.rows.get(next.issue);
   if (reuse) requireValid(resumeDigest(main,r,invocation) === reuse.plan);
-  log.append({ op:'reserve', issue:next.issue, reservation:nonce() });
+  const reservation = nonce();
+  argv.push('--reservation=' + reservation);
+  log.append({ op:'reserve', issue:next.issue, reservation, command:fingerprint(JSON.stringify(argv)) });
   return handle => {
     const latest = history(main);
-    requireValid(latest.grant?.run === log.grant.run && latest.rows.get(next.issue)?.pending);
+    const row = latest.rows.get(next.issue);
+    requireValid(latest.grant?.run === log.grant.run && row?.pending && row.reservation === reservation);
     latest.append({ op:'opened', issue:next.issue, handle });
     return handle;
   };

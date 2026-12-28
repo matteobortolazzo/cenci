@@ -58,6 +58,12 @@ elif args[0] == "run":
     subprocess.run(argv, check=True, env=dict(os.environ, HC_TERMINAL_ID=addr,
                    HC_TERMINAL_SOCKET=str(home / "socket")))
     print(json.dumps(dict(address=addr)))
+elif args[0] == "read":
+    print("Completed.\\nCENCI-RELEASE\\n─────\\n❯ \\n─────")
+elif args[0] == "send" and args[1:] == ["--", tabs[-1]["address"], "/exit"]:
+    assert tabs[-1]["status"]["state"] == "done"
+    tabs[-1]["state"] = "finished"
+    (home / "tabs").write_text(json.dumps(tabs))
 elif args[0] == "send":
     assert args[1:5] == ["--if", "idle", "--", tabs[-1]["address"]]
     assert tabs[-1]["status"]["state"] == "idle" and args[5].startswith("$cenci:refine 42 --delegated=")
@@ -101,7 +107,7 @@ elif args[0] == "api" and "/42/dependencies/blocked_by" in args[1]:
     state = "closed" if (home / "dependency-closed").exists() else "open"
     page([dict(number=40,state=state)])
 elif args[:3] == ["issue", "view", "42"]:
-    print(json.dumps(dict(issue, state=issue["state"].upper())))
+    print(json.dumps(dict(issue, state="CLOSED" if (home/"auto-closed").exists() else issue["state"].upper())))
 elif args[:3] == ["issue", "edit", "42"]:
     assert args[-2:] == ["--add-label", "Refined"]
     body = Path(args[args.index("--body-file")+1]).read_text()
@@ -324,6 +330,22 @@ else: sys.exit(6)
         self.assertEqual((self.home / "mutations").read_text().splitlines(), ["published","created","merged"])
         self.assertEqual([t["stage"] for t in json.loads(self.tabs.read_text())],
                          ["refine","implement","review","address-review","ci-repair"])
+
+    def test_eligible_worker_can_release_after_automatic_closure(self):
+        self.cli("bind", "42", "refine")
+        existing = self.attended()
+        self.ms("start", "pull")
+        (self.home / "dependency-closed").touch()
+        self.refine(*existing)
+        handle = self.stage("implement", context=" --orchestrated=new")
+        (self.home/"auto-closed").touch()
+        tabs = json.loads(self.tabs.read_text())
+        tabs[-1].update(turn=1, status=dict(app="claude-code",state="done"),status_ms=int(time.time()*1000))
+        self.tabs.write_text(json.dumps(tabs))
+        self.call("node", route.with_name("question-hook.mjs"), worker=True, data=json.dumps(dict(
+            hook_event_name="Stop",session_id="worker",last_assistant_message="Completed.\nCENCI-RELEASE")))
+        self.assertEqual(self.cli("release","42",handle),"submitted")
+        self.assertEqual(self.cli("finished","42",handle),"finished")
 
     def test_rejected_invocation_reuses_assignment_after_handoff(self):
         self.cli("bind", "42", "implement")

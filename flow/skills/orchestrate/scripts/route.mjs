@@ -106,11 +106,12 @@ function open(id, stage, access, invoke = false, previous) {
   // One live terminal per assignment. A lost response must be reconciled
   // by name, never retried with a fresh name.
   const name = terminalName(r);
-  const opened = admit(main, r, stage, extra[0]);
+  const argv = ['bash', path.join(here, 'open.sh'), client, access, id, stage, ...extra];
+  const opened = admit(main, r, stage, extra[0], argv);
   if (previous) createRecord(path.join(plans(main), '.terminal-' + previous + '.retry'),
     { pin:extra[0], actor:actor() });
   const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
-    ...placement, '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage, ...extra));
+    ...placement, '--', ...argv));
   requireValid(/^t[a-z0-9]+$/.test(result.address));
   return opened(saveTerminal(main, inspect(r, stage, result.address)));
 }
@@ -290,6 +291,7 @@ function cli([op, ...args]) {
       const r = coordinatorAssignment(a, b, c);
       const launch = nonce();
       const scope = activeRun(main,r,b);
+      requireValid((process.env.CENCI_RESERVATION || undefined) === scope?.reservation);
       requireValid(!scope || d === 'herdr');
       createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)),
         { stage: b, run: r.run, id: a, agent: c, invocation: args[5], ...scope });
@@ -325,15 +327,17 @@ function cli([op, ...args]) {
       return recover(main, assignment(main, a, kind(b)), b);
     case 'release': {
       count(2);
-      requireValid(process.cwd() === main);
+      requireValid(process.cwd() === main && !process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
       const { stage } = loadTerminal(main,a,b);
-      const r = coordinatorAssignment(a,stage,'claude');
+      const r = assignment(main,a,kind(stage));
+      requireValid(workerAgent(r,stage) === 'claude');
       return release(main,r,stage,b);
     }
     case 'focus': {
       count(2);
       const rec = loadTerminal(main, a, b);
-      const r = coordinatorAssignment(a, rec.stage);
+      requireValid(!process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
+      const r = assignment(main,a,kind(rec.stage));
       return focus(main, r, workerAgent(r, rec.stage), rec, b);
     }
     case 'question':

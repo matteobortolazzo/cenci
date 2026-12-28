@@ -136,6 +136,10 @@ Status-only requests never start a grant.
    registered tab that predates the grant, set its verified stage first
    and recover it the same way. Recovery binds that launch to revocation.
    Until verified, unknown live writers reserve the entire repository.
+   For `exited-before-registration` verify the failed launch, reconcile
+   any effects and fix the cause before repeating `set`. Only Core evidence
+   of a failed exit with the exact reserved command permits this recovery.
+   Without a receipt or matching exit, keep the reservation.
    Preserve existing authority limits. Never replay on uncertainty.
    For an authorized Claude resume with a retained worktree and no active
    writer, verify the checkout, plan and scope, set `implement`, then use

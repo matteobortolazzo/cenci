@@ -27,12 +27,14 @@ else: sys.exit(9)
 """)
         self.stub('herdr-core', """
 tabs=json.loads(Path('tabs').read_text())
-if sys.argv[1]=='ls': print(json.dumps(dict(terminals=tabs)))
+if sys.argv[1]=='ls':
+    print(json.dumps(dict(terminals=[{k:t[k] for k in ('address','name','state','status')}
+          for t in tabs if '--all' in sys.argv or t['state']=='live'])))
 elif sys.argv[1]=='get': print(json.dumps(next(t for t in tabs if sys.argv[2] in [t['name'],t['address']])))
 elif sys.argv[1]=='run':
     name=sys.argv[sys.argv.index('--name')+1]
     addr='t'+str(len(tabs)+1)
-    tabs.append(dict(name=name,pid=int(os.environ['TEST_PID']),address=addr,
+    tabs.append(dict(name=name,pid=int(os.environ['TEST_PID']),address=addr,argv=sys.argv[sys.argv.index('--')+1:],
                      created_ms=100+len(tabs),state='live',status=dict(state='working')))
     Path('tabs').write_text(json.dumps(tabs))
     if Path('lost').exists(): sys.exit(1)
@@ -117,6 +119,7 @@ else: sys.exit(8)
         self.assertIn('reconcile',[item['action'] for item in self.ms('next')['attention']])
         self.ms('recover',1,ok=False)
         env=dict(self.env,HC_TERMINAL_ID='t1',HC_TERMINAL_SOCKET='/tmp/sock')
+        env['CENCI_RESERVATION']=self.tabs()[0]['argv'][-1].split('=')[1]
         subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
                        capture_output=True,check=True)
         handle=self.ms('recover',1)['handle']
@@ -129,6 +132,7 @@ else: sys.exit(8)
         (self.root/'lost').touch()
         self.call('open',1,'implement','standard',ok=False)
         env=dict(self.env,HC_TERMINAL_ID='t1',HC_TERMINAL_SOCKET='/tmp/sock')
+        env['CENCI_RESERVATION']=self.tabs()[0]['argv'][-1].split('=')[1]
         subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
                        capture_output=True,check=True)
         tabs=self.tabs()
@@ -143,6 +147,24 @@ else: sys.exit(8)
         self.call('open',1,'implement','standard',ok=False)
         self.ms('set',1,'done',data='[]')
         self.assertEqual(len(self.tabs()),1)
+
+    def test_early_failure_needs_exact_core_launch_record(self):
+        self.ms('start','pull')
+        self.prepare(1,['a'])
+        (self.root/'lost').touch()
+        self.call('open',1,'implement','standard',ok=False)
+        tabs=self.tabs()
+        tabs[0].update(state='finished',reason='exited',exit_code=1)
+        last=tabs[0]['argv'][-1]
+        tabs[0]['argv'][-1]='wrong'
+        self.write('tabs',tabs)
+        self.ms('recover',1,ok=False)
+        tabs[0]['argv'][-1]=last
+        self.write('tabs',tabs)
+        self.assertEqual(self.ms('recover',1)['status'],'exited-before-registration')
+        self.assertIsNone(self.ms('next')['launch'])
+        self.ms('set',1,'implement',data='["a"]')
+        self.assertEqual(self.ms('next')['launch']['id'],'1')
 
     def test_ownership_human_gate_native_blocks_and_fresh_reads(self):
         self.ms('start','merge')
