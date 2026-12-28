@@ -78,6 +78,17 @@ esac""")
         self.ck('init', 'planned', '--plan-path', rel, '--plan-digest', digest)
         return plan
 
+    def test_unregistered_launch_reports_bound_route_without_identity(self):
+        env = dict(self.env, CENCI_SANDBOX='1', CENCI_LAUNCH_ID='a' * 32)
+        p = subprocess.run(['node', route, 'worker', '1601', 'refine', 'codex'],
+                           cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout), (2, ''))
+        self.assertIn('bound', p.stderr)
+        self.assertIn('route.mjs', p.stderr)
+        self.assertIn('cenci run', p.stderr)
+        self.assertNotIn(env['CENCI_LAUNCH_ID'], p.stderr)
+        self.assertEqual(self.run_route('worker', '1602', 'refine', 'codex', env=env), 'standalone')
+
     def test_attachment_is_persist_only_and_session_reset_keeps_assignment(self):
         self.run_route('header', 'refine', '1601', ok=False)
         header = self.refine('header', 'refine', '1601')

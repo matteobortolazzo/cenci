@@ -88,6 +88,24 @@ This is the canonical tool-discipline rule for Claude Code subagents. The agents
 - Run one command per call, with no `echo` banners and no `&&`/`;` compounds.
 - Each agent's own banner names the Bash commands it may still run, such as `git` or read-only `wc -l`. That exception wins over the Grep/Glob/Read rule only for the commands it names.
 
+## Review helpers and scratch files
+
+For review, close and implementation, invoke the installed helper on its
+own. Keep the quoted plugin root from the adapter. Use the verified absolute
+table path. Read stdout and the exit code from that call. Write any required
+verdict artifact separately with the file tool. Never combine helper calls
+with assignments, redirection, directory changes, pipes or cleanup.
+This takes precedence over general logging advice for verdicts.
+
+Run each scratch cleanup separately. Before removing a run directory,
+verify the original successful `run-artifact-dir.sh` result, an existing
+private directory owned by this user with no symlink components below
+the canonical temporary root, directly under its `cenci` directory,
+named `cenci-run-` plus six alphanumeric characters. Use a quoted literal
+absolute path with no shell metacharacters. Never use a glob, infer a
+directory after context loss or broaden the target after a denial. If
+verification fails, preserve the files and report the skipped cleanup.
+
 ## Commit messages
 
 For every commit, keep the full message out of the shell command. Claude
