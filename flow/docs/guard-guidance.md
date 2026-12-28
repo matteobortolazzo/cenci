@@ -12,6 +12,20 @@ include `rg -n 'tee' README.md | head -n 10` and quoted Python heredocs
 that verify text with assertions such as `assert s.count('v1') >= 2`.
 The guard checks the entire request, including later commands in a batch.
 
+Never strip Herdr sender identity manually. The installed [coordinator
+route](../skills/orchestrate/references/coordinate.md#recovery-and-release)
+records attribution before using literal framing solely for validated Codex
+workflow control and `/exit`. Core's sender wrapper would turn those into
+prose. Claude workflows use an audited launch argument, and ordinary answers
+keep Core attribution. These rules never permit a human approval by proxy.
+
+The opt-in smoke `CENCI_TEST_CLAUDE_CLIENT=1 bash flow/tests/orchestrate-herdr.test.sh`
+passed with Claude Code 2.1.358. The real client in print mode expanded the
+checkout's implementation skill from the launch argument, ran pickup and
+returned the long constraints to a scripted loopback model. The test uses
+a private home, dummy key, simulated Core and sandbox, and no GitHub writes.
+It does not establish interactive paste behavior or a length cutoff.
+
 ## One source, refreshed in place
 
 [The policy helper](../hooks/scripts/guard-guidance.sh) runs once per matching

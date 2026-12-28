@@ -92,9 +92,11 @@ Use `pr 73` to pick up a PR. For example, you can say
 - `/cenci:orchestrate issue 42 draft only, leave Azure verification for the host`
 
 The [coordinator](skills/orchestrate/SKILL.md) checks existing work and starts
-each worker in an audited cenci sandbox. A blank tab is a startup step.
-The coordinator sends the authorized workflow and verifies pickup in that
-tab. It recovers interrupted starts without replaying an uncertain command.
+each worker in an audited cenci sandbox. Claude receives the slash command
+as its first argument with a digest for the coordinator and constraints.
+The coordinator checks the worker's [pickup receipt](skills/orchestrate/references/coordinate.md#start-and-verify-the-worker)
+for Claude and delegated Codex refinement before counting work as started.
+It recovers interrupted starts without replaying an uncertain command.
 It answers routine questions itself, records the decision and continues. A
 Claude worker bound to the coordinator asks its questions as text in its tab so
 the coordinator can reply. A choice only you may make still opens a menu in that tab. At a
