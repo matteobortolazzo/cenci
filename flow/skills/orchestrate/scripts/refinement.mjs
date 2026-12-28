@@ -108,7 +108,7 @@ function latest(main, r) {
   }
 }
 
-function uncheckpointed(main, r) {
+export function uncheckpointed(main, r) {
   if (r.refiner !== 'codex') return false;
   const dir = path.join(plans(main), 'codex');
   const parent = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -163,7 +163,15 @@ function capturedPacket(screen, expected) {
   let indent = '';
   const line = screen.split(/\r?\n/).map(row => {
     // Each snapshot can have different padding. Spaces inside notes are data.
-    if (row.trimStart().startsWith(prefix)) indent = row.slice(0, row.indexOf(prefix));
+    const start = row.indexOf(prefix);
+    if (start >= 0) {
+      const padding = row.slice(0, start);
+      // The client can render a bullet only on the first row and
+      // substitute spaces in the same columns on continuation rows.
+      indent = /^[ \t]*[•●][ \t]+$/.test(padding) ? ' '.repeat(start)
+        : /^[ \t]*$/.test(padding) ? padding : '';
+      return row.slice(start);
+    }
     return row.startsWith(indent) ? row.slice(indent.length) : row;
   }).join('');
   const suffix = ',"digest":"' + expected + '"}';
@@ -173,15 +181,45 @@ function capturedPacket(screen, expected) {
   return line.slice(start, end + suffix.length);
 }
 
-export function saveRefinement(main, r, verifyWorker, screen, expected) {
-  const raw = screen === undefined ? readText(0).trim() : capturedPacket(screen, expected);
+// The delegated Default-mode worker can stage bytes in the shared checkout.
+// Only save-refine publishes an acknowledged revision into the draft chain.
+function transferFile(handle, pin) {
+  requireValid(/^[a-f0-9]{32}$/.test(handle) && digest(pin));
+  return '.plans/.transfer-' + handle + '-' + pin + '.json';
+}
+
+export function stagedPacket(main, handle, pin) {
+  return utf8.decode(readArtifact(main, transferFile(handle, pin), 'staged refinement').content);
+}
+
+export function stageRefinement(main, handle, packet) {
+  const raw = JSON.stringify(packet);
+  const file = path.join(main, transferFile(handle, packet.digest));
+  try {
+    publish(main, file, raw);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  requireValid(stagedPacket(main, handle, packet.digest) === raw);
+  return packet.digest;
+}
+
+export function saveRefinement(main, r, verifyWorker, input, expected, mode) {
+  const raw = input === undefined ? readText(0).trim()
+    : mode === 'staged' ? input : capturedPacket(input, expected);
   const next = parsePacket(r, raw);
+  requireValid(expected === undefined || next.digest === expected);
   requireValid(next.basis === sourceBasis(main, r));
   const { draft, file } = latest(main, r);
   verifyWorker();
   if (draft?.digest === next.digest) return next.digest;
   requireValid(next.previous === (draft?.digest ?? 'new'));
+  publish(main, file, raw);
+  requireValid(latest(main, r).draft?.digest === next.digest);
+  return next.digest;
+}
 
+function publish(main, file, raw) {
   // Link a complete, synced file without replacing a concurrent winner.
   // A crash before publication leaves only an ignored, unreferenced temp.
   const temp = path.join(plans(main), '.draft-' + nonce() + '.tmp');
@@ -198,6 +236,4 @@ export function saveRefinement(main, r, verifyWorker, screen, expected) {
   } finally {
     fs.unlinkSync(temp);
   }
-  requireValid(latest(main, r).draft?.digest === next.digest);
-  return next.digest;
 }

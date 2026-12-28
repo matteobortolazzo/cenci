@@ -11,6 +11,8 @@ allowed-tools: Read, Write, Glob, Task, Bash(gh issue view:*), Bash(gh issue edi
 
 > **Codex Plan-mode gate**: In Codex only (Claude Code ignores this block), evaluate this gate from this text alone, before any tool call and before the Client dispatch below. `<target>` is the ticket number. When a refusal below applies, make no tool call (no read, no shell, no `require-runtime.sh`), print only that one line with no text before or after it (no skill-usage announcement, such as which skill you are using), and end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request.
 >
+> Before refusal 1, treat a direct `$cenci:refine <target> --delegated=<32-lowercase-hex-handle> Apply orchestrate L stories.` launch with optional trailing context as the **Delegated refinement** operation. Only in explicit Default mode continue to Client dispatch for its mandatory launch check. In Plan or unknown mode stop without tools and print `leave Plan mode and resend`. Never classify an attachment, `persist`, `apply` or implement-the-plan turn this way.
+>
 > 1. A planning request (neither `persist` nor `apply`) whose `<collaboration_mode>` is not Plan, or cannot be read: `cenci: $cenci:refine plans only in Plan mode — type /plan and resend: /plan $cenci:refine <target>`
 > 2. A `persist` (Codex's own implement-the-plan turn right after a Plan-mode approval counts as `persist`) in a session that holds no Plan-mode-approved plan for `refine <target>`: `cenci: no approved plan in this session — type /plan and resend: /plan $cenci:refine <target>`
 > 3. A `persist` or `apply` sent while Plan mode is still active: `leave Plan mode and resend`

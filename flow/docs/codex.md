@@ -33,7 +33,14 @@ It answers routine questions in the worker tab and follows pending checks.
 By default Codex handles refinement and Claude takes the remaining stages.
 Workers inherit the caller's Herdr app space when available. For a required
 human action, the coordinator gives its recommendation and identifies the tab.
-Each Codex planning worker still needs human approval, same-session persist
+When you delegate publishing a refinement and explicitly set
+`refinement.confirmBeforeApply: false`, the coordinator starts that Codex
+worker in Default mode with the normal sandbox model. It saves and verifies
+the proposal, then applies it in that same tab without a mode switch.
+The [launch receipt](../skills/orchestrate/references/coordinate.md#delegated-codex-refinement)
+binds this permission to that issue, assignment and worker. Missing or invalid
+settings, reserved approvals and existing attended sessions keep the attended
+route. Each attended Codex planning worker needs human approval, same-session persist
 and a fresh human-issued apply. The coordinator stays active in the foreground
 on Herdr while you approve and follows eligible independent work.
 
@@ -44,7 +51,7 @@ fresh `apply` verifies both before it updates GitHub and executes; see
 generated `.codex/agents/*.toml`, and a native goal created only by a human-issued `apply` (see [Native goals](#native-goals)).
 A missing role file falls back to a built-in worker with the same bounded role prompt; an unavailable model or effort at spawn does not (see [Agent role templates](#agent-role-templates)).
 
-Refinement follows the same handoff. Plan mode asks the material questions, validates the
+Attended refinement follows the same handoff. Plan mode asks the material questions, validates the
 proposal and renders it; `apply` re-fetches the ticket, runs the pre-write checks and
 writes. `refinement.confirmBeforeApply: true` restores final review in `apply`, and false
 or absent does not ask again there. Explicit `/plan` remains read-only. Automerge grants
@@ -146,7 +153,7 @@ Codex loses the original approval context, stop and re-plan in Plan mode.
 Never use an attachment to reconstruct consent. The client may open a
 fresh turn with different instructions, so prefer explicit persist.
 
-For example, with Codex refining and Claude implementing issue 42, persist
+For example, with attended Codex refinement and Claude implementing issue 42, persist
 with `$cenci:refine persist 42` and issue `$cenci:refine apply 42` yourself
 in the verified fresh Codex worker. Only that apply can publish the approved
 refinement. The coordinator verifies the saved issue before handing planning
@@ -155,7 +162,10 @@ to Claude. Source implementation keeps its own approval gates.
 An orchestrated refiner budgets for the final proposal and same-session
 `persist` together. See [context budgets and recovery](../skills/orchestrate/references/coordinate.md#context-budgets).
 Plan mode can read and return a draft. Only the host coordinator saves that
-draft. On interruption, repeat the original orchestration request. Reuse
+draft. A delegated Default-mode worker stages a private copy and sends its
+digest for the host to verify and save. On interruption, repeat the original
+orchestration request. Only the original delegated worker can resume its
+checkpoint. For attended recovery, reuse
 verified evidence in a new Plan-mode proposal if approval context was lost.
 An attachment, recovery packet or artifact without a matching checkpoint
 cannot replace same-session approval or authorize `apply`.

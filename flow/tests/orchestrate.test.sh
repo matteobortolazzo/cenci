@@ -198,8 +198,8 @@ esac
             self.assertNotIn("open ", record)
         return record.splitlines()
 
-    def test_standard_fable_and_astra_exclude_ambient_key(self):
-        for client, shortcut in (("claude", "cf"), ("codex", "xa")):
+    def test_standard_fable_and_default_codex_exclude_ambient_key(self):
+        for client, shortcut in (("claude", "cf"), ("codex", "--agent codex")):
             self.audit["agent"] = client
             self.assertEqual(self.launch(client, "standard"),
                              [f"audit --agent {client} --json|", f"open {shortcut}|"])
@@ -223,7 +223,7 @@ esac
         self.launch("codex", "openai", success=False)
         self.audit["forwardedEnv"].append({"name": "OPENAI_API_KEY", "secret": True})
         self.assertEqual(self.launch("codex", "openai"),
-                         ["audit --agent codex --json|key-present", "open xa|key-present"])
+                         ["audit --agent codex --json|key-present", "open --agent codex|key-present"])
         self.launch("codex", "openai", OPENAI_API_KEY="", success=False)
         self.audit["forwardedEnv"][-1]["secret"] = False
         self.launch("codex", "openai", success=False)
@@ -260,7 +260,7 @@ esac
                 for reason in allowed_reasons:
                     with self.subTest(basis=basis, access=access, reason=reason):
                         self.audit["azureCredentials"] = {"staged": azure, "reason": reason}
-                        self.assertEqual(self.launch("codex", access)[-1], f"open xa|{suffix}")
+                        self.assertEqual(self.launch("codex", access)[-1], f"open --agent codex|{suffix}")
 
                 matching_reason = allowed_reasons[0]
                 opposite_reason = "denied" if azure else "staged"
@@ -299,7 +299,7 @@ esac
         self.audit["credentialSources"][0].update(probe="present", staged=True)
         self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
         self.launch("codex", "standard", success=False)
-        self.assertEqual(self.launch("codex", "azure")[-1], "open xa|")
+        self.assertEqual(self.launch("codex", "azure")[-1], "open --agent codex|")
         self.audit["basis"] = "running"
         self.audit["image"]["type"] = "monolith"
         self.launch("codex", "azure", success=False)
@@ -313,7 +313,7 @@ esac
         config.write_text('{"sandbox":{"azure":true}}')
         self.audit["forwardedEnv"].append({"name": "OPENAI_API_KEY", "secret": True})
         self.launch("codex", "openai", success=False)
-        self.assertEqual(self.launch("codex", "both")[-1], "open xa|key-present")
+        self.assertEqual(self.launch("codex", "both")[-1], "open --agent codex|key-present")
         self.audit["mounts"][-1]["readOnly"] = False
         self.launch("codex", "both", success=False)
         self.audit["mounts"].pop()
@@ -387,7 +387,7 @@ esac
                                 env={**self.env, "AUDIT": json.dumps(self.audit), "OPEN_EXIT": "17"})
         self.assertEqual(result.returncode, 17)
         self.assertEqual((self.root / "calls").read_text().splitlines(),
-                         ["audit --agent codex --json|", "open xa|"])
+                         ["audit --agent codex --json|", "open --agent codex|"])
 
 
 if __name__ == "__main__":

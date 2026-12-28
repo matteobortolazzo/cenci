@@ -131,6 +131,9 @@ Never leave routine startup to the user.
   A timeout continues the loop. Never run either wait while a known eligible
   row can advance. Use the same live prompt and checkpoint checks for
   implementation approvals. Only the human can issue Codex apply.
+  **Delegated Codex refinement** finishes in its original worker without
+  either attended command. A `wait` during that work includes its checkpoint
+  transition. Keep monitoring and acknowledge staged packets promptly.
 
 ## Open a worker
 
@@ -183,8 +186,9 @@ command. Never launch a duplicate to fix visibility. A tab label controls
 placement only. Conflicting sockets or an unverifiable caller stop launch.
 
 In the terminal the helper runs `cenci audit --agent <client> --json`,
-registers a private launch fingerprint and runs `cenci open <shortcut>` in
-that same environment. It uses `cf` for Claude and `xa` for Codex. A bound
+registers a private launch fingerprint and runs `cenci open` in
+that same environment. It uses `cf` for Claude and `--agent codex` for
+Codex so the launcher's ordinary Codex model default applies. A bound
 worker must have `CENCI_SANDBOX=1` and its matching launch registration.
 Require a live verified blank client prompt, correct model, updated plugin,
 assignment guard and guard guidance before sending the workflow. On any
@@ -221,9 +225,10 @@ Reconcile two observations without progress under **Keep the run moving**.
 Resolve a failed audit, wrong client or unexpected prompt before any input.
 A shell or trust dialog is never a worker prompt.
 
-For `unsent` at the verified idle client prompt, send the authorized command
-from the assigned client's instructions now. Use one literal line on stdin.
-Continue the example only after those checks pass.
+For `unsent` at the verified idle client prompt, first check **Delegated
+Codex refinement** below. Use its command when eligible. Otherwise send
+the authorized command from the assigned client's instructions now.
+Use one literal line on stdin. The example continues for attended refinement.
 
 ```bash
 printf '%s\n' '/plan $cenci:refine 42 Apply orchestrate L stories. Coordinator answers sizing for org/demo#42.' | node "<installed-helper>/route.mjs" send 42 "<handle>"
@@ -247,6 +252,32 @@ results, then follow existing work or surface the gap. The helper records
 one attempt per terminal before sending. Older launches without tracking
 stay unconfirmed. Carry the handle and delivery evidence through every
 budget handoff, even if other context must be dropped.
+
+### Delegated Codex refinement
+
+For each new Codex refinement in an issue or milestone delegation that
+includes publishing the refinement, use Default mode when the main checkout's
+`.cenci/config.json` explicitly sets `refinement.confirmBeforeApply` to
+boolean `false`. Check the installed worker supports this route. Require a
+fresh assignment or unfinished investigation with no artifact or checkpoint.
+For a review request, a reserved approval, an explicit Plan-mode request,
+a missing or invalid setting, or `true`, keep the attended route within the
+requested limits. Never convert an existing Plan session or attachment.
+
+At the verified blank Default-mode prompt, substitute the actual terminal
+handle, repo and issue in
+`$cenci:refine 42 --delegated=<handle> Apply orchestrate L stories. Coordinator answers sizing for org/demo#42.`
+Omit the sizing delegation sentence when reserved. Append the user's constraints.
+Send this one line through `route.mjs send <id> <handle>` in place of the
+`/plan` line above. Verify delivery and pickup as above. Only a successful
+send records the delegation for that launch. On uncertainty reconcile in
+place. Never replay, change modes or send persist or apply.
+
+Answer routine questions in the worker tab and acknowledge each staged
+packet under **Refinement recovery**. Keep human-only decisions with the
+user. The worker verifies and applies the settled proposal in that session.
+Use **Advance and verify** only after the completed checkpoint and live
+issue agree. This delegates no source changes or merge authority.
 
 ### Recovery and release
 
@@ -449,6 +480,7 @@ current occupancy in `<used>` and additional costs counted separately.
    packet transfer. Reserve a positive `<finish>` for the full proposal,
    pending choices, review turn, exact comparison, guard preflight, artifact
    write, digest, checkpoint and verified handoff, with margin. For Claude
+   and delegated Default-mode Codex refinement
    include the remaining confirmation, writes and read-back. Recalculate
    after every batch. Proceed only on `continue`. A projected threshold hit
    or insufficient room to finish below the absolute limit gives `handoff`.
@@ -460,6 +492,8 @@ current occupancy in `<used>` and additional costs counted separately.
    total to stay strictly below both ceiling and window. It grants no
    permission to investigate, approve, change scope or skip checks. Never
    start a fresh apply from the reserve. A fresh apply budgets its own work.
+   For delegated Default-mode refinement, include all remaining checks,
+   writes and verification in `finish` before starting the write phase.
 3. If finishing cannot fit, preserve the current session and last verified
    packet. Use **Refinement recovery** before releasing the worker. Put the
    digest, assignment, gate and next action in the compact handoff. The
@@ -478,6 +512,8 @@ execute it and never infer approval from a draft, summary or attachment.
 1. On entry, interruption or handoff, the coordinator checks `poll`, the
    live terminal and `delivery`. Follow **Start and verify the worker**.
    Only the assigned sandbox refiner runs `resume-refine` and `pack-refine`.
+   For **Delegated Codex refinement** use `stage-refine` instead of
+   `pack-refine` as specified below. Never stage in Plan mode.
    Have that worker run `route.mjs resume-refine <id> <client>`. This metadata
    check returns no notes. Compare the digest with the last acknowledged
    one when available.
@@ -531,7 +567,20 @@ execute it and never infer approval from a draft, summary or attachment.
    null. The helper carries omitted fields forward from the verified revision
    and returns a full snapshot. After reconciling stale sources, start with
    a complete revalidated snapshot using the new `basis` and old `digest`.
-3. Return the complete compact JSON packet verbatim outside the proposal.
+3. **Delegated Default-mode transport.** The guarded worker uses
+   `route.mjs stage-refine <id> <handle> <basis> <previous>` with step 2's
+   literal stdin. It stages a private immutable copy under the shared
+   `.plans/` and returns only its digest. Report the full digest on one
+   line and wait for acknowledgement. The host checks the same registered
+   idle or working client and runs
+   `route.mjs save-refine <id> <handle> <digest> staged` from the main
+   checkout. Require the exact digest back, acknowledge it in the tab,
+   then have the worker verify `resume-refine` metadata before continuing.
+   A staged copy alone is never a saved draft. Keep the worker open and
+   reconcile any failure against the last verified digest.
+
+   **Other sessions, including Plan mode.** Return the complete compact
+   JSON packet verbatim outside the proposal in a fenced code block.
    Keep the terminal open. Require the registered client in the same live
    tab, either idle or working. From the host main checkout run
    `route.mjs save-refine <id> <handle> <digest>` with the packet's digest.
@@ -543,7 +592,7 @@ execute it and never infer approval from a draft, summary or attachment.
    back and have the worker verify the `resume-refine` metadata before
    acknowledging transfer or releasing the session. On a lost response
    check the latest digest first.
-   Repeating the same save is safe. A conflicting successor stops. Packets
+   **Both transports.** Repeating the same save is safe. A conflicting successor stops. Packets
    must fit under 1 MiB. The host publishes private, immutable revisions in
    the main checkout's ignored `.plans/`, scoped to this issue and run.
    Keep them separate from the Codex artifact, authorization checkpoint
@@ -560,7 +609,9 @@ execute it and never infer approval from a draft, summary or attachment.
    checkpoint and live links before any retry. Never infer a grant, resplit,
    delegated sizing choice or re-refinement permission. For a fresh worker
    use the original client launch with the live sizing instructions again.
-   Codex must present a new proposal in Plan mode and obtain same-session
+   For an interrupted delegated investigation with no artifact or checkpoint,
+   recheck the user's current delegation and use a fresh verified launch.
+   For attended recovery Codex must present a new proposal in Plan mode and obtain same-session
    approval before persist if the original approval context was lost.
 
 ## L stories

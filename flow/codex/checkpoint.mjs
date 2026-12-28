@@ -660,12 +660,16 @@ function verifiedPlan(loc, identity, monitor = false) {
   if (artifact.digest !== state.planDigest) {
     throw fail(2, loc.label, "plan artifact changed since approval (digest mismatch)", "plan in Plan mode, then persist again");
   }
+  let delegated;
   try {
-    validatePlan(loc.main, state.workflow, state.target, artifact.content.toString(), monitor);
+    delegated = validatePlan(loc.main, state.workflow, state.target, artifact.content.toString(), { monitor, checkpoint: true });
+    if (delegated && state.planPath !== `.plans/codex/refine-${state.target}.md`) {
+      throw usageError("unexpected delegated refinement artifact");
+    }
   } catch {
     throw fail(2, loc.label, "missing or conflicting plan handoff", "check the agent assignment and re-plan");
   }
-  return { state, artifact };
+  return { state, artifact, delegated };
 }
 
 // Read-only monitor: a complete refinement can release the next assignment
@@ -682,7 +686,9 @@ export function refinementStatus(main, id) {
       (state.status === "complete" && state.phase !== "apply")) {
     throw usageError("unexpected refinement plan or phase");
   }
-  return state.status;
+  // The original delegated worker owns the transition to apply. Never
+  // instruct another worker to run a human apply in that interval.
+  return result.delegated && state.status === "planned" ? "running" : state.status;
 }
 
 function run(argv) {

@@ -132,7 +132,15 @@ existing supervisor. Keep the coordinator running until the requested stop.
 After interruption, repeat the same request to reconcile live workers and
 saved results. A conflicting assignment stops that issue for review.
 
-For Codex, check the `CENCI-HANDOFF` line and use explicit
+New orchestrated Codex workers use the ordinary `cenci open --agent codex`
+model default. When you delegate publishing a refinement and the repository
+explicitly sets `refinement.confirmBeforeApply: false`, the coordinator
+starts a Default-mode worker. It saves and verifies the proposal and updates
+the issue in the same tab. You can leave the tab alone unless a decision
+requires you. The worker stages recovery packets in the shared checkout so
+terminal wrapping and scrollback limits cannot truncate the transfer.
+
+For attended Codex refinement, check the `CENCI-HANDOFF` line and use explicit
 `$cenci:refine persist 42` in the same session. Approval only saves the plan
 and checkpoint. In a fresh assigned Codex worker issue
 `$cenci:refine apply 42` yourself to update GitHub. Once the coordinator
@@ -168,7 +176,7 @@ locally under `.plans/` as work progresses. Repeat the same orchestration
 request after an interruption. A fresh worker verifies the last saved draft,
 reuses current answers and evidence, and picks up unfinished work. Changes
 to the issue or repository require reconciliation. A draft grants no approval.
-After losing session context, review the proposal again in Codex Plan mode
+For attended work after losing session context, review the proposal again in Codex Plan mode
 before same-session persistence. A verified checkpoint still requires a
 fresh human-issued apply.
 

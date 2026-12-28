@@ -96,6 +96,15 @@ user-invocable: false
 
 ## Approved-plan handoff
 
+The separate **Delegated refinement** operation in `refine/codex.md`
+takes precedence over the planning self-check and three-turn handoff only
+for a direct Default-mode `$cenci:refine <target> --delegated=<handle> Apply orchestrate L stories.`
+launch with optional context. In Plan or unknown mode refuse it before tools.
+Require its verified coordinator receipt, explicit false policy and own
+Guard canary preflight. It uses a launch-bound checkpoint in place and
+never issues an attended command, accepts an attachment or creates a goal.
+All ordinary planning, persist and apply invocations retain the rules below.
+
 This handoff is Codex-only: Claude Code has no collaboration-mode switch, and `phases/phase-1-plan.md` owns its approval, so Claude Code `SKILL.md` procedures stay unchanged. A planning workflow moves a plan from Plan mode to a fresh `apply` process in three steps, each in its own turn: plan in Plan mode, `persist` in Default mode, then `apply`. The plan travels in an artifact and its sha256 digest in the checkpoint, never in the conversation or a resumed session.
 
 - **Target** (`<target>`, matching the checkpoint's `TARGET_RE`): implement uses the ticket id, or the task slug in ticketless mode; refine uses the ticket number; address-review uses the PR number, or `local-<slug>` in local notes mode; configure and refactor use `repo`; maintain uses `<mode>`, or `<mode>-<scope>` when a scope is given.

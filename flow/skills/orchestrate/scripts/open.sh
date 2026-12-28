@@ -10,8 +10,8 @@ refuse() {
 
 [[ $# == 4 ]] || refuse "use route.mjs open with a bound target and stage"
 case $1 in
-  claude) shortcut=cf ;;
-  codex) shortcut=xa ;;
+  claude) launch=(cf) ;;
+  codex) launch=(--agent codex) ;;
   *) refuse "expected claude or codex" ;;
 esac
 [[ -z ${CENCI_SANDBOX:-} ]] || refuse "already in a sandbox"
@@ -105,4 +105,4 @@ CENCI_RUN_LAUNCH_ID="$(HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*
   refuse "worker assignment refused"
 [[ $CENCI_RUN_LAUNCH_ID =~ ^[0-9a-f]{32}$ ]] || refuse "invalid launch identity"
 export CENCI_RUN_LAUNCH_ID
-exec cenci open "$shortcut"
+exec cenci open "${launch[@]}"
