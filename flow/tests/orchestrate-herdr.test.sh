@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -51,6 +52,7 @@ case "$1" in
     fi
     echo '{"address":"t1"}' ;;
   get)
+    if [ -f lookup-error ]; then echo "$HOME" >&2; exit 1; fi
     if [ "$2" = t9 ]; then
       [ "$HC_SOCKET" = /tmp/fake ] || exit 1
       cat caller
@@ -59,8 +61,13 @@ case "$1" in
       if [ -f next-terminal ]; then mv next-terminal terminal; fi
     fi ;;
   read)
-    if [ -f screen ] && [ "$3" = --lines ] && [ "$4" -gt 20 ]; then cat screen; fi
+    if [ -f view ]; then cat view; exit; fi
+    if [ -f read-error ]; then echo "$HOME"; echo "$HOME" >&2; exit 1; fi
+    if [ -f blank ]; then [ "$#" = 2 ] || exit 1; exit 0; fi
+    if [ -f screen ] && [ "${3:-}" = --lines ] && [ "$4" -gt 20 ]; then cat screen; fi
     echo 'verified prompt'; if [ -f change ]; then echo '{}' > terminal; fi ;;
+  connect)
+    exec python3 "$HOME/viewer.py" ;;
   send)
     [ "$2" = --if ] && [ "$3" = idle ] && [ "$4" = -- ] && [ "$5" = t1 ] &&
       [ "$#" = 6 ] || exit 2
@@ -712,6 +719,36 @@ cat issue""")
         self.open(ok=False)
         self.assertFalse((self.root / "placement").exists())
 
+    def test_first_screen_can_be_blank_and_reads_do_not_scroll(self):
+        (self.root / "skip-audit").touch()
+        h = self.open()
+        self.save(turn=0, status=None)
+        self.assertEqual(self.cli("inspect", "42", h), "t1")
+        (self.root / "blank").touch()
+        self.assertEqual(self.cli("read", "42", h), "")
+        self.assertEqual(self.cli("delivery", "42", h), "waiting")
+        self.cli("send", "42", h, data="Choice one.", ok=False)
+
+    def test_read_failures_are_distinct_and_redacted(self):
+        h = self.open()
+
+        def refused(expected, handle=h):
+            p = subprocess.run(["node", route, "read", "42", handle], cwd=self.root, env=self.env,
+                               text=True, capture_output=True)
+            self.assertEqual((p.returncode, p.stdout), (2, ""))
+            self.assertEqual(p.stderr.strip(), "orchestrate: read failed at " + expected + ". Reconcile before retrying.")
+
+        refused("record", "0" * 32)
+        for flag, reason in (("lookup-error", "Core lookup"), ("read-error", "Core read")):
+            (self.root / flag).touch()
+            refused(reason)
+            (self.root / flag).unlink()
+        self.save(created_ms=1)
+        refused("identity comparison")
+        self.save()
+        (self.root / "change").touch()
+        refused("post-read identity comparison")
+
     def test_actual_launcher_recovery_input_and_new_generation(self):
         h = self.open()
         self.assertTrue((self.root / "opened").exists())
@@ -807,6 +844,143 @@ cat issue""")
         self.assertEqual(json.loads((self.root / "verified").read_text())["implementer"], "claude")
         self.cli("send", "42", impl, data="/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.")
         self.assertTrue((self.root / "sent").read_text().startswith("/cenci:implement 42 --orchestrated=new"))
+
+    def question_hook(self, event="Stop", message="CENCI-QUESTION\n1. Which test? Integration or unit"):
+        config = json.loads((route.parents[3] / "hooks/hooks.json").read_text())["hooks"]
+        hooks = [hook for entry in config[event] for hook in entry["hooks"]
+                 if "question-hook.mjs" in hook["command"]]
+        self.assertEqual(len(hooks), 1)
+        if event == "Stop":
+            self.assertTrue(hooks[0]["asyncRewake"])
+        with self.sandbox():
+            env = dict(self.env, CLAUDE_PLUGIN_ROOT=str(route.parents[3]))
+            proc = subprocess.Popen(["sh", "-c", hooks[0]["command"]], env=env, cwd=self.root,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(self.reap_hook, proc)
+            proc.stdin.write(json.dumps(dict(hook_event_name=event, session_id="session", last_assistant_message=message)))
+            proc.stdin.close()
+            proc.stdin = None
+        return proc
+
+    @staticmethod
+    def reap_hook(proc):
+        if proc.poll() is None:
+            proc.terminate()
+        proc.communicate(timeout=3)
+
+    def completed_question(self):
+        self.issue = "43"
+        run = json.loads(self.cli("bind", self.issue, "implement"))["run"]
+        self.live["name"] = "cenci-" + run[:20]
+        self.env.update(EXPECT="cf", NAME=self.live["name"], ISSUE=self.issue, ROUTE=str(route),
+                        STAGE="implement", CLIENT="claude",
+                        AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        self.save()
+        self.handle = self.cli("open", self.issue, "implement", "standard")
+        status = dict(app="claude-code", state="done")
+        self.save(turn=1, status=status)
+        hook = self.question_hook()
+        handle = self.cli("recover", self.issue, "implement")
+        for _ in range(20):
+            output = json.loads(self.cli("question", self.issue, handle))
+            if output:
+                self.assertEqual(output["question"], "1. Which test? Integration or unit")
+                return hook, ["answer", self.issue, handle, output["token"]]
+            time.sleep(.025)
+        self.fail("no question")
+
+    def test_done_turn_wakes_claude_only_once_without_typing(self):
+        hook, answer = self.completed_question()
+        self.cli("send", self.issue, self.handle, data="Choice one.", ok=False)
+        self.cli(*answer, data="/exit", ok=False)
+        self.cli(*answer, data="wrong\nline", ok=False)
+        self.cli(*answer[:-1], "0" * 64, data="Stale", ok=False)
+        self.assertEqual(self.cli(*answer, data="1. Integration."), "queued")
+        out, err = hook.communicate(timeout=3)
+        self.assertEqual((hook.returncode, out), (2, ""))
+        self.assertIn("coordinator", err)
+        self.assertIn("1. Integration.", err)
+        queued = json.loads(self.cli("question", self.issue, self.handle))
+        self.assertTrue(queued["queued"])
+        self.cli(*answer, data="1. Unit.", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+
+    def test_only_one_coordinator_can_queue_a_response(self):
+        hook, answer = self.completed_question()
+        def send(choice):
+            return subprocess.run(["node", route, *answer], cwd=self.root, env=self.env,
+                                  text=True, input=choice, capture_output=True)
+        choices = ["1. Unit.", "1. Integration."]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(send, choices))
+        self.assertCountEqual([r.returncode for r in results], [0, 2])
+        winner = next(i for i, result in enumerate(results) if not result.returncode)
+        _, err = hook.communicate(timeout=3)
+        self.assertIn(choices[winner], err)
+        self.assertNotIn(choices[1 - winner], err)
+
+    def test_changed_turn_or_other_activity_blocks_an_answer(self):
+        hook, answer = self.completed_question()
+        for opts in (dict(turn=2), dict(created_ms=1), dict(records={"task": {"state": "working"}}),
+                     dict(status=dict(app="codex", state="done")),
+                     dict(status=dict(app="claude-code", state="done", kind="permission")),
+                     *(dict(status=dict(app="claude-code", state=s)) for s in ("working", "blocked", "error"))):
+            self.save(**dict(dict(status=dict(app="claude-code", state="done"), turn=1), **opts))
+            self.cli(*answer, data="1. Unit.", ok=False)
+        self.save(turn=1, status=dict(app="claude-code", state="done"))
+        self.assertEqual(self.question_hook("UserPromptSubmit").wait(timeout=3), 0)
+        self.cli(*answer, data="1. Unit.", ok=False)
+        self.assertEqual(hook.wait(timeout=3), 0)
+        self.assertFalse((self.root / "sent").exists())
+
+    def test_ordinary_stops_and_non_claude_launches_cannot_publish_questions(self):
+        self.start_refinement()
+        self.assertEqual(self.question_hook().wait(timeout=3), 0)
+        self.start_refinement("claude")
+        self.assertEqual(self.question_hook(message="Finished").wait(timeout=3), 0)
+        self.save(turn=1, status=dict(app="claude-code", state="done"))
+        self.assertIsNone(json.loads(self.cli("question", self.issue, self.handle)))
+
+    def test_release_viewer_only_focuses_the_identified_done_turn(self):
+        self.start_refinement("claude")
+        status = dict(app="claude-code", state="done")
+        self.save(turn=1, status=status, cols=80, rows=24)
+        focus = ("focus", self.issue, self.handle)
+        (self.root / "viewer.py").write_text(r"""
+import json, struct, sys
+from pathlib import Path
+r, w = sys.stdin.buffer, sys.stdout.buffer
+def request(method, result):
+    channel, kind, length = struct.unpack('<IBI', r.read(9))
+    body = json.loads(r.read(length))
+    assert (channel, kind, body["method"], body["params"]["terminal"]) == (0, 0, method, "t1")
+    if method == 'terminal.attach':
+        assert body["params"]["cols"] == 80 and body["params"]["rows"] == 24
+    data = json.dumps(dict(id=body["id"], result=result)).encode()
+    w.write(struct.pack('<IBI', 0, 0, len(data)) + data)
+    w.flush()
+hello = json.loads(r.readline())
+assert hello['method'] == "hello" and hello["params"]["framed"]
+print(json.dumps(dict(id=hello["id"], result=dict(generation=1,framed=True))), flush=True)
+terminal = Path('terminal')
+row = json.loads(terminal.read_text())
+request('terminal.get', row)
+request('terminal.attach', dict(channel=7))
+assert struct.unpack('<IBIB', r.read(10)) == (7, 4, 1, 1)
+Path('focused').touch()
+row["status"]["state"] = 'idle'
+terminal.write_text(json.dumps(row))
+assert struct.unpack('<IBI', r.read(9)) == (7, 2, 0)
+Path('detached').touch()
+""")
+        for screen in ("", "❯ unsent", "Select an option", "❯\n❯ draft"):
+            (self.root / "view").write_text(screen)
+            self.cli(*focus, ok=False)
+        self.assertFalse((self.root / "focused").exists())
+        (self.root / "view").write_text("Completed.\n❯ ")
+        self.assertEqual(self.cli(*focus), "idle")
+        self.assertTrue((self.root / "detached").exists())
+        self.assertFalse((self.root / "sent").exists())
 
     def test_idle_claude_is_not_work_and_recovery_cannot_replay_the_workflow(self):
         run = json.loads(self.cli("bind", "43", "implement"))["run"]

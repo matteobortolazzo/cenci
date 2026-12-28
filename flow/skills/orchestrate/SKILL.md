@@ -49,7 +49,7 @@ sizing decisions are reserved. At the verified Claude prompt use
 or `/cenci:address-review 73` as appropriate. Finish refinement before
 starting a separate planning session.
 A bound Claude worker asks in text under **Ask the coordinator** in the guide;
-reply with `send`, and alert the user for a human-only menu.
+use `question` and `answer` even for a completed turn, and alert the user for a human-only menu.
 
 **Claude implementation.** A plain attended launch can grant human approval.
 Verify that the worker's installed `implement` supports coordinated launches

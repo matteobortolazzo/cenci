@@ -5,9 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
+import { exchange } from './questions.mjs';
+import { focus } from './focus.mjs';
 import { packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket, uncheckpointed } from './refinement.mjs';
-import { channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
+import { channel, core, CoreLookupError, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
   saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
@@ -97,12 +99,34 @@ function open(id, stage, access) {
   return saveTerminal(main, inspect(r, stage, result.address));
 }
 
-function terminal(id, handle) {
+function terminal(id, handle, checking = () => {}) {
+  checking('record');
   const rec = loadTerminal(main, id, handle);
   const r = assignment(main, id, kind(rec.stage));
+  checking('identity comparison');
   const current = inspect(r, rec.stage, rec.address);
   requireValid(JSON.stringify(current) === JSON.stringify(rec));
   return current.address;
+}
+
+class ReadFailure extends Error {}
+
+function readScreen(id, handle) {
+  // Avoid scrolling a booting full-screen client. An empty screen is valid,
+  // but says nothing about readiness. Never release output after a failed check.
+  let step;
+  let after = '';
+  const verify = () => terminal(id, handle, name => { step = name; });
+  try {
+    const address = verify();
+    step = 'Core read';
+    const screen = core('read', address);
+    after = 'post-read ';
+    requireValid(verify() === address);
+    return screen.trim();
+  } catch (error) {
+    throw new ReadFailure(after + (error instanceof CoreLookupError ? 'Core lookup' : step));
+  }
 }
 
 function checkProposal(workflow, target, attachment) {
@@ -237,6 +261,19 @@ function cli([op, ...args]) {
       count(2);
       requireValid(!process.env.CENCI_SANDBOX);
       return recover(main, assignment(main, a, kind(b)), b);
+    case 'focus': {
+      count(2);
+      const rec = loadTerminal(main, a, b);
+      const r = coordinatorAssignment(a, rec.stage);
+      return focus(main, r, workerAgent(r, rec.stage), rec, b);
+    }
+    case 'question':
+    case 'answer': {
+      count(op === 'question' ? 2 : 3);
+      const { stage } = loadTerminal(main, a, b);
+      const r = coordinatorAssignment(a, stage, 'claude');
+      return exchange(main, r, stage, b, c);
+    }
     case 'finished':
     case 'delivery':
     case 'exit':
@@ -252,10 +289,7 @@ function cli([op, ...args]) {
     }
     case 'read': {
       count(2);
-      const address = terminal(a, b);
-      const screen = core('read', address, '--lines', '20');
-      requireValid(terminal(a, b) === address);
-      return screen.trim();
+      return readScreen(a, b);
     }
     default: throw new Error('unknown action');
   }
@@ -264,7 +298,9 @@ function cli([op, ...args]) {
 try {
   const result = await cli(process.argv.slice(2));
   console.log(typeof result === 'string' ? result : JSON.stringify(result));
-} catch {
-  console.error('orchestrate: cannot verify assignment, approval or worker. Reconcile before retrying.');
+} catch (error) {
+  const reason = error instanceof ReadFailure ? 'read failed at ' + error.message
+    : 'cannot verify assignment, approval or worker';
+  console.error('orchestrate: ' + reason + '. Reconcile before retrying.');
   process.exitCode = 2;
 }

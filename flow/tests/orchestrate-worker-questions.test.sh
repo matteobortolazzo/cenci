@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests documentation-contract coverage for #2031: a Claude worker with a
 # verified coordinator binding writes its questions as plain text under
-# `## Ask the coordinator` so the coordinator can reply with `route.mjs send`,
+# `## Ask the coordinator` so the coordinator can reply with `route.mjs answer`,
 # human-only choices stay menus in the worker's tab, and every Interaction rule
 # that requires `AskUserQuestion` records that one exception.
 #
@@ -181,7 +181,7 @@ done
 assert_contains "${ask_flat}" 'Put this block last in the turn and keep it within about 12 lines, one line per question with its options inline' \
   "guide: the question block stays readable in the terminal"
 assert_contains "${ask_flat}" 'ask any remaining questions after the reply' "guide: overflow questions follow the reply"
-assert_contains "${ask_flat}" 'If `route.mjs read` does not show question 1 and every option, send a request to restate them briefly instead of answering' \
+assert_contains "${ask_flat}" 'Never answer a partial or conflicting question' \
   "guide: a truncated question block is never answered"
 assert_contains "${ask_flat}" '`refine`, `address-review` and `review` have no ticket path, so a pinned worker there keeps its menus' \
   "guide: workflows without a ticket path keep their menus"
@@ -198,7 +198,8 @@ assert_contains "${ask_flat}" 'If the coordinator session ends, the question sta
 # =====================================================================
 
 answer_flat="$(flatten "$(extract_section "${GUIDE}" '## Answer the live question')")"
-assert_contains "${answer_flat}" 'answer its numbered text questions with `route.mjs send`' "answer: text questions are answered with send"
+assert_contains "${answer_flat}" 'answer its numbered text questions with `route.mjs answer <id> <handle> <token>`' "answer: use the turn-bound reply"
+assert_contains "${ask_flat}" 'literal line `CENCI-QUESTION`' "worker: opt into the Stop hook"
 assert_contains "${answer_flat}" 'Never select a menu option yourself' "answer: the coordinator selects no menu option"
 assert_contains "${answer_flat}" 'When a worker shows a human-only menu, alert the user with the worker tab and the exact choice' \
   "answer: a human-only menu alerts the user"
