@@ -70,6 +70,10 @@ case "$1" in
   connect)
     exec python3 "$HOME/viewer.py" ;;
   send)
+    if [ "$#" = 4 ] && [ "$2" = -- ] && [ "$3" = t1 ] && [ "$4" = /exit ] && [ -f release ]; then
+      printf '%s' "$4" >> sent
+      exit
+    fi
     [ "$2" = --if ] && [ "$3" = idle ] && [ "$4" = -- ] && [ "$5" = t1 ] &&
       [ "$#" = 6 ] || exit 2
     [ ! -f busy ] || exit 1
@@ -93,8 +97,8 @@ esac
 case "$1" in
   audit) [ -z "${TMUX:-}${TMUX_PANE:-}${CENCI_LAUNCH_ID:-}" ] || exit 1; echo "$AUDIT" ;;
   open)
-    if [ "$#" = 4 ] && [ "$2" = cf ] && [ "$3" = -- ]; then
-      printf '%s' "$4" > initial
+    if [ "$#" = 6 ] && [ "$2" = cf ] && [ "$3" = -- ] && [ "$4 $5" = "--prompt-suggestions off" ]; then
+      printf '%s' "$6" > initial
       set -- open cf
     fi
     [ "$*" = "open ${EXPECT:---agent codex}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
@@ -1081,7 +1085,7 @@ esac
         self.assertEqual(json.loads(self.worker_cli("worker", "42", "implement", "claude"))["implementer"], "claude")
         self.assertEqual(self.cli("delivery", "42", impl), "picked-up")
 
-    def question_hook(self, event="Stop", message="CENCI-QUESTION\n1. Which test? Integration or unit"):
+    def question_hook(self, event="Stop", message="CENCI-QUESTION\n1. Which test? Integration or unit", **extra):
         config = json.loads((route.parents[3] / "hooks/hooks.json").read_text())["hooks"]
         hooks = [hook for entry in config[event] for hook in entry["hooks"]
                  if "question-hook.mjs" in hook["command"]]
@@ -1093,7 +1097,7 @@ esac
             proc = subprocess.Popen(["sh", "-c", hooks[0]["command"]], env=env, cwd=self.root,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.addCleanup(self.reap_hook, proc)
-            proc.stdin.write(json.dumps(dict(hook_event_name=event, session_id="session", last_assistant_message=message)))
+            proc.stdin.write(json.dumps(dict(hook_event_name=event, session_id="session", last_assistant_message=message, **extra)))
             proc.stdin.close()
             proc.stdin = None
         return proc
@@ -1176,6 +1180,44 @@ esac
         self.assertEqual(self.question_hook(message="Finished").wait(timeout=3), 0)
         self.save(turn=1, status=dict(app="claude-code", state="done"))
         self.assertIsNone(json.loads(self.cli("question", self.issue, self.handle)))
+
+    def test_explicit_worker_release_requires_a_quiet_done_handoff(self):
+        self.start_refinement("claude")
+        release = ("release", self.issue, self.handle)
+        status = dict(app="claude-code", state="done")
+        self.save(turn=1, status=status)
+        (self.root / "release").touch()
+        view = self.root / "view"
+        blank = "Completed.\nCENCI-RELEASE\n─────\n❯ \n─────"
+        view.write_text(blank)
+        self.cli(*release, ok=False)
+        def hook(event="Stop"):
+            p = self.question_hook(event, "Complete.\nCENCI-RELEASE")
+            self.assertEqual(p.wait(timeout=3), 0)
+        hook()
+        hook("UserPromptSubmit")
+        self.cli(*release, ok=False)
+        for extra in [dict(session_crons=[dict(id="wake")]), dict(background_tasks=[dict(id="task")])]:
+            self.assertEqual(self.question_hook(message="Done.\nCENCI-RELEASE", **extra).wait(timeout=3), 0)
+            self.cli(*release, ok=False)
+        hook()
+        self.save(turn=2, status_ms=1, status=status)
+        self.cli(*release, ok=False)
+        stamp = int(time.time()*1000)
+        for state in ["working", "idle", "blocked"]:
+            self.save(turn=1, status_ms=stamp, status=dict(status,state=state))
+            self.cli(*release, ok=False)
+        self.save(turn=1, status_ms=stamp, status=status)
+        for text in ["", "❯", blank + "\n❯ draft", blank.replace("❯ ","❯ draft"),
+                     blank.replace("❯ ","❯ \n  unfinished"), blank + "\n1. Yes",
+                     blank.replace("CENCI-RELEASE","CENCI-RELEASE\n● New answer.")]:
+            view.write_text(text)
+            self.cli(*release, ok=False)
+        view.write_text(blank)
+        self.assertFalse((self.root / "sent").exists())
+        self.assertEqual(self.cli(*release), "submitted")
+        self.cli(*release, ok=False)
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
 
     def test_release_viewer_only_focuses_the_identified_done_turn(self):
         self.start_refinement("claude")

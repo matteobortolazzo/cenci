@@ -1,19 +1,20 @@
 // Host coordinator and worker gates. Dispatchers never infer consent from
 // process state. All decisions are re-derived from the shared checkout.
 import { BoundLaunchError } from '../../../codex/handoff.mjs';
+import { activeRun, admit, milestone } from './milestone.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
+import { exchange } from './questions.mjs';
+import { focus } from './focus.mjs';
 import { delegatedMode } from '../../../codex/delegated-mode.mjs';
 import { checkSource, grantRefinement, inspectRefinement, reviseRefinement, revokeRefinement } from './refine-grant.mjs';
 import { encodePacket, packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket } from './refinement.mjs';
-import { actor, channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
-  saveTerminal, send, tabArgs, terminalName, CoreLookupError } from './herdr.mjs';
-import { exchange } from './questions.mjs';
-import { focus } from './focus.mjs';
+import { actor, channel, core, CoreLookupError, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
+  release, saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { pickup, pickupDelegation, requirePickup, stageInvocation } from './invocation.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
@@ -105,10 +106,14 @@ function open(id, stage, access, invoke = false, previous) {
   // One live terminal per assignment. A lost response must be reconciled
   // by name, never retried with a fresh name.
   const name = terminalName(r);
+  const argv = ['bash', path.join(here, 'open.sh'), client, access, id, stage, ...extra];
+  const opened = admit(main, r, stage, extra[0], argv);
+  if (previous) createRecord(path.join(plans(main), '.terminal-' + previous + '.retry'),
+    { pin:extra[0], actor:actor() });
   const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
-    ...placement, '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage, ...extra));
+    ...placement, '--', ...argv));
   requireValid(/^t[a-z0-9]+$/.test(result.address));
-  return saveTerminal(main, inspect(r, stage, result.address));
+  return opened(saveTerminal(main, inspect(r, stage, result.address)));
 }
 
 function terminal(id, handle, checking = () => {}) {
@@ -171,6 +176,8 @@ function cli([op, ...args]) {
   requireValid(path.basename(git) === '.git');
   main = path.dirname(git);
   switch (op) {
+    case 'milestone':
+      return milestone(main, args);
     case 'budget':
       return refinementBudget(main, args.slice(1));
     case 'resume-refine': {
@@ -192,6 +199,7 @@ function cli([op, ...args]) {
       count(op === 'grant-refine' ? 3 : 2);
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, 'refine', 'codex');
+      if (op === 'grant-refine') activeRun(main,r,'refine',b);
       return op === 'grant-refine' ? grantRefinement(main, r, b, c) : revokeRefinement(main, r, b);
     }
     case 'resume-delegated':
@@ -282,10 +290,13 @@ function cli([op, ...args]) {
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, b, c);
       const launch = nonce();
+      const scope = activeRun(main,r,b);
+      requireValid((process.env.CENCI_RESERVATION || undefined) === scope?.reservation);
+      requireValid(!scope || d === 'herdr');
       createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)),
-        { stage: b, run: r.run, id: a, agent: c, invocation: args[5] });
+        { stage: b, run: r.run, id: a, agent: c, invocation: args[5], ...scope });
       if (d === 'herdr') {
-        const prompt = registerTerminal(main, r, b, fingerprint(launch), args[4], args[5]);
+        const prompt = registerTerminal(main, r, b, fingerprint(launch), args[4], args[5], scope);
         if (prompt) return launch + '\n' + prompt;
       }
       return launch; // captured only by open.sh, never included in the terminal receipt
@@ -314,10 +325,19 @@ function cli([op, ...args]) {
       count(2);
       requireValid(!process.env.CENCI_SANDBOX);
       return recover(main, assignment(main, a, kind(b)), b);
+    case 'release': {
+      count(2);
+      requireValid(process.cwd() === main && !process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
+      const { stage } = loadTerminal(main,a,b);
+      const r = assignment(main,a,kind(stage));
+      requireValid(workerAgent(r,stage) === 'claude');
+      return release(main,r,stage,b);
+    }
     case 'focus': {
       count(2);
       const rec = loadTerminal(main, a, b);
-      const r = coordinatorAssignment(a, rec.stage);
+      requireValid(!process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
+      const r = assignment(main,a,kind(rec.stage));
       return focus(main, r, workerAgent(r, rec.stage), rec, b);
     }
     case 'question':
@@ -325,6 +345,7 @@ function cli([op, ...args]) {
       count(op === 'question' ? 2 : 3);
       const { stage } = loadTerminal(main, a, b);
       const r = coordinatorAssignment(a, stage, 'claude');
+      if (op === 'answer') activeRun(main,r,stage,b);
       return exchange(main, r, stage, b, c);
     }
     case 'finished':
@@ -336,6 +357,7 @@ function cli([op, ...args]) {
       const r = assignment(main, a, kind(stage));
       if (op === 'finished') return finished(main, r, b);
       if (op === 'delivery') return delivery(main, r, stage, workerAgent(r, stage), b);
+      if (op === 'send') activeRun(main,r,stage,b);
       return send(main, r, stage, workerAgent(r, stage), b, op === 'exit', grant => checkSource(main, r, grant));
     }
     case 'read': {

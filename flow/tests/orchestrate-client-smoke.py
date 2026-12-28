@@ -75,7 +75,8 @@ def check(route, home, launch):
             client = subprocess.run([shutil.which("claude"), "--plugin-dir", str(route.parents[3]),
                                      "--strict-mcp-config", "--no-session-persistence", "--tools", "Bash",
                                      "--allowedTools", "Bash(" + command + ")", "--permission-mode", "dontAsk",
-                                     "--print", "--", prompt], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                                     "--print", "--prompt-suggestions", "off", "--", prompt],
+                                    cwd=home, env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, timeout=40)
         finally:
             server.shutdown()

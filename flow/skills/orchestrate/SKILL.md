@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: "Use when the user delegates a cenci issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized."
+description: "Use when the user delegates a cenci milestone, issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized."
 compatibility: Requires cenci, Node 18+, Herdr Core and an interactive Claude Code or Codex session.
 argument-hint: "[issue|pr|milestone] <number> [goal and constraints]"
 user-invocable: true
@@ -25,6 +25,10 @@ and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Use `AskUserQuestion` immediately for
 questions or confirmations only the user can resolve, including recovery.
 If unavailable, return the proposed answer and blocker.
+
+For milestone delivery, follow **Milestone scheduling** in the shared guide.
+Use the durable grant, service live questions and resume existing work first.
+Run eligible implementation ahead of new refinement.
 
 Never use `cenci run` on a bound target. It lacks coordinator registration.
 To return to standalone runs, follow the owner's release procedure in

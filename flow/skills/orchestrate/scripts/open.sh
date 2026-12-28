@@ -8,6 +8,11 @@ refuse() {
   exit 1
 }
 
+reservation=
+if [[ $# -ge 5 && ${!#} =~ ^--reservation=([a-f0-9]{32})$ ]]; then
+  reservation=${BASH_REMATCH[1]}
+  set -- "${@:1:$#-1}"
+fi
 [[ $# == 4 || ( $# == 5 && $1 == claude && $5 =~ ^[0-9a-f]{64}$ ) ]] ||
   refuse "use route.mjs open or invoke with a bound target and stage"
 case $1 in
@@ -105,7 +110,7 @@ verdict="$(
 # interactive sandbox. No task text from the terminal becomes a flag.
 registration=(register "$3" "$4" "$1" herdr)
 if [[ $# == 5 ]]; then registration+=("$2" "$5"); fi
-reply="$(HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*}/route.mjs" "${registration[@]}")" ||
+reply="$(CENCI_RESERVATION="$reservation" HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*}/route.mjs" "${registration[@]}")" ||
   refuse "worker assignment refused"
 CENCI_RUN_LAUNCH_ID="${reply%%$'\n'*}"
 [[ $CENCI_RUN_LAUNCH_ID =~ ^[0-9a-f]{32}$ ]] || refuse "invalid launch identity"
@@ -113,7 +118,8 @@ if [[ $# == 5 ]]; then
   prompt="${reply#*$'\n'}"
   [[ $prompt == "/cenci:$4 $3 "*"--invocation=$5" && $prompt != *$'\n'* ]] ||
     refuse "invalid workflow command"
-  launch+=(-- "$prompt")
+  # A suggested next prompt can look like an unsent draft at handoff.
+  launch+=(-- --prompt-suggestions off "$prompt")
 fi
 export CENCI_RUN_LAUNCH_ID
 exec cenci open "${launch[@]}"

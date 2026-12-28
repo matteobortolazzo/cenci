@@ -26,11 +26,19 @@ async function listen() {
   };
   verify();
   const file = inbox(main, launch);
+  const quiet = [event.background_tasks, event.session_crons].every(
+    list => list === undefined || (Array.isArray(list) && list.length === 0));
+  if (event.hook_event_name === 'Stop' && quiet && !event.last_assistant_message?.includes('CENCI-QUESTION') &&
+      /\nCENCI-RELEASE$/.test(event.last_assistant_message?.trim())) {
+    publish(file, { release:nonce(), session:fingerprint(event.session_id), launch, run, stage,
+      issued:Date.now(), expires:Date.now() + 86300000 }, true);
+    return;
+  }
   const question = event.hook_event_name === 'Stop'
     && !event.background_tasks?.length
     && /^CENCI-QUESTION\r?\n(1[.)] [\s\S]+)$/.exec(event.last_assistant_message?.trim())?.[1];
   if (!question || Buffer.byteLength(JSON.stringify(question)) > 3072) {
-    if (readRecord(file)?.question) publish(file, { closed: true }, true);
+    if (readRecord(file)) publish(file, { closed: true }, true);
     return;
   }
   const request = { id: nonce(), session: fingerprint(event.session_id), launch, run, stage, question,
