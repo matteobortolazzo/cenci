@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -eu
+python3 - "$0" <<'PY'
+import concurrent.futures, json, os, pathlib, subprocess, sys, tempfile, unittest
+Path = pathlib.Path
+route = Path(sys.argv.pop()).resolve().parents[1] / 'skills/orchestrate/scripts/route.mjs'
+
+class Milestone(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.env = {k:v for k,v in os.environ.items() if not k.startswith(('CENCI_', 'HC_', 'GIT_'))}
+        self.env.update(PATH=str(self.root)+':'+os.environ['PATH'], CODEX_THREAD_ID='initial')
+        self.git('init', '-q')
+        self.git('remote', 'add', 'origin', 'https://github.com/org/demo.git')
+        self.stub('gh', """
+if sys.argv[1:3]==['pr','list']:
+    print(Path('prs').read_text())
+elif 'milestone=28' in sys.argv[2]:
+    print(json.dumps([json.loads(Path('issues').read_text())]))
+elif '/dependencies/blocked_by' in sys.argv[2]:
+    print(json.dumps([json.loads(Path('blocks').read_text()).get(sys.argv[2].split('/')[4],[])]))
+else: sys.exit(9)
+""")
+        self.stub('herdr-core', """
+tabs=json.loads(Path('tabs').read_text())
+if sys.argv[1]=='ls': print(json.dumps(dict(terminals=tabs)))
+elif sys.argv[1]=='get': print(json.dumps(next(t for t in tabs if t['address']==sys.argv[2])))
+elif sys.argv[1]=='run':
+    name=sys.argv[sys.argv.index('--name')+1]
+    addr='t'+str(len(tabs)+1)
+    tabs.append(dict(name=name,pid=int(os.environ['TEST_PID']),address=addr,
+                     created_ms=100+len(tabs),state='live',status=dict(state='working')))
+    Path('tabs').write_text(json.dumps(tabs))
+    if Path('lost').exists(): sys.exit(1)
+    print(json.dumps(dict(address=addr)))
+else: sys.exit(8)
+""")
+        self.env.update(TEST_PID=str(os.getpid()))
+        self.issues = [dict(number=i,state='open',milestone=dict(number=28),labels=[dict(name='Refined')] if i<6 else [],
+                            sub_issues_summary=dict(total=0)) for i in range(1,11)]
+        self.write('issues',self.issues)
+        self.write('blocks',{})
+        self.write('prs',[])
+        self.write('tabs',[])
+
+    def stub(self,name,code):
+        p=self.root/name
+        p.write_text('#!/usr/bin/env python3\nimport sys,json,os\nfrom pathlib import Path\n'+code)
+        p.chmod(0o700)
+
+    def git(self,*args):
+        subprocess.run(['git',*args],cwd=self.root,env=self.env,check=True)
+
+    def write(self,name,data):
+        (self.root/name).write_text(json.dumps(data))
+
+    def tabs(self):
+        return json.loads((self.root/'tabs').read_text())
+
+    def call(self,*args,data='',ok=True):
+        p=subprocess.run(['node',route,*map(str,args)],input=data,cwd=self.root,env=self.env,
+                         capture_output=True,text=True)
+        self.assertEqual(p.returncode==0,ok,(args,p.stderr))
+        return p.stdout.strip()
+
+    def ms(self,op,*args,**kw):
+        raw=self.call('milestone',op,28,*args,**kw)
+        return json.loads(raw) if raw else None
+
+    def prepare(self,i,paths,action=None,**kw):
+        stage=action or ('implement' if i<6 else 'refine')
+        self.call('bind',i,stage)
+        self.ms('set',i,stage,data=json.dumps(paths),**kw)
+
+    def test_capacity_restart_overlap_and_priority(self):
+        grant=self.ms('start','pull')
+        self.assertEqual((grant['workers'],grant['implementations']),(5,2))
+        self.ms('start','review',ok=False)
+        self.prepare(6,[])
+        for i in (1,2,3,4,5): self.prepare(i,['src/a'] if i==2 else ['src/a/b'] if i==1 else [f'src/{i}'])
+        for i in (7,8,9): self.prepare(i,[])
+        self.write('blocks',{'3':[dict(state='open')]})
+        self.call('open',6,'refine','standard',ok=False)
+        self.call('open',1,'implement','standard')
+        self.env['CODEX_THREAD_ID']='restart'
+        self.assertEqual(self.ms('next')['launch']['id'],'4')
+        self.call('open',4,'implement','standard')
+        for i in (6,7,8): self.call('open',i,'refine','standard')
+        tabs=self.tabs()
+        for row,state in zip(tabs,['working','done','blocked','idle','working']):
+            row['status']['state']=state
+        self.write('tabs',tabs)
+        status=self.ms('next')
+        self.assertEqual(status['open'],5)
+        self.assertIsNone(status['launch'])
+        self.assertEqual(status['attention'][0]['id'],'4')
+        self.ms('limits',2,1)
+        self.assertTrue(self.ms('next')['drain'])
+        self.call('open',9,'refine','standard',ok=False)
+        self.assertEqual(len(self.tabs()),5)
+        self.ms('revoke')
+        self.ms('next',ok=False)
+        self.call('open',9,'refine','standard',ok=False)
+
+    def test_lost_launch_is_reserved_even_after_restart(self):
+        self.ms('start','review',3,1)
+        self.prepare(1,['a'])
+        (self.root/'lost').touch()
+        self.call('open',1,'implement','standard',ok=False)
+        self.env['CODEX_THREAD_ID']='resumed'
+        self.call('open',1,'implement','standard',ok=False)
+        self.assertEqual(len(self.tabs()),1)
+        self.assertIn('reconcile',[item['action'] for item in self.ms('next')['attention']])
+
+    def test_ownership_human_gate_native_blocks_and_fresh_reads(self):
+        self.ms('start','merge')
+        for i in range(1,6): self.prepare(i,[f'src/{i}'])
+        self.ms('set',1,'human',data='[]')
+        self.write('blocks',{'2':[dict(state='open')]})
+        self.write('prs',[dict(number=51,closingIssuesReferences=[dict(number=3)])])
+        self.issues[3]['sub_issues_summary']['total']=2
+        self.write('issues',self.issues)
+        self.git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','base')
+        self.git('worktree','add','-qb','feature/5-existing','.worktrees/5-existing')
+        self.assertIsNone(self.ms('next')['launch'])
+        self.write('blocks',{'2':[dict(state='closed')]})
+        self.assertEqual(self.ms('next')['launch']['id'],'2')
+        self.write('blocks',{'2':[dict(state='unknown')]})
+        self.call('open',2,'implement','standard',ok=False)
+        self.ms('set',1,'implement',data='["../a"]',ok=False)
+        self.assertEqual(self.tabs(),[])
+
+    def test_racing_launches_and_handoff(self):
+        self.ms('start','pull')
+        self.prepare(1,['a'])
+        def launch(_):
+            return subprocess.run(['node',route,'open','1','implement','standard'],env=self.env,
+                                  cwd=self.root,capture_output=True).returncode
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(launch,range(2))),[0,2])
+        tabs=self.tabs()
+        self.assertEqual(len(tabs),1)
+        tabs[0]['state']='finished'
+        self.write('tabs',tabs)
+        self.assertEqual(self.ms('next')['attention'][0]['action'],'handoff')
+        self.call('open',1,'implement','standard',ok=False)
+        self.ms('set',1,'done',data='[]')
+        self.assertIsNone(self.ms('next')['launch'])
+
+unittest.main()
+PY

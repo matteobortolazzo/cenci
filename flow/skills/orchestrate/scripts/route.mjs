@@ -1,5 +1,6 @@
 // Host coordinator and worker gates. Dispatchers never infer consent from
 // process state. All decisions are re-derived from the shared checkout.
+import { admit, milestone } from './milestone.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -91,10 +92,11 @@ function open(id, stage, access) {
   // One live terminal per assignment. A lost response must be reconciled
   // by name, never retried with a fresh name.
   const name = terminalName(r);
+  const opened = admit(main, r, stage);
   const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
     ...tabArgs(), '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage));
   requireValid(/^t[a-z0-9]+$/.test(result.address));
-  return saveTerminal(main, inspect(r, stage, result.address));
+  return opened(saveTerminal(main, inspect(r, stage, result.address)));
 }
 
 function terminal(id, handle) {
@@ -135,6 +137,8 @@ function cli([op, ...args]) {
   requireValid(path.basename(git) === '.git');
   main = path.dirname(git);
   switch (op) {
+    case 'milestone':
+      return milestone(main, args);
     case 'budget':
       return refinementBudget(main, args.slice(1));
     case 'resume-refine': {
