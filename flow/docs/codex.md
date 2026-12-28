@@ -39,8 +39,10 @@ worker in Default mode with the normal sandbox model. It saves and verifies
 the proposal, then applies it in that same tab without a mode switch.
 The [launch receipt](../skills/orchestrate/references/coordinate.md#delegated-codex-refinement)
 binds this permission to that issue, assignment and worker. Missing or invalid
-settings, reserved approvals and existing attended sessions keep the attended
-route. Each attended Codex planning worker needs human approval, same-session persist
+settings and reserved approvals keep the attended route. An existing attended
+session stays read-only during preparation. Its verified candidate or planned
+checkpoint can transfer to a fresh delegated worker on the same assignment.
+Each attended Codex planning worker needs human approval, same-session persist
 and a fresh human-issued apply. The coordinator stays active in the foreground
 on Herdr while you approve and follows eligible independent work.
 
@@ -165,10 +167,23 @@ Plan mode can read and return a draft. Only the host coordinator saves that
 draft. A delegated Default-mode worker stages a private copy and sends its
 digest for the host to verify and save. On interruption, repeat the original
 orchestration request. Only the original delegated worker can resume its
-checkpoint. For attended recovery, reuse
+unchanged checkpoint. A host `grant-refine` binds a new worker to the
+verified predecessor digest. `revoke-refine` invalidates that launch even
+after a coordinator restart. `revise-refine` preserves prior artifacts,
+checkpoint bytes and the creation ledger while replacing the checkpoint's
+plan reference under a lock. A stale `.plans/.refine-<id>.json.lock`
+requires verifying all writers have stopped before operator cleanup.
+For attended recovery, reuse
 verified evidence in a new Plan-mode proposal if approval context was lost.
 An attachment, recovery packet or artifact without a matching checkpoint
 cannot replace same-session approval or authorize `apply`.
+
+When Codex omits the mode instruction, only the registered delegated refiner
+can query `delegated-mode`. It reads its own local rollout under the Codex
+sessions directory and emits only `default` for an active turn with explicit
+Default evidence. Plan, missing or conflicting evidence stops this route.
+The rollout format is covered by fixtures. It requires a client that records
+the current task and mode locally.
 
 Each workflow uses its own target, artifact and `apply` command. Artifacts live under `.plans/` (gitignored, local to the checkout). Paths are stored repo-relative and resolved against the main checkout of the current environment, so host and sandbox behave the same.
 

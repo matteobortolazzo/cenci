@@ -5,8 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
-import { packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
-  stagedPacket, uncheckpointed } from './refinement.mjs';
+import { delegatedMode } from '../../../codex/delegated-mode.mjs';
+import { checkSource, grantRefinement, inspectRefinement, reviseRefinement, revokeRefinement } from './refine-grant.mjs';
+import { encodePacket, packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
+  stagedPacket } from './refinement.mjs';
 import { channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
   saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
@@ -148,10 +150,32 @@ function cli([op, ...args]) {
       checkLaunch(main, r, 'refine', b);
       return current === 'missing' ? result : { status: current };
     }
+    case 'inspect-refine':
+      count(1);
+      return inspectRefinement(main, coordinatorAssignment(a, 'refine', 'codex'));
+    case 'grant-refine':
+    case 'revoke-refine': {
+      count(op === 'grant-refine' ? 3 : 2);
+      requireValid(process.cwd() === main);
+      const r = coordinatorAssignment(a, 'refine', 'codex');
+      return op === 'grant-refine' ? grantRefinement(main, r, b, c) : revokeRefinement(main, r, b);
+    }
+    case 'resume-delegated':
+      count(2);
+      delegatedHeader(main, a, b);
+      return inspectRefinement(main, worker(a, 'refine', 'codex'));
+    case 'revise-refine':
+      count(4);
+      return reviseRefinement(main, worker(a, 'refine', 'codex'), b, c, d);
+    case 'delegated-mode':
+      count(2);
+      delegatedHeader(main, a, b);
+      return delegatedMode();
     case 'delegated-refine': {
       count(2);
       return delegatedHeader(main, a, b);
     }
+    case 'encode-refine':
     case 'stage-refine':
     case 'pack-refine': {
       count(4);
@@ -167,15 +191,15 @@ function cli([op, ...args]) {
         delegatedHeader(main, a, b);
         return stageRefinement(main, b, packet);
       }
-      return packet;
+      return op === 'encode-refine' ? encodePacket(packet) : packet;
     }
     case 'save-refine': {
-      requireValid(args.length === 2 || args.length === 3 || (args.length === 4 && d === 'staged'));
+      requireValid(args.length === 2 || args.length === 3 || (args.length === 4 && ['staged', 'encoded'].includes(d)));
       requireValid(process.cwd() === main);
       const r = coordinatorAssignment(a, 'refine');
       const verifyWorker = () => {
         const live = channel(main, r, 'refine', r.refiner, b);
-        requireValid(live?.status?.app && ['idle', 'working'].includes(live.status.state));
+        requireValid(live?.status?.app && ['idle', 'working', 'done'].includes(live.status.state));
         requireValid(JSON.stringify(assignment(main, a)) === JSON.stringify(r));
         requireValid(savedRefinement(r) === 'missing');
         return live;
@@ -246,9 +270,7 @@ function cli([op, ...args]) {
       const r = assignment(main, a, kind(stage));
       if (op === 'finished') return finished(main, r, b);
       if (op === 'delivery') return delivery(main, r, stage, workerAgent(r, stage), b);
-      return send(main, r, stage, workerAgent(r, stage), b, op === 'exit', () => {
-        requireValid(savedRefinement(r) === 'missing' && !uncheckpointed(main, r));
-      });
+      return send(main, r, stage, workerAgent(r, stage), b, op === 'exit', grant => checkSource(main, r, grant));
     }
     case 'read': {
       count(2);

@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { command, createRecord, fingerprint, plans, readRecord, requireDelegationPolicy, requireValid } from '../../../codex/handoff.mjs';
+import { command, createRecord, fingerprint, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
 
 export function core(...args) {
   const env = { ...process.env };
@@ -152,6 +152,7 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
   requireValid(text.trim() && text.length <= 2048 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text));
   const workflow = !exit && /^\s*[/!$]|cenci:/i.test(text);
   const delegated = stage === 'refine' && client === 'codex' && text.startsWith('$cenci:refine ');
+  let grant;
   if (workflow) {
     const planning = ['refine', 'implement', 'address-review'].includes(stage);
     const prefix = client === 'codex' ? (planning ? '/plan $cenci:' : '$cenci:') : '/cenci:';
@@ -162,8 +163,8 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
     requireValid(!/cenci:|--plan-only|--delegated/i.test(args));
     if (delegated) {
       requireValid(process.cwd() === main);
-      requireDelegationPolicy(main);
-      beforeDelegation();
+      grant = refinementGrant(main, r, handle);
+      beforeDelegation(grant);
     }
     if (client === 'claude' && stage === 'implement') {
       requireValid(/^ --orchestrated=(new|[a-f0-9]{64})( |$)/.test(args));
@@ -171,6 +172,7 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
   }
   const live = channel(main, r, stage, client, handle);
   requireValid(live?.status?.state === 'idle' && live.status.app);
+  if (grant) requireValid(grant.fingerprint === live.ready.fingerprint);
   if (workflow) {
     requireValid(live.ready.delivery === 1);
     // Reserve once *before* calling Core. A crash or lost response can
@@ -183,6 +185,7 @@ export function send(main, r, stage, client, handle, exit = false, beforeDelegat
   core('send', '--if', 'idle', '--', live.address, text);
   if (delegated) {
     createRecord(live.attempt + '.delegated', {
+      grant: fingerprint(JSON.stringify(grant)),
       fingerprint: live.ready.fingerprint, turn: live.turn, assignment: fingerprint(JSON.stringify(r)),
     });
   }

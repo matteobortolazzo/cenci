@@ -105,6 +105,23 @@ export function requireDelegationPolicy(main) {
   }
 }
 
+// The grant and dispatch are separate. A coordinator can withdraw authority
+// even after Core has accepted the command or the terminal has disappeared.
+export function refinementGrant(main, r, handle, monitor = false) {
+  requireValid(/^[a-f0-9]{32}$/.test(handle));
+  const file = path.join(plans(main), '.terminal-' + handle + '.grant');
+  const grant = readRecord(file);
+  requireValid(grant?.scope === 'refinement-only' && grant.handle === handle
+    && grant.assignment === fingerprint(JSON.stringify(r))
+    && /^(?:new|[a-f0-9]{64})$/.test(grant.pin) && /^[a-f0-9]{64}$/.test(grant.basis)
+    && /^[a-f0-9]{64}$/.test(grant.fingerprint) && grant.actor);
+  if (!monitor) {
+    requireValid(!readRecord(file + '.revoked'));
+    requireDelegationPolicy(main);
+  }
+  return grant;
+}
+
 // A reservation alone cannot prove Core accepted the delegated invocation.
 // Keep the receipt bound to this terminal, launch and complete assignment.
 export function delegatedHeader(main, id, handle, monitor = false) {
@@ -122,10 +139,15 @@ export function delegatedHeader(main, id, handle, monitor = false) {
     && attempt?.fingerprint === ready.fingerprint && Number.isSafeInteger(attempt.turn)
     && attempt.turn >= 0 && sent?.turn === attempt.turn
     && sent?.fingerprint === ready.fingerprint && sent.assignment === fingerprint(JSON.stringify(r)));
+  // Monitor-only access to pre-grant receipts preserves old evidence for
+  // explicit adoption. A legacy receipt can never authorize new writes.
+  if (!monitor || Object.hasOwn(sent, 'grant')) {
+    const grant = refinementGrant(main, r, handle, monitor);
+    requireValid(grant.fingerprint === ready.fingerprint && sent.grant === fingerprint(JSON.stringify(grant)));
+  }
   if (!monitor) {
     checkLaunch(main, r, 'refine', 'codex');
     requireValid(fingerprint(process.env.CENCI_LAUNCH_ID) === ready.fingerprint);
-    requireDelegationPolicy(main);
   }
   return 'CENCI-HANDOFF workflow=refine target=' + id + ' phase=delegated agent=codex'
     + ' handle=' + handle + ' run=' + r.run + ' repo=' + r.repo + ' writes=refinement-only';
