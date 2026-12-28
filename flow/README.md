@@ -99,8 +99,11 @@ for Claude and delegated Codex refinement before counting work as started.
 It recovers interrupted starts without replaying an uncertain command.
 It answers routine questions itself, records the decision and continues. A
 Claude worker bound to the coordinator asks its questions as text in its tab so
-the coordinator can reply. A choice only you may make still opens a menu in that tab. At a
+the coordinator can reply through a Claude Code Stop hook, even after Core
+reports `done`. No tab focus is needed. A choice only you may make still opens a menu in that tab. At a
 human-only gate it gives a recommendation and the exact action you must take.
+See [Core turn checks](docs/orchestrate-turns.md) for client requirements,
+the opt-in smoke test and what it verifies.
 A plain issue, PR or milestone request goes through a reviewed PR under the existing
 automerge policy. For delivery, “act on my behalf” or “through merge” also
 authorizes a direct squash merge when the repo permits it and the reviewed
@@ -353,6 +356,7 @@ companion) for every skill, including the internal ones not listed above.
 - `docs/guard-diagnostics.md`
 - `docs/guard-guidance.md`
 - `docs/model-escalation.md`
+- `docs/orchestrate-turns.md`
 - `docs/pipeline-safety.md`
 - `docs/shell-scripting-gotchas.md`
 - `docs/skill-authoring.md`

@@ -1,0 +1,49 @@
+# Core turn checks
+
+The [coordinator guide](../skills/orchestrate/references/coordinate.md#answer-the-live-question)
+defines which decisions can be delegated. The host checks a fresh Core
+snapshot and the worker registration. A Claude Code worker uses a
+[Stop hook with asyncRewake](https://code.claude.com/docs/en/hooks#limitations).
+It receives a routine answer as a reminder in its own session. The reply
+cannot approve a human-only step. A manual prompt supersedes the pending
+question. A lost host response can be reconciled by reading `question`
+again. A queued answer is evidence of publication only. Check the subsequent
+worker action for consumption.
+
+The inbox and single-use answer receipts live beside the private launch
+records in `.plans/`. They include question and answer text, assignment
+and session fingerprints, the Core turn and coordinator terminal when
+available. Keep credentials and sensitive material out. As with other
+checkout-local records, a writer with access to the shared filesystem can
+modify them. Never use them to grant authority.
+
+## Reproduce the transport checks
+
+Run `python3 flow/tests/orchestrate-core-smoke.py` from the repository root.
+It uses a disposable Git repository, an isolated Core session and a synthetic
+program that reports Claude Code states via OSC 7501. It uses no account,
+external repository, installed agent session or existing Core terminal.
+
+On Core 0.1.20 a fresh terminal was live at turn 0 with no status. Both the
+visible-screen read and a read with 20 lines of history returned success
+and empty text. The original intermittent failure did not reproduce. The
+route now avoids scrolling and distinguishes the record, Core lookup,
+identity comparison, Core read and failing post-read checks.
+
+On turn 1 the synthetic program reported `done`. Core rejected
+`send --if idle` with status mismatch (exit 10). The route queued a response
+without sending any text to Core. The real hook returned the reply on stderr
+with exit 2, the documented wake signal. The automated test drives the hook
+command from `hooks/hooks.json`. Claude Code 2.1.358 also validated the plugin
+manifest. Checking the wake in an authenticated Claude conversation remains
+a separate live-client test.
+
+On turn 2 the test reporter requested terminal focus notifications. The
+route attached a same-size viewer using Core's
+[generation-1 API](https://github.com/herdrdev/herdr-core/blob/master/schema/README.md).
+The program received a focus event, reported `idle` and the viewer detached.
+The test double implements that client response. The route requires a real
+client to report it independently before the normal guarded release procedure
+can continue. An active viewer can take display control, so use this only
+after verifying the owner has released the tab. A client that stays in
+`done` still occupies its slot.
