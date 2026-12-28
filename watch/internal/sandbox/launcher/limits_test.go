@@ -578,6 +578,8 @@ func TestDryRun_Limits_HostMemoryQueryFallsBackToTheOtherTemplate(t *testing.T) 
 // create argv has, for the default and the override cases, and omits the
 // flags an opt-out removes.
 func TestDryRun_Limits_Preview_ShowsExactlyTheFlagsOfTheCreateArgv(t *testing.T) {
+	// A value like 4096 can also occur in the temporary workspace path.
+	defaultFlags := []string{"--memory 8192m", "--memory-swap 8192m", "--pids-limit 4096"}
 	cases := []struct {
 		name    string
 		config  string
@@ -586,13 +588,13 @@ func TestDryRun_Limits_Preview_ShowsExactlyTheFlagsOfTheCreateArgv(t *testing.T)
 	}{
 		{
 			name:    "default",
-			present: []string{"--memory 8192m", "--memory-swap 8192m", "--pids-limit 4096"},
+			present: defaultFlags,
 		},
 		{
 			name:    "override",
 			config:  `{"sandbox":{"memoryLimit":"2g","pidsLimit":512}}`,
 			present: []string{"--memory 2g", "--memory-swap 2g", "--pids-limit 512"},
-			absent:  []string{"8192m", "4096"},
+			absent:  defaultFlags,
 		},
 		{
 			name:   "opt-outs",
