@@ -143,6 +143,22 @@ workers in cenci sandboxes. Never launch bare `claude` or `codex`,
 create a tab by hand, or substitute a standalone
 `cenci run`, `cenci open` or `open.sh` call for the installed route. Those
 paths skip the coordinator's binding or launch registration.
+Keep coordinated workers separate from tracked runs. Only the coordinator
+can register the sandbox launch against this binding. Use the saved handle
+and `recover` for ownership checks. Absence from `cenci runs` or `cenci status`
+cannot establish that the slot is free. If an unregistered launch stops,
+leave it stopped and recover the original worker before considering a new launch.
+
+To return to standalone `cenci run` on the owner's explicit instruction,
+pause scheduling for this target and verify every registered terminal has
+finished, no launch or writer is outstanding, and no plan, checkpoint,
+dispatch or draft still needs the assignment. Keep the binding on any
+uncertainty. From the host main checkout verify its repo, kind, ID and run
+again and archive just `.plans/.orchestrate-<issue|pr>-<id>.json` under
+`.plans/.retired-<run>.json` without overwriting an existing file. Preserve
+all receipts. Confirm the original is absent and the archived bytes match
+before resuming standalone. Never retire a binding to bypass an approval.
+
 The installed helper directory is
 `skills/orchestrate/scripts` under the plugin root. Require Node 18+.
 From the verified host main checkout, after client preflights, bind the
