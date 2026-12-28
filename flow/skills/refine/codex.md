@@ -18,7 +18,10 @@ those commands. Keep all other refinement gates. Never change mode yourself.
    write batch and on re-entry. Stop on failure or change. Run the
    `codex-runtime` Guard canary preflight in this worker before any mutation,
    including staging. Require `CANARY_STATUS=active` and repeat in each
-   mutating turn. Never use a host result. Resolve the ordinary policy below
+   mutating turn. Never use a host result. On first entry after that canary
+   run `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" pickup <id> refine <handle>`.
+   Require exit 0 and `picked-up`, retain the coordinator actor and never
+   repeat pickup on resume. Resolve the ordinary policy below
    and stop if it requires final confirmation.
 2. Strip only the control token from the live context. Follow **Worker
    boundary**, **Coordinated budget and recovery** and the full preparation

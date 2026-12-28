@@ -23,6 +23,12 @@ allowed-tools: Read, Write, Glob, Task, Bash(gh issue view:*), Bash(gh issue edi
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `refine/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
 
+**Coordinated Claude invocation.** If the incoming command contains
+`--invocation`, first follow **Claude pickup** in
+`orchestrate/references/coordinate.md` with stage `refine`.
+Stop before any work on failure. Use the verified arguments and constraints
+below. This never grants human approval.
+
 > **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. The one exception: a Claude worker with a verified coordinator binding (**Worker assignment** below) asks in plain text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. That exception takes precedence over "Never ask in plain text" (#979), and a human-only choice listed there, the configured refinement confirmation included, stays an `AskUserQuestion` menu.
 
 ## Context

@@ -8,7 +8,8 @@ refuse() {
   exit 1
 }
 
-[[ $# == 4 ]] || refuse "use route.mjs open with a bound target and stage"
+[[ $# == 4 || ( $# == 5 && $1 == claude && $5 =~ ^[0-9a-f]{64}$ ) ]] ||
+  refuse "use route.mjs open or invoke with a bound target and stage"
 case $1 in
   claude) launch=(cf) ;;
   codex) launch=(--agent codex) ;;
@@ -100,9 +101,19 @@ verdict="$(
 )" || refuse "sandbox audit failed"
 [[ $verdict == ready ]] || refuse "$verdict"
 
-# The coordinator verifies this interactive client before sending the workflow.
-CENCI_RUN_LAUNCH_ID="$(HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*}/route.mjs" register "$3" "$4" "$1" herdr)" ||
+# A direct invocation passes one validated, bounded initial prompt to the
+# interactive sandbox. No task text from the terminal becomes a flag.
+registration=(register "$3" "$4" "$1" herdr)
+if [[ $# == 5 ]]; then registration+=("$2" "$5"); fi
+reply="$(HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*}/route.mjs" "${registration[@]}")" ||
   refuse "worker assignment refused"
+CENCI_RUN_LAUNCH_ID="${reply%%$'\n'*}"
 [[ $CENCI_RUN_LAUNCH_ID =~ ^[0-9a-f]{32}$ ]] || refuse "invalid launch identity"
+if [[ $# == 5 ]]; then
+  prompt="${reply#*$'\n'}"
+  [[ $prompt == "/cenci:$4 $3 "*"--invocation=$5" && $prompt != *$'\n'* ]] ||
+    refuse "invalid workflow command"
+  launch+=(-- "$prompt")
+fi
 export CENCI_RUN_LAUNCH_ID
 exec cenci open "${launch[@]}"
