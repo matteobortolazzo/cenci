@@ -14,7 +14,7 @@ import { checkSource, grantRefinement, inspectRefinement, reviseRefinement, revo
 import { encodePacket, packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket } from './refinement.mjs';
 import { actor, channel, core, CoreLookupError, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
-  saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
+  release, saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { pickup, pickupDelegation, requirePickup, stageInvocation } from './invocation.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
@@ -323,6 +323,13 @@ function cli([op, ...args]) {
       count(2);
       requireValid(!process.env.CENCI_SANDBOX);
       return recover(main, assignment(main, a, kind(b)), b);
+    case 'release': {
+      count(2);
+      requireValid(process.cwd() === main);
+      const { stage } = loadTerminal(main,a,b);
+      const r = coordinatorAssignment(a,stage,'claude');
+      return release(main,r,stage,b);
+    }
     case 'focus': {
       count(2);
       const rec = loadTerminal(main, a, b);

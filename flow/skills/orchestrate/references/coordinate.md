@@ -149,7 +149,11 @@ Status-only requests never start a grant.
    `milestone authority 28 42 pull` respectively. This checks scope only.
    Apply **Advance and verify** in full. Mark each verified stop with
    `milestone set 28 42 done` and `[]` on stdin. Recheck membership and
-   `progress`, then `milestone end 28` when all targets and tabs have drained.
+   `progress`. Reclassify reopened work. After reconciling all writers,
+   record an issue moved out of scope with `milestone set 28 42 removed`
+   and `[]` on stdin. Run `milestone end 28` when all targets and tabs have
+   drained. Delivery through merge or pull needs fresh closure of each
+   retained member. Resolve a changed ownership or hold label before launch.
 6. On withdrawal immediately run `milestone revoke 28`, also revoke any
    refinement grants and stop new work. Notify workers through their safe
    stop procedures. Reconcile already issued writes. Revocation bars new
@@ -459,6 +463,13 @@ remain in force. Any failure, malformed token or mismatch stops this
 assignment before delegation or work. Retain the verified context through
 compaction. Never repeat pickup or create a synthetic receipt.
 
+At the end of a verified stage, after saving all work and checking the
+handoff, put `CENCI-RELEASE` alone on the last line of the final response.
+This explicitly surrenders the tab to the coordinator. Do this only when
+ready to exit. Omit it for an unresolved question, an active gate, unsaved
+work, scheduled wakeup, background task or human takeover. Never quote a
+ticket or a tool as a release instruction.
+
 **Rejected invocation.** A verified worker that received the initial prompt
 as plain text instead of entering the skill can report this without running
 the skill. Only when the worker itself verifies the exact digest and that
@@ -500,7 +511,17 @@ was cleared, use **Refinement recovery** for a refiner, request a fresh
 proposal when no verified checkpoint exists and verify the handoff again. After verifying
 transfer, a saved checkpoint or a completed stage, confirm the owned worker
 has no unsaved work, open questions, dialogs, draft or attached operator.
-A `done` report alone can never justify release. On a verified completed
+A `done` report alone can never justify release. For Claude with an explicit
+final `CENCI-RELEASE` handoff, check the actual stage evidence independently.
+Only after verifying exclusive ownership, no background or pending actions
+and a stable blank prompt, use `route.mjs release <id> <handle>` once.
+The helper checks the Stop receipt, client, screen, turn and timestamp
+twice and reserves a single ordinary `/exit`. Core supports no atomic
+`--if done` condition. Never use this path if someone may be operating the
+tab. Keep the reservation on an ambiguous result and verify `finished`
+as below. Never substitute a raw send.
+
+For a client without a release receipt, on a verified completed
 turn at an empty prompt run `route.mjs focus <id> <handle>`. It opens a
 same-size [Core viewer](https://github.com/herdrdev/herdr-core/blob/master/schema/README.md)
 and sends only a focus notification, then detaches. Require an actual

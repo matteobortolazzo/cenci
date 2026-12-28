@@ -162,6 +162,34 @@ else: sys.exit(8)
         self.ms('set',1,'implement',data='["../a"]',ok=False)
         self.assertEqual(self.tabs(),[])
 
+    def test_fresh_ownership_and_hold_labels_block_admission(self):
+        self.ms('start','pull')
+        self.prepare(1,['a'])
+        self.assertEqual(self.ms('next')['launch']['id'],'1')
+        for label in ('Working','Input Needed','In Review','Implemented','plan-invalid','Planned'):
+            self.issues[0]['labels']=[dict(name='Refined'),dict(name=label)]
+            self.write('issues',self.issues)
+            self.call('open',1,'implement','standard',ok=False)
+        self.assertEqual(self.tabs(),[])
+
+    def test_reopened_member_and_scope_change(self):
+        self.write('issues',self.issues[:2])
+        self.ms('start','pull')
+        self.prepare(1,['a'])
+        self.prepare(2,['b'])
+        self.issues[0]['state']='closed'
+        self.write('issues',self.issues[:1])
+        self.ms('set',1,'done',data='[]')
+        self.ms('set',1,'removed',data='[]',ok=False)
+        self.ms('set',2,'removed',data='[]')
+        self.issues[0]['state']='open'
+        self.write('issues',self.issues[:1])
+        self.assertEqual(self.ms('next')['attention'][0]['issue'],'1')
+        self.ms('end',ok=False)
+        self.issues[0]['state']='closed'
+        self.write('issues',self.issues[:1])
+        self.assertTrue(self.ms('end')['ended'])
+
     def test_racing_launches_and_handoff(self):
         self.ms('start','pull')
         self.prepare(1,['a'])

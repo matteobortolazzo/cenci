@@ -113,7 +113,8 @@ if [[ $# == 5 ]]; then
   prompt="${reply#*$'\n'}"
   [[ $prompt == "/cenci:$4 $3 "*"--invocation=$5" && $prompt != *$'\n'* ]] ||
     refuse "invalid workflow command"
-  launch+=(-- "$prompt")
+  # A suggested next prompt can look like an unsent draft at handoff.
+  launch+=(-- --prompt-suggestions off "$prompt")
 fi
 export CENCI_RUN_LAUNCH_ID
 exec cenci open "${launch[@]}"

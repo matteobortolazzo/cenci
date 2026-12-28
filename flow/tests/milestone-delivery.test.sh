@@ -73,9 +73,9 @@ if args[0] == "audit":
         env=[], forwardedEnv=[], boundaryWeakenings=[], credentialSources=[dict(type="azure", staged=False)],
         azureCredentials=dict(staged=False, reason="not-requested"))))
 elif args[0] == "open":
-    assert args[1:] == ["--agent","codex"] or (args[1:3] == ["cf","--"] and len(args) == 4)
+    assert args[1:] == ["--agent","codex"] or (args[1:5] == ["cf","--","--prompt-suggestions","off"] and len(args) == 6)
     (home / "launch").write_text(os.environ["CENCI_RUN_LAUNCH_ID"])
-    if args[1] == "cf": (home / "prompt").write_text(args[3])
+    if args[1] == "cf": (home / "prompt").write_text(args[5])
 else: sys.exit(8)
 """)
         self.stub("gh", """

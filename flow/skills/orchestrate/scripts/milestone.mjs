@@ -7,7 +7,7 @@ import { assignment, command, createRecord, fingerprint, nonce, plans, readRecor
 import { core, finished, loadTerminal, prStages, reclaim, terminalName } from './herdr.mjs';
 import { resumeDigest } from './invocation.mjs';
 
-const actions = ['refine', 'implement', 'human', 'done', 'resume', 'supervise', ...prStages];
+const actions = ['refine', 'implement', 'human', 'done', 'removed', 'resume', 'supervise', ...prStages];
 const writer = stage => stage === 'implement' || prStages.includes(stage);
 const host = main => requireValid(process.cwd() === main && !process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
 
@@ -212,7 +212,11 @@ function snapshot(main, log) {
       continue;
     }
     const issue = issues.get(row.issue);
-    if (row.stage === 'done') continue;
+    if (row.stage === 'removed' || row.stage === 'done') {
+      if (row.stage === 'removed' ? issue : !issue || issue.state === 'open' && grant.through !== 'review')
+        add(row,'reconcile');
+      continue;
+    }
     if (!issue || issue.state !== 'open') { add(row,'reconcile'); continue; }
     const pr = prs.get(row.issue);
     const matches = matching(trees,row.issue);
@@ -231,8 +235,22 @@ function snapshot(main, log) {
       continue;
     }
     if (prStages.includes(row.stage) && pr !== row.id) { add(row,'reconcile'); continue; }
-    if (row.stage === 'implement' && (issue.sub_issues_summary?.total !== 0 ||
-        !issue.labels.some(l => l.name === 'Refined'))) { held.push(row.issue); continue; }
+    const labels = new Set(issue.labels.map(l => l.name.toLowerCase()));
+    if (!prStages.includes(row.stage)) {
+      const heldLabels = ['input needed','in review','implemented','dispatch-failed','plan-invalid','reconcile-stuck'];
+      if (!row.reuse) heldLabels.push('working','planned');
+      if (heldLabels.some(label => labels.has(label))) {
+        busy.push(row.paths);
+        if (labels.has('working')) writers++;
+        add(row,'reconcile');
+        continue;
+      }
+      if (row.stage === 'implement' && (issue.sub_issues_summary?.total !== 0 ||
+          !(labels.has('refined') || (row.reuse && labels.has('planned'))))) {
+        held.push(row.issue);
+        continue;
+      }
+    }
     candidates.push(row);
   }
   for (const id of live.keys()) {
@@ -275,7 +293,8 @@ export function milestone(main, [op, number, ...args]) {
   if (op === 'end') {
     const state = snapshot(main,log);
     requireValid(!args.length && !state.open && (grant.revoked ||
-      (!state.unclassified.length && [...rows.values()].every(row => row.stage === 'done'))));
+      (!state.unclassified.length && !state.attention.length &&
+       [...rows.values()].every(row => ['done','removed'].includes(row.stage)))));
     if (!grant.revoked) createRecord(stopFile(main,grant.run),{ ended:true });
     append({ op });
     return { ended:true };
@@ -328,7 +347,8 @@ export function milestone(main, [op, number, ...args]) {
   const old = rows.get(a);
   const id = c ?? a;
   const r = assignment(main,id,c ? 'pr' : 'issue');
-  requireValid(!old?.pending && members(grant).has(a) &&
+  const member = members(grant).has(a);
+  requireValid(!old?.pending && (b === 'removed' ? old && !member : member) &&
     ![...rows.values()].some(other => other.issue !== a && other.id === id));
   if (old?.handle) finished(main,assignment(main,old.id,prStages.includes(old.stage) ? 'pr' : 'issue'),old.handle);
   const row = { issue:a, id, stage:b, paths:pathsFromInput(), assignment:r.run };

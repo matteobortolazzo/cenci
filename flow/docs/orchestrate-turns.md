@@ -35,8 +35,7 @@ On turn 1 the synthetic program reported `done`. Core rejected
 without sending any text to Core. The real hook returned the reply on stderr
 with exit 2, the documented wake signal. The automated test drives the hook
 command from `hooks/hooks.json`. Claude Code 2.1.358 also validated the plugin
-manifest. Checking the wake in an authenticated Claude conversation remains
-a separate live-client test.
+manifest. Checking the wake with an authenticated service remains a separate test.
 
 On turn 2 the test reporter requested terminal focus notifications. The
 route attached a same-size viewer using Core's
@@ -46,7 +45,23 @@ The test double implements that client response. The route requires a real
 client to report it independently before the normal guarded release procedure
 can continue. An active viewer can take display control, so use this only
 after verifying the owner has released the tab. A client that stays in
-`done` still occupies its slot.
+`done` still occupies its slot until a verified release.
+
+Run `python3 flow/tests/milestone-client-smoke.py` for the interactive
+client check. With Claude Code 2.1.358 and Herdr Core 0.1.20 the real
+client reported `done`, received the answer through its own Stop hook
+and included the exact reply in its second request. The model was local,
+with no external account or tools. Focus alone left this client in `done`.
+After an explicit worker handoff the release helper verified the prompt,
+submitted the literal `/exit` and observed a finished terminal. The
+test uses a private Core, a fixture status line and a simulated sandbox.
+
+Core preserves its dialog and draft protections for normal sends. Its
+status filter only accepts idle or working. The completed-turn release
+therefore requires exclusive control during the gap between the last check
+and submission. Never release a shared or ambiguous tab. Regular workflow
+input still requires idle. The worker launch disables Claude suggestions
+for that session so they cannot be mistaken for an unsent draft.
 
 ## Reproduce milestone delivery
 

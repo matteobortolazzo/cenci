@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { delegatedPickup, invocationStatus, registerInvocation } from './invocation.mjs';
 import { command, createRecord, fingerprint, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
 
@@ -89,14 +90,14 @@ function snapshot(r, stage, target) {
   const name = terminalName(r);
   requireValid(['refine', 'implement', ...prStages].includes(stage));
   requireValid(target === name || /^t[a-z0-9]+$/.test(target));
-  const { address, state, pid, created_ms: created, name: actual, status, turn = 0, records = {} } =
+  const { address, state, pid, created_ms: created, name: actual, status, status_ms: changed, turn = 0, records = {} } =
     lookup(target);
   requireValid(/^t[a-z0-9]+$/.test(address) && (target === name || address === target) && name === actual);
   requireValid(state === 'live' && Number.isSafeInteger(created) && created > 0);
   const { parent, start } = hostProcess(pid);
   const instance = parent + ':' + hostProcess(parent).start;
   const record = { id: r.id, stage, run: r.run, name, address, pid, created, start, instance };
-  return { record, status, turn, records };
+  return { record, status, changed, turn, records };
 }
 
 export function inspect(r, stage, target) {
@@ -179,7 +180,7 @@ export function channel(main, r, stage, client, handle) {
   const rec = loadTerminal(main, r.id, handle);
   const file = recordPath(main, handle);
   const ready = readRecord(file + '.ready');
-  const { record, status, turn, records } = snapshot(r, stage, rec.address);
+  const { record, status, changed, turn, records } = snapshot(r, stage, rec.address);
   requireValid(handleFor(record) === handle && Number.isSafeInteger(turn) && turn >= 0);
   if (!ready) return null;
   const { fingerprint } = ready;
@@ -189,7 +190,7 @@ export function channel(main, r, stage, client, handle) {
     && registration.agent === client && registration.stage === stage
     && registration.invocation === ready.invocation);
   if (status?.app) requireValid(status.app === client || (client === 'claude' && status.app === 'claude-code'));
-  return { address: rec.address, ready, status, turn, records, attempt: file + '.dispatch' };
+  return { address: rec.address, ready, status, changed, turn, records, attempt: file + '.dispatch' };
 }
 
 export function delivery(main, r, stage, client, handle) {
@@ -207,6 +208,51 @@ export function delivery(main, r, stage, client, handle) {
   if (delegatedPickup(attempt, sent)) return 'picked-up';
   if (turn > sent.turn) return 'turn-advanced';
   return status?.state === 'working' ? 'working' : 'unconfirmed';
+}
+
+// A release is the worker's explicit surrender of an interactive session.
+// Core 0.1.20 only supports an atomic status filter for idle and working.
+// Keep its normal draft and dialog protections. No arbitrary text or keys.
+export async function release(main, r, stage, handle) {
+  const live = channel(main, r, stage, 'claude', handle);
+  requireValid(live && live.turn > 0 && live.address !== process.env.HC_TERMINAL_ID);
+  tabArgs();
+  const file = path.join(plans(main), '.question-' + live.ready.fingerprint);
+  const proof = readRecord(file);
+  requireValid(/^[a-f0-9]{32}$/.test(proof?.release) && proof.launch === live.ready.fingerprint &&
+    Number.isSafeInteger(live.changed) && Math.abs(live.changed - proof.issued) <= 5000 &&
+    proof.run === r.run && proof.stage === stage && /^[a-f0-9]{64}$/.test(proof.session));
+  if (live.ready.delivery === 2)
+    requireValid(['picked-up','rejected'].includes(invocationStatus(main,r,stage,handle,live.ready)));
+  function verify(current) {
+    requireValid(current?.status?.state === 'done' && current.status.app === 'claude-code' &&
+      !current.status.kind && current.turn === live.turn && current.changed === live.changed &&
+      current.ready.fingerprint === proof.launch &&
+      current.records && !Array.isArray(current.records) && typeof current.records === 'object' &&
+      Object.values(current.records).every(item => ['done','idle'].includes(item?.state)) &&
+      proof.expires > Date.now() && JSON.stringify(readRecord(file)) === JSON.stringify(proof));
+  }
+  function blank() {
+    const lines = core('read', live.address).trimEnd().split('\n').map(line => line.trim());
+    const i = lines.findLastIndex(line => line.startsWith('❯'));
+    const marker = lines.lastIndexOf('CENCI-RELEASE', i-1);
+    const footer = lines.slice(i+2).filter(Boolean);
+    const mode = /^(?:\? for shortcuts|⏸ manual mode on|⏵⏵ (?:don't ask|bypass permissions|accept edits|auto mode) on \(shift\+tab to cycle\))(?:$| · )/;
+    requireValid(i > 1 && lines[i] === '❯' && /^─{5,}$/.test(lines[i-1]) && /^─{5,}$/.test(lines[i+1]) &&
+      marker >= 0 && lines.slice(marker+1,i-1).every(line => !line ||
+        /^[✻✶✳✢✽·✼✷✵✹✺✴✸✦✧❋*] .*\bdone\b/.test(line) || line.endsWith('/effort')) &&
+      (!footer.length || (footer.length <= 3 && mode.test(footer.at(-1)) &&
+        footer.every(line => !/^(?:\d+[.)]|[❯›])/.test(line)))));
+  }
+  verify(live);
+  blank();
+  await sleep(500);
+  blank();
+  verify(channel(main,r,stage,'claude',handle));
+  createRecord(recordPath(main, handle) + '.exit', { fingerprint:proof.launch, turn:live.turn,
+    actor:actor(), command:fingerprint('/exit'), assignment:fingerprint(JSON.stringify(r)), release:proof.release });
+  runCore(['send', '--', live.address, '/exit'], true);
+  return 'submitted';
 }
 
 export function send(main, r, stage, client, handle, exit = false, beforeDelegation) {
