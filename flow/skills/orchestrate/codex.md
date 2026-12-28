@@ -38,6 +38,8 @@ Keep **Context budgets** and the foreground loop active through approvals.
 Use **Refinement recovery** on entry and at each milestone, including before
 releasing a refiner. Only the guarded Default-mode host can save drafts.
 Load the assigned worker client's instructions even across clients.
+Use **Ask the coordinator** for a bound Claude worker's text question.
+Run `question` and `answer` even for a completed turn. Leave menus to the user.
 The following examples apply only to Codex workers.
 
 Give the worker the **L stories** rule with every refinement and planning

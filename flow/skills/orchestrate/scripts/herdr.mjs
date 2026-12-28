@@ -6,11 +6,7 @@ import { createHash } from 'node:crypto';
 import { delegatedPickup, invocationStatus, registerInvocation } from './invocation.mjs';
 import { command, createRecord, fingerprint, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
 
-export function core(...args) {
-  return runCore(args);
-}
-
-function runCore(args, literal = false) {
+export function coreEnv(literal = false) {
   const env = { ...process.env };
   // A herdr-core call can start Core, which must not keep this run's repository
   // pin. Same rule as WithoutRepoPin in watch/internal/herdr/terminal.go.
@@ -26,8 +22,16 @@ function runCore(args, literal = false) {
     // this for answers, Claude workflows or general Core calls.
     if (literal) delete env.HC_TERMINAL_ID;
   }
+  return env;
+}
+
+export function core(...args) {
+  return runCore(args);
+}
+
+function runCore(args, literal = false) {
   // The first row's padding identifies the indentation of a wrapped draft.
-  return command('herdr-core', args, undefined, env, { trim: args[0] !== 'read' });
+  return command('herdr-core', args, undefined, coreEnv(literal), { trim: args[0] !== 'read' });
 }
 
 export function actor() {
@@ -71,18 +75,28 @@ function hostProcess(pid) {
   return { parent: Number(match[1]), start: match[3] };
 }
 
+export class CoreLookupError extends Error {}
+
+function lookup(target) {
+  try {
+    return JSON.parse(core('get', target, '--json'));
+  } catch {
+    throw new CoreLookupError();
+  }
+}
+
 function snapshot(r, stage, target) {
   const name = terminalName(r);
   requireValid(['refine', 'implement', ...prStages].includes(stage));
   requireValid(target === name || /^t[a-z0-9]+$/.test(target));
-  const { address, state, pid, created_ms: created, name: actual, status, turn = 0 } =
-    JSON.parse(core('get', target, '--json'));
+  const { address, state, pid, created_ms: created, name: actual, status, turn = 0, records = {} } =
+    lookup(target);
   requireValid(/^t[a-z0-9]+$/.test(address) && (target === name || address === target) && name === actual);
   requireValid(state === 'live' && Number.isSafeInteger(created) && created > 0);
   const { parent, start } = hostProcess(pid);
   const instance = parent + ':' + hostProcess(parent).start;
   const record = { id: r.id, stage, run: r.run, name, address, pid, created, start, instance };
-  return { record, status, turn };
+  return { record, status, turn, records };
 }
 
 export function inspect(r, stage, target) {
@@ -133,7 +147,7 @@ export function channel(main, r, stage, client, handle) {
   const rec = loadTerminal(main, r.id, handle);
   const file = recordPath(main, handle);
   const ready = readRecord(file + '.ready');
-  const { record, status, turn } = snapshot(r, stage, rec.address);
+  const { record, status, turn, records } = snapshot(r, stage, rec.address);
   requireValid(handleFor(record) === handle && Number.isSafeInteger(turn) && turn >= 0);
   if (!ready) return null;
   const { fingerprint } = ready;
@@ -143,7 +157,7 @@ export function channel(main, r, stage, client, handle) {
     && registration.agent === client && registration.stage === stage
     && registration.invocation === ready.invocation);
   if (status?.app) requireValid(status.app === client || (client === 'claude' && status.app === 'claude-code'));
-  return { address: rec.address, ready, status, turn, attempt: file + '.dispatch' };
+  return { address: rec.address, ready, status, turn, records, attempt: file + '.dispatch' };
 }
 
 export function delivery(main, r, stage, client, handle) {
