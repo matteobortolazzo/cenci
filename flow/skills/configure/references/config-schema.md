@@ -254,8 +254,9 @@ Three independent optional leaves share that local `refinement` object.
   resolve to off with a notice. Question 17 controls grants for eligible tickets,
   independently of both planning and refinement question modes. This is separate
   from the top-level `automerge` risk policy and the host's `automerge.enabled` flag.
-- `refinement.contextBudget` sets the token ceiling for each orchestrated
-  refinement worker. Use a positive JSON integer up to `9007199254740991`.
+- `refinement.contextBudget` affects only the optional `route.mjs budget refine`
+  estimate. Coordinated refinement never requires this calculation.
+  Use a positive JSON integer up to `9007199254740991`.
   The default is `400000`. The installed `orchestrate/scripts/route.mjs` reads
   the main checkout's `.cenci/config.json` even from a linked worktree. A
   missing file, block or key, a non-object block, an unreadable, linked,
@@ -274,7 +275,7 @@ For example, add this setting alongside the existing refinement controls.
 }
 ```
 
-The [handoff threshold](../../orchestrate/references/coordinate.md#context-budgets)
+The estimator's suggested handoff threshold
 is `Math.min(configuredBudget, contextWindow) * 0.8`. This example gives
 160,000 tokens on a 315,000-token window. Other phases keep their half-window
 limits. The setting does not affect sizing, questions or approval.

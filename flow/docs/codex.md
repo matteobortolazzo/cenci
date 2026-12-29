@@ -161,8 +161,8 @@ in the verified fresh Codex worker. Only that apply can publish the approved
 refinement. The coordinator verifies the saved issue before handing planning
 to Claude. Source implementation keeps its own approval gates.
 
-An orchestrated refiner budgets for the final proposal and same-session
-`persist` together. See [context budgets and recovery](../skills/orchestrate/references/coordinate.md#context-budgets).
+Refinement and same-session `persist` need no token counters or model window.
+On a native low-context warning use [refinement recovery](../skills/orchestrate/references/coordinate.md#refinement-recovery).
 Plan mode can read and return a draft. Only the host coordinator saves that
 draft. A delegated Default-mode worker stages a private copy and sends its
 digest for the host to verify and save. On interruption, repeat the original

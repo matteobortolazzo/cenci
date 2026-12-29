@@ -162,6 +162,18 @@ function matching(trees, issue) {
     || (s.startsWith('worktree ') && s.includes('/.worktrees/' + issue + '-'))));
 }
 
+// A plan may be authorized before Phase 2 ever ran. Pin the absence of a
+// checkout too, so a newly arrived writer cannot turn this into an attach.
+function beforeFirstCheckout(main, issue, digest) {
+  const check = JSON.parse(command('cenci', ['pipeline','plan-check',issue,'--require-authorized'], main));
+  const p = check.pipeline;
+  requireValid(['resume','stale'].includes(check.decision) && check.plan?.ticketId === Number(issue)
+    && check.plan.authorizedSha256 === digest && Array.isArray(check.artifacts) && check.artifacts.length === 1
+    && Array.isArray(check.errors) && !check.errors.length
+    && ['waiting_for_plan_approval','plan_approved'].includes(p?.stage) && p.worktreeRegistered === false
+    && p.worktreePath === undefined && p.branch === undefined && p.prUrl === undefined);
+}
+
 function snapshot(main, log) {
   const { grant, rows } = log;
   const issues = members(grant);
@@ -248,8 +260,9 @@ function snapshot(main, log) {
     const labels = new Set(issue.labels.map(l => l.name.toLowerCase()));
     if (!prStages.includes(row.stage)) {
       const heldLabels = ['input needed','in review','implemented','dispatch-failed','plan-invalid','reconcile-stuck'];
-      if (!row.reuse) heldLabels.push('working','planned');
-      if (heldLabels.some(label => labels.has(label))) {
+      if (!row.reuse) heldLabels.push('planned');
+      if (!row.reuse || row.reuse.first) heldLabels.push('working');
+      if (heldLabels.some(label => labels.has(label)) || (row.reuse?.first && !labels.has('planned'))) {
         busy.push(row.paths);
         if (labels.has('working')) writers++;
         add(row,'reconcile');
@@ -361,6 +374,12 @@ export function milestone(main, [op, number, ...args]) {
     const row = rows.get(a);
     requireValid(row?.stage === 'implement' && !row.pending && !row.handle && /^[a-f0-9]{64}$/.test(b));
     const trees = matching(checkouts(main),a);
+    if (!trees.length) {
+      requireValid(assignment(main,a).implementer === 'claude');
+      beforeFirstCheckout(main,a,b);
+      append({ op, issue:a, reuse:{ tree:fingerprint(JSON.stringify(trees)), plan:b, first:true } });
+      return { pinned:true };
+    }
     requireValid(trees.length === 1 && trees[0].length === 3);
     const [where,head,branch] = trees[0];
     const dir = where.slice('worktree '.length);
@@ -390,10 +409,11 @@ export function admit(main, r, stage, invocation, argv) {
   if (!log.grant) return handle => handle;
   host(main);
   requireValid(!log.grant.revoked && log.grant.repo === r.repo);
+  const reuse = log.rows.get(r.id)?.reuse;
+  if (stage === 'implement' && reuse?.first) beforeFirstCheckout(main,r.id,reuse.plan);
   const next = snapshot(main,log).launch;
   requireValid(next?.id === r.id && next.stage === stage && log.rows.get(next.issue).assignment === r.run);
-  const { reuse } = log.rows.get(next.issue);
-  if (reuse) requireValid(resumeDigest(main,r,invocation) === reuse.plan);
+  if (stage === 'implement' && reuse) requireValid(resumeDigest(main,r,invocation) === reuse.plan);
   const reservation = nonce();
   argv.push('--reservation=' + reservation);
   log.append({ op:'reserve', issue:next.issue, reservation, command:fingerprint(JSON.stringify(argv)) });

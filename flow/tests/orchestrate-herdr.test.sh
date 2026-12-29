@@ -70,6 +70,11 @@ case "$1" in
   connect)
     exec python3 "$HOME/viewer.py" ;;
   send)
+    if [ "$#" = 4 ] && [ "$2" = -- ] && [ "$3" = t1 ] && [ -f view ] &&
+       [ "${CLIENT:-}" = codex ]; then
+      printf '%s' "$4" > sent
+      exit
+    fi
     if [ "$#" = 4 ] && [ "$2" = -- ] && [ "$3" = t1 ] && [ "$4" = /exit ] && [ -f release ]; then
       printf '%s' "$4" >> sent
       exit
@@ -1259,6 +1264,71 @@ Path('detached').touch()
         self.assertEqual(self.cli(*focus), "idle")
         self.assertTrue((self.root / "detached").exists())
         self.assertFalse((self.root / "sent").exists())
+
+    def test_completed_codex_turn_requires_an_explicit_single_use_handoff(self):
+        self.start_refinement()
+        self.policy(False)
+        self.delegate()
+        handoff = ("yield-refine", self.issue, self.handle)
+        self.worker_cli(*handoff, "reply", ok=False)
+        self.worker_cli("pickup", self.issue, "refine", self.handle)
+        self.cli(*handoff, "reply", ok=False)
+        self.worker_cli(*handoff, "approve", ok=False)
+        marker = self.worker_cli(*handoff, "reply")
+        self.assertRegex(marker, r"^CENCI-REPLY [0-9a-f]{32}$")
+        reply = ("reply-refine", self.issue, self.handle, marker.split()[1])
+        self.save(turn=1, status=dict(app="codex", state="done"), status_ms=int(time.time()*1000))
+        prompt = "› Ask Codex to do anything"
+        screen = self.root / "view"
+        text = f"• Ready.\n  {marker}\n\n  Worked for 1s • 8:00 AM\n\n{prompt}"
+        footer = "\n\n  Model high · /workspace · Context 18% used\n  ← for agents · ? for shortcuts"
+        (self.root / "sent").unlink()
+        for bad in [prompt, text+" else", text+"\n  draft", text+"\n\n1. Yes", text+footer+"\n› draft",
+                    text.replace(marker,marker+"\nAnother message")]:
+            screen.write_text(bad)
+            self.cli(*reply, data="Continue", ok=False)
+        with patch.dict(self.env, PLUGIN_ROOT=str(route.parents[3])):
+            hook = json.loads(self.invoke("sh", route.parents[3] / "codex/hook-output.sh", "stop"))["systemMessage"]
+        actual = text.replace("  Worked for 1s • 8:00 AM", "↳ Hook · " + hook)
+        screen.write_text(actual + footer)
+        for bad in ["", "/exit", "$cenci:refine apply 42", "one\ntwo"]:
+            self.cli(*reply, data=bad, ok=False)
+        self.cli("release-refine", *reply[1:], ok=False)
+        self.cli("send",self.issue,self.handle,data="Continue",ok=False)
+        done = dict(turn=1, status=dict(app="codex", state="done"), status_ms=int(time.time()*1000))
+        for conflict in [dict(status_ms=1), dict(turn=0), dict(records={"task": {"state":"working"}}),
+                         dict(status=dict(app="codex", state="done", kind="permission")),
+                         dict(status=dict(app="codex", state="working")), dict(created_ms=1)]:
+            self.save(**dict(done, **conflict))
+            self.cli(*reply, data="Continue", ok=False)
+        self.save(**done)
+        (self.root / "next-terminal").write_text(json.dumps({**self.live, **done, "turn":2}))
+        self.cli(*reply, data="Continue", ok=False)
+        self.save(**done)
+        self.assertFalse((self.root / "sent").exists())
+        self.assertEqual(self.cli(*reply, data="Continue"), "submitted")
+        self.cli(*reply, data="Replay", ok=False)
+        self.assertEqual((self.root / "sent").read_text(), "Continue")
+        marker = self.worker_cli(*handoff, "release")
+        screen.write_text("• " + marker + "\n↳ Hook · " + hook.replace("Shared guidance", "\n  Shared guidance")
+                          + "\n\n" + prompt + footer)
+        release = ("release-refine", self.issue, self.handle, marker.split()[1])
+        self.save(turn=2, status=dict(app="codex", state="done"), status_ms=int(time.time()*1000))
+        self.assertEqual(self.cli(*release), "submitted")
+        self.cli(*release, ok=False)
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_revocation_cancels_an_outstanding_codex_reply(self):
+        self.start_refinement()
+        self.policy(False)
+        self.delegate()
+        self.worker_cli("pickup", self.issue, "refine", self.handle)
+        marker = self.worker_cli("yield-refine", self.issue, self.handle, "reply")
+        (self.root / "view").write_text("• " + marker + "\n\n› Ask Codex to do anything")
+        self.save(turn=1, status=dict(app="codex", state="done"), status_ms=int(time.time()*1000))
+        self.cli("revoke-refine", self.issue, self.handle)
+        self.cli("reply-refine", self.issue, self.handle, marker.split()[1], data="Continue", ok=False)
+        self.assertNotEqual((self.root / "sent").read_text(), "Continue")
 
     def claude_implementation(self):
         run = json.loads(self.cli("bind", "43", "implement"))["run"]

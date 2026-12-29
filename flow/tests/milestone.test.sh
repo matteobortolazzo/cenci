@@ -244,6 +244,60 @@ else: sys.exit(8)
         self.assertIsNone(self.ms('next')['launch'])
         self.assertEqual(self.tabs(),[])
 
+    def test_authorized_plan_before_first_worktree(self):
+        self.ms('start','pull')
+        self.prepare(1,['src'])
+        labels=self.issues[0]['labels']
+        labels.append(dict(name='Planned'))
+        self.write('issues',self.issues)
+        self.assertIsNone(self.ms('next')['launch'])
+        self.stub('cenci', """
+assert sys.argv[1:]==['pipeline','plan-check','1','--require-authorized']
+print(Path('check').read_text())
+""")
+        pin='a'*64
+        pipeline=dict(stage='waiting_for_plan_approval',worktreeRegistered=False)
+        result=dict(decision='resume',plan=dict(ticketId=1,authorizedSha256=pin),pipeline=pipeline,
+                    artifacts=['.plans/1-story.md'],errors=[])
+        for bad in [dict(decision='none'), dict(artifacts=[]), dict(pipeline=dict(pipeline,branch='feature/1-other')),
+                    dict(pipeline=dict(pipeline,worktreeRegistered=True)), dict(errors=['held'])]:
+            self.write('check',dict(result,**bad))
+            self.ms('reuse',1,pin,ok=False)
+        self.write('check',result)
+        self.ms('reuse',1,pin)
+        self.assertEqual(self.ms('next')['launch']['id'],'1')
+        for label in ('Working','Input Needed'):
+            labels.append(dict(name=label))
+            self.write('issues',self.issues)
+            self.assertIsNone(self.ms('next')['launch'])
+            labels.pop()
+        self.write('issues',self.issues)
+        def launch(value,ok=False):
+            self.call('invoke',1,'implement','standard',data='/cenci:implement 1 --orchestrated='+value,ok=ok)
+        launch('new')
+        launch('b'*64)
+        self.write('check',dict(result,plan=dict(ticketId=1,authorizedSha256='b'*64)))
+        launch(pin)
+        self.assertEqual(self.tabs(),[])
+        self.write('check',result)
+        launch(pin,ok=True)
+        self.assertEqual(len(self.tabs()),1)
+        self.assertFalse((self.root/'.worktrees').exists())
+
+    def test_first_checkout_appearing_after_pin_blocks_launch(self):
+        self.ms('start','pull')
+        self.prepare(1,['src'])
+        self.issues[0]['labels'].append(dict(name='Planned'))
+        self.write('issues',self.issues)
+        self.stub('cenci', """print(json.dumps(dict(decision='stale',plan=dict(ticketId=1,authorizedSha256='a'*64),
+            pipeline=dict(stage='plan_approved',worktreeRegistered=False),artifacts=['p'],errors=[])))""")
+        self.ms('reuse',1,'a'*64)
+        self.git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','base')
+        self.git('worktree','add','-qb','feature/1-existing','.worktrees/1-existing')
+        self.assertIsNone(self.ms('next')['launch'])
+        self.call('invoke',1,'implement','standard',data='/cenci:implement 1 --orchestrated='+'a'*64,ok=False)
+        self.assertEqual(self.tabs(),[])
+
     def test_review_only_does_not_authorize_merge(self):
         self.ms('start','review')
         self.prepare(1,['src'])

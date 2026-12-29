@@ -44,6 +44,12 @@ class Approval(unittest.TestCase):
         positions = [procedure.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("Never implement source", procedure)
+        self.assertIn("yield-refine <id> <handle> reply", procedure)
+        completed = prose("orchestrate/references/coordinate.md", "Completed Codex turns")
+        for action in ("reply", "release"):
+            self.assertIn("CENCI-" + action.upper() + " <token>", procedure)
+            self.assertIn(action + "-refine <id> <handle> <token>", completed)
+        self.assertIn("human-only stops", completed)
 
     def test_coordinator_never_sends_plain_attended_implement(self):
         claude = prose("orchestrate/SKILL.md")
@@ -81,16 +87,23 @@ class Approval(unittest.TestCase):
         self.assertIn("Only a human issues the fresh `apply`", codex)
         self.assertNotIn("--orchestrated=", codex)
 
-    def test_recovery_never_promotes_a_draft_or_spends_reserve_on_investigation(self):
+    def test_refinement_needs_no_context_meter_and_recovery_never_promotes_a_draft(self):
         runtime = prose("codex-runtime/SKILL.md", "Persist step")
-        self.assertLess(runtime.index("Approval check, before anything else"), runtime.index("finish-only"))
+        self.assertLess(runtime.index("Approval check, before anything else"), runtime.index("native low-context"))
+        self.assertNotIn("budget refine", runtime)
+        self.assertNotIn("unknown capacity", runtime)
         self.assertIn("never establishes approval", runtime)
         self.assertIn("Guard canary preflight", runtime)
+        guide = prose("orchestrate/references/coordinate.md", "Context budgets")
+        self.assertIn("Missing telemetry never blocks work", guide)
+        self.assertNotIn("budget refine", guide)
+        self.assertIn("native low-context", guide)
         for client in ("SKILL.md", "codex.md"):
             with self.subTest(client=client):
                 entry = prose("refine/" + client).split("**Sizing recovery entry.**")[0]
-                for step in ("resume-refine", "pack-refine", "budget refine <used> <window> <next> <finish>",
-                             "finish-only", "Refinement recovery"):
+                self.assertNotIn("budget refine", entry)
+                for step in ("resume-refine", "pack-refine", "no numeric context check",
+                             "native low-context", "Refinement recovery"):
                     self.assertIn(step, entry)
         recovery = prose("orchestrate/references/coordinate.md", "Refinement recovery")
         for gate in ("Plan mode", "coordinator", "save-refine", "same-session",

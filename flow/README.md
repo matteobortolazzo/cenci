@@ -100,7 +100,9 @@ It recovers interrupted starts without replaying an uncertain command.
 It answers routine questions itself, records the decision and continues. A
 Claude worker bound to the coordinator asks its questions as text in its tab so
 the coordinator can reply through a Claude Code Stop hook, even after Core
-reports `done`. No tab focus is needed. A choice only you may make still opens a menu in that tab. At a
+reports `done`. A delegated Codex refiner can request a single routine reply
+or release its completed tab. Neither requires you to focus the tab.
+A choice only you may make still opens a menu in that tab. At a
 human-only gate it gives a recommendation and the exact action you must take.
 See [Core turn checks](docs/orchestrate-turns.md) for client requirements,
 the opt-in smoke test and what it verifies.
@@ -163,30 +165,13 @@ verifies the saved refinement, it can open Claude for implementation planning.
 No refinement approval authorizes source changes. Missing handoff metadata
 or lost approval context requires a fresh proposal.
 
-Orchestrated refinement defaults to a **400,000-token ceiling** per worker.
-To change it, set `refinement.contextBudget` in `.cenci/config.json`, keeping
-any other refinement settings. For example, to cap a worker at 200,000 tokens use
+Orchestrated refinement works without token counters or a known model
+window. Workers use bounded reads and preserve verified work on a native
+low-context warning. The optional `refinement.contextBudget` setting applies
+only to the [standalone estimate](skills/configure/references/config-schema.md).
+Other phases retain their [lane limits](skills/orchestrate/references/coordinate.md#context-budgets).
 
-```json
-{ "refinement": { "contextBudget": 200000 } }
-```
-
-Configure preserves this hand-edited [setting](skills/configure/references/config-schema.md).
-An absent or invalid value uses the default. Use a positive safe integer.
-The [phase budgets](skills/orchestrate/references/coordinate.md#context-budgets)
-reserve 20% of the smaller of the ceiling and the actual model window.
-Other phases still use at most half the window before reserving 20%.
-
-| Model window | Refinement ceiling | Stop starting new work at |
-|---:|---:|---:|
-| 315,000 | default | 252,000 |
-| 1,000,000 | default | 320,000 |
-| 315,000 | 200,000 | 160,000 |
-| 100,000 | default | 80,000 |
-
-Workers estimate the next operation and the cost of finishing before they
-start. A ready proposal can use the reserve for final checks and persistence
-if it fits. The [coordinator saves drafts](skills/orchestrate/references/coordinate.md#refinement-recovery)
+The [coordinator saves drafts](skills/orchestrate/references/coordinate.md#refinement-recovery)
 locally under `.plans/` as work progresses. Repeat the same orchestration
 request after an interruption. A fresh worker verifies the last saved draft,
 reuses current answers and evidence, and picks up unfinished work. Changes

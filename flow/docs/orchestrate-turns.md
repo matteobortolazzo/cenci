@@ -63,6 +63,17 @@ and submission. Never release a shared or ambiguous tab. Regular workflow
 input still requires idle. The worker launch disables Claude suggestions
 for that session so they cannot be mistaken for an unsent draft.
 
+## Completed Codex turns
+
+Codex 0.180.0 stayed in `done` after focus on Core 0.1.20. Run
+`python3 flow/tests/codex-focus-smoke.py` to exercise the delegated refiner's
+[explicit reply and release](../skills/orchestrate/references/coordinate.md#completed-codex-turns).
+The test uses the real interactive client and a private Core with a loopback
+model. A fixture simulates GitHub and the worker's pickup and handoff calls.
+It checks that one routine reply starts a second turn and that release
+finishes the terminal without manual focus. Core still protects drafts and
+dialogs. Only use this procedure with exclusive control of the terminal.
+
 ## Reproduce milestone delivery
 
 Run `bash flow/tests/milestone-delivery.test.sh` from the repository root.

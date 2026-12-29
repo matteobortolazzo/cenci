@@ -55,6 +55,14 @@ reservations and product scope. New spending, production access, missing
 credentials or permissions, physical device operations and destructive
 actions outside delegated authority stay with the human.
 
+Choose isolated test parameters yourself when they incur no spend and
+leave production defaults and scope unchanged. Before repeating a product
+question, verify the original decision and its scope against the live
+request or authoritative project record. A worker's attribution alone
+cannot establish consent. Never clear an `Input Needed` hold on that basis.
+If a human action is still required, state the exact choice, recommendation
+and consequence for each issue. Keep independent work moving.
+
 ## Find the next action
 
 1. For an explicitly delegated milestone, resolve the exact repository and
@@ -141,10 +149,17 @@ Status-only requests never start a grant.
    of a failed exit with the exact reserved command permits this recovery.
    Without a receipt or matching exit, keep the reservation.
    Preserve existing authority limits. Never replay on uncertainty.
-   For an authorized Claude resume with a retained worktree and no active
-   writer, verify the checkout, plan and scope, set `implement`, then use
-   `milestone reuse 28 42 <authorizedSha256>`. Invoke the matching pinned
-   command and reuse only that checkout. Never start a second worktree.
+   For an authorized Claude resume with no active writer, verify the plan
+   and scope under **Claude implementation**, set `implement`, then use
+   `milestone reuse 28 42 <authorizedSha256>` even before the first checkout.
+   Keep `Planned`. Require `pinned:true`, recheck `next` and invoke the matching
+   `--orchestrated=<sha256>` command only when selected. With a retained
+   checkout verify it and reuse only that checkout. With no checkout the
+   helper rechecks authorization, absent pipeline paths and Git registration
+   at admission. Launch in the normal repo. Let the sandbox worker create
+   and verify its linked worktree through Phase 2's `cenci pipeline worktree`
+   step. No shared absolute path or host-created checkout is required.
+   Stop on a mismatch. Never remove a label to launch or start a second writer.
 5. Prioritize a verified resume, PR repair, then implementation over
    additional refinement. Revisit `held` rows as blockers close. Verify
    publication and split links before assigning children. Never implement
@@ -442,7 +457,8 @@ send records the delegation for that launch. On uncertainty reconcile in
 place. Never replay, change modes or send persist or apply.
 
 Answer routine questions in the worker tab and acknowledge each staged
-packet under **Refinement recovery**. Keep human-only decisions with the
+packet under **Refinement recovery**. Use **Completed Codex turns** below
+for replies and release. Keep human-only decisions with the
 user. The worker verifies and applies the settled proposal in that session.
 Use **Advance and verify** only after the completed checkpoint and live
 issue agree. This delegates no source changes or merge authority.
@@ -493,8 +509,8 @@ receipt, a failed launcher or an exited process alone never authorizes replay.
 Follow an accepted worker in place. Preserve uncertainty even at a budget limit.
 
 **Literal control input.** Core 0.1.20 has no literal command switch.
-Only `route.mjs send` for an allowlisted Codex command and `route.mjs exit`
-for literal `/exit` can omit Core's text wrapper, after checking the caller
+Only `route.mjs send` for an allowlisted Codex command and `exit`, `release`
+or `release-refine` for literal `/exit` can omit Core's text wrapper, after checking the caller
 and recording its address, assignment, worker fingerprint, turn and command
 digest in the worker-visible `.dispatch` or `.exit` record. A coordinator
 outside Core records a null terminal. This is coordinator input and never
@@ -538,6 +554,30 @@ Require `route.mjs finished <id> <handle>` to report `finished` before
 reusing the name. On ambiguity reconcile the original terminal and live
 processes, never force exit or replay input. Keep a single writer per
 target. A new stage uses a fresh verified handle.
+
+### Completed Codex turns
+
+Only a delegated Default-mode refiner that verified pickup can invite a
+reply or release. Check for its final marker on every completed turn,
+including a staged packet. Use this route before generic focus or idle
+input. Never ask the user to focus tabs to change status.
+
+* For `CENCI-REPLY <token>`, check the full routine question or verify the
+  staged digest first. Supply one plain answer or acknowledgement on stdin
+  to `route.mjs reply-refine <id> <handle> <token>`. All human-only stops
+  under **Answer the live question** still win. Never send workflow commands.
+* For `CENCI-RELEASE <token>`, independently verify completion and all the
+  release conditions above. Run `route.mjs release-refine <id> <handle> <token>`
+  for the literal `/exit` only. Require `finished` before reusing the slot.
+
+Use the exact 32-character lowercase hex token only with its original
+worker. Require exclusive control, the same live `done` turn and an empty
+composer. The helper recognizes the Codex placeholder, verifies the worker
+receipt, grant and stable screen twice, then reserves a single ordinary
+Core send. Core has no atomic done filter. Never use this with an operator,
+draft, dialog or competing work. Require `submitted` and verify consumption.
+On failure or ambiguity preserve the session and reconcile. Never replay
+input, force delivery or use a marker from a ticket or earlier turn.
 
 ### Sandbox access
 
@@ -590,6 +630,7 @@ credentials.
   Respond in the worker's supported input channel, identifying the choice,
   reason and remaining constraints. For example, “Use the existing project
   gate. The change touches only flow. Keep the public CLI unchanged.”
+  For a delegated refiner's marked reply follow **Completed Codex turns**.
   For a numbered Claude question use the reply procedure below first.
   For other authorized text replies pass one sanitized line on stdin to `route.mjs send <id> <handle>` at
   a verified idle text prompt. It rechecks identity and uses
@@ -694,65 +735,32 @@ Re-read changed sources and exact approval text at their gates. Never
 substitute a summary where the gate needs the original. Avoid transcript
 replay, whole logs and repeated repository inventories.
 
-| Phase | Token ceiling per worker |
-|---|---:|
-| refine | 400,000 by default, configurable via `refinement.contextBudget` |
-| plan | 32,000 |
-| implement | 48,000 |
-| review | 24,000 |
-| repair | 16,000 |
+Missing telemetry never blocks work. Never guess a model window, inspect
+private transcripts for counters or ask the user to supply a token count.
+Respect explicit user limits. On a native low-context warning stop new
+work. Never omit a safety gate to fit.
 
-Count occupied context once, including inputs, outputs and tool results.
-Repeated cached input in cumulative API usage does not consume additional
-context. Use the actual worker's window, including any model-specific cap,
-and conservative upper estimates for costs when counters are absent. Tighter
-user or native limits always win. On unknown capacity, a native Context low
-signal or a failed check, stop before new work. Never omit a safety gate to fit.
+**Refinement** has no numeric context gate. This applies to both clients,
+including independent sizing inventory, delegated recovery, review,
+same-session persistence and publication. Keep the last verified packet
+and the current session on a real limit. Follow **Refinement recovery**
+before releasing the worker. Include digest, assignment, gate and next
+action in a compact handoff. Never truncate the packet or proposal.
 
-**Plan, implement, review and repair** keep the smaller of the phase ceiling
-and half the advertised window. Before each batch, include projected cost in
-`<used>` and run
-`node "<installed-helper>/route.mjs" budget <phase> <used> <window>`.
-At 80% (`handoff`), stop that lane before more reads or edits.
-Reserve the rest for required safety checks and a scoped
-handoff of at most 400 tokens. Include assignment, run, repo, target,
-phase, gate, branch/head, owned files, verified evidence, failed checks,
-pending decision and next bounded action. Never omit a safety stop to fit.
-Use the native block and split signal on low context. Resume only a smaller
-authorized scope, never extend the same lane. Keep independent rows moving.
-
-**Refinement** uses `Math.min(configuredBudget, contextWindow) * 0.8`.
-Read the [optional positive integer](../../configure/references/config-schema.md)
-from the main checkout's `.cenci/config.json`. Absent or malformed values
-use 400,000. The basic `budget refine <used> <window>` returns `handoff`
-at or above that threshold. Use the following forms for actual work, with
-current occupancy in `<used>` and additional costs counted separately.
-
-1. Before gathering context, restoring a large draft, a broad read, an
-   inventory or specialist delegation, a question round, a revision or a
-   write batch, run `route.mjs budget refine <used> <window> <next> <finish>`
-   with Node. Estimate the whole next operation including its results and
-   packet transfer. Reserve a positive `<finish>` for the full proposal,
-   pending choices, review turn, exact comparison, guard preflight, artifact
-   write, digest, checkpoint and verified handoff, with margin. For Claude
-   and delegated Default-mode Codex refinement
-   include the remaining confirmation, writes and read-back. Recalculate
-   after every batch. Proceed only on `continue`. A projected threshold hit
-   or insufficient room to finish below the absolute limit gives `handoff`.
-2. On `handoff` stop investigation. If the proposal is settled, or for an
-   already approved same-session persist, check `route.mjs budget refine <used> <window> finish <finish>`
-   **instead of** the ordinary batch check. Use this check before presenting
-   the final proposal and again before persistence. Only `finish-only` allows
-   the reserved capacity for those exact remaining steps. It requires the
-   total to stay strictly below both ceiling and window. It grants no
-   permission to investigate, approve, change scope or skip checks. Never
-   start a fresh apply from the reserve. A fresh apply budgets its own work.
-   For delegated Default-mode refinement, include all remaining checks,
-   writes and verification in `finish` before starting the write phase.
-3. If finishing cannot fit, preserve the current session and last verified
-   packet. Use **Refinement recovery** before releasing the worker. Put the
-   digest, assignment, gate and next action in the compact handoff. The
-   400-token summary limit never truncates the separate packet or proposal.
+**Plan, implement, review and repair** keep their respective ceilings of
+32,000, 48,000, 24,000 and 16,000 tokens. Use at most half the actual worker
+window when known. Count occupied context once including tools and projected
+batch cost. Exclude repeated cached input in cumulative usage. With reliable
+figures run `node "<installed-helper>/route.mjs" budget <phase> <used> <window>`.
+Otherwise use small batches and conservative estimates against the phase
+ceiling and any known tighter bound. At 80% (`handoff`), a failed check or a
+native low-context warning, stop that lane before more reads or edits.
+Reserve the rest for required safety checks and a scoped handoff of at most
+400 tokens. Include assignment, run, repo, target, phase, gate, branch/head,
+owned files, verified evidence, failed checks, pending decision and next
+bounded action. Use the native block and split signal on low context.
+Resume only a smaller authorized scope, never extend the same lane.
+Keep independent rows moving.
 
 ## Refinement recovery
 
@@ -784,7 +792,7 @@ execute it and never infer approval from a draft, summary or attachment.
    | `draft` | Verify the sources below. Resume only unfinished or invalidated work using the returned `basis` and `digest`. |
    | `stale` or error | Stop automatic reuse. Reconcile changed sources, identity, checkpoints and writers before continuing. Preserve prior records. Never treat an error as absence. |
 
-   For `draft`, budget for the reported `bytes` plus overhead before reading
+   For `draft`, use the reported `bytes` to choose a bounded read with
    `route.mjs resume-refine <id> <client> <digest> [<section>]`. Omit the
    section for all notes or request one named field at a time. Every read
    rechecks the digest and source freshness. Stop if the result changes.

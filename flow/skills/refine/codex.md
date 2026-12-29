@@ -26,6 +26,10 @@ those commands. Keep all other refinement gates. Never change mode yourself.
    evidence on each turn. The grant cannot waive a human-only decision.
    Use `route.mjs resume-delegated <id> <handle>` to inspect existing work
    before starting anything new.
+   The installed refinement helpers maintain ignored coordination records
+   under the shared repo's `.plans/` and `.cenci/checkpoints/`. Use them in
+   place after the canary, including for adoption. These records require
+   no implementation worktree. Respect any actual guard denial.
    * For `empty` or `draft`, use step 2. Reuse verified answers, inventory
      and the exact prior candidate. Do not repeat completed investigation.
    * For `stale`, follow **Refinement recovery** to compare pinned evidence,
@@ -67,9 +71,8 @@ those commands. Keep all other refinement gates. Never change mode yourself.
    coordinator and wait for its live reply. Keep human-only choices, safety
    questions and unresolved tradeoffs with the user. Never infer answers
    from the launch or treat the draft as permission.
-3. After resolving all questions and checks, budget for all remaining
-   writes and read-back. Use the runtime's refinement artifact and checkpoint
-   paths. With no existing artifact or checkpoint, write the exact header,
+3. After resolving all questions and checks, use the runtime's refinement
+   artifact and checkpoint paths. With no existing artifact or checkpoint, write the exact header,
    `## Target`, `## Approved Plan` (the complete settled proposal) and
    `## Choices` (including sizing and delegated answers). Never overwrite
    earlier work. Use `node "${PLUGIN_ROOT}/codex/checkpoint.mjs"` for
@@ -92,6 +95,16 @@ those commands. Keep all other refinement gates. Never change mode yourself.
    replay completed work or start a competing writer. On lost authority,
    missing context or any failed check stop for reconciliation.
 
+**Completed Codex turns.** After verified pickup and the worker's own
+canary, before ending a turn for a routine coordinator answer or staged
+packet acknowledgement, run `route.mjs yield-refine <id> <handle> reply`.
+After verified completion with no pending work or questions use
+`route.mjs yield-refine <id> <handle> release` instead. Print its exact
+`CENCI-REPLY <token>` or `CENCI-RELEASE <token>` alone on the last line.
+Never yield for a human decision, failed gate, takeover or uncertain state.
+On helper failure stop without a marker. A reply is context only. Resume
+at step 1 with all authority and verification checks intact.
+
 ## Attended entry and shared refinement checks
 
 **Worker boundary.** After the shared entry checks for planning, persist or
@@ -104,12 +117,11 @@ from refinement. After verified refinement apply, report the saved issue
 and return control to the coordinator for the assigned next stage.
 
 **Coordinated budget and recovery.** Follow **Context budgets** and
-**Refinement recovery** in `orchestrate/references/coordinate.md`. Before
-each expensive operation, including delegation, review and write batches, run
-`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> <next> <finish>`.
-On `handoff` stop new work. For a settled final proposal and its same-session
-persist use `budget refine <used> <window> finish <finish>` instead. Require
-`finish-only` and room for all remaining gates. Follow the runtime's approval
+**Refinement recovery** in `orchestrate/references/coordinate.md`. Refinement
+requires no numeric context check. Continue through independent inventory,
+review and writes when telemetry is absent. On a native low-context warning
+stop new work and preserve the session and last verified packet. Keep all
+approval and verification gates. Follow the runtime's approval
 check before any persist tool call. A fresh human-issued apply still starts
 with runtime and checkpoint verification and never reads a draft as its plan.
 
