@@ -198,6 +198,11 @@ Before finalizing the plan, explicitly identify:
 
 ## Plan Output
 
+Under `## Implementation Plan`, emit exactly one `### Open Questions` heading
+with one bare JSON array on the next line. Use `[]` when nothing remains
+unresolved, or put each unresolved item in a nonblank single-line string.
+The caller renders this array as Markdown when assembling the plan.
+
     ### Blocked Dependencies
     (Only emitted when the forwarded `blockers:` input names an OPEN entry — omit this section entirely otherwise.)
     <ref> — OPEN
@@ -398,7 +403,7 @@ Before finalizing the plan, explicitly identify:
     Required when the plan fixes a defect's root cause: list every sibling caller or shared path checked and the result for each. Omit this line when the plan does not fix a defect's root cause.
 
     ### Open Questions
-    - <anything unresolved — needs human input before implementation>
+    []
 
     ## Architectural Context
 
