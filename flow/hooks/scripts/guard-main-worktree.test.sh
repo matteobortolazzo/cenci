@@ -629,6 +629,39 @@ JSON=$(jq -n --arg cmd "cmd 2>/dev/null" '{tool_input:{command:$cmd}}')
 run_guard "${BASH_REPO}" "${JSON}"
 assert_exit "bash 2>/dev/null allowed" 0
 
+echo "case: a literal build loop redirects each subshell to its own absolute log"
+BUILD_LOOP='cd /private/tmp/build-example/build && ./ui.sh config coach --prod --lang it --no-ota && ./ui.sh config client --prod --lang it --no-ota && cd src/ui/apps && for app in coach client; do (npm run build-$app && cd projects/app-$app && npx cap sync android && cd android && ./gradlew :app:assembleDebug) > /private/tmp/build-example/$app.log 2>&1; result=$?; echo "$app status $result"; tail -16 /private/tmp/build-example/$app.log; done'
+JSON=$(jq -n --arg cmd "$BUILD_LOOP" '{tool_input:{command:$cmd}}')
+run_guard "$BASH_REPO" "$JSON"
+assert_exit "per-app logs after cd" 0
+
+LOG_DIR="${TEST_ROOT}/build-logs"
+mkdir -p "$LOG_DIR" || exit 1
+LOOP_CMD='for name in one two; do (echo "$name") > "'"$LOG_DIR"'/${name}.log"; done'
+JSON=$(jq -n --arg cmd "$LOOP_CMD" '{tool_input:{command:$cmd}}')
+run_guard "$BASH_REPO" "$JSON"
+assert_exit "quoted loop logs" 0
+touch "$BASH_REPO/source" || exit 1
+ln -s "$BASH_REPO/source" "$LOG_DIR/two.log" || exit 1
+run_guard "$BASH_REPO" "$JSON"
+assert_exit "second log symlinks into main" 2
+[[ "$GUARD_STDERR" == *'[policy/main]'* ]] || fail "second log should reach main policy"
+
+for cmd in \
+    'for app in coach $other; do (build) > /tmp/$app.log; done' \
+    'for app in coach ../client; do (build) > /tmp/$app.log; done' \
+    'for app in coach client; do app=other; (build) > /tmp/$app.log; done' \
+    'for app in coach client; do (build) > /tmp/$other.log; done' \
+    'for app in coach client; do (build) > /tmp/$app.log; done; echo x > /tmp/$app.log' \
+    'for app in coach client; do (build) > /tmp/\$app.log; done' \
+    'for app in coach client; do (build) > /tmp/$app.log; declare -n app=other; done' \
+    'echo "for app in coach client; do (build)"; echo x > /tmp/$app.log; echo done'
+do
+    JSON=$(jq -n --arg cmd "$cmd" '{tool_input:{command:$cmd}}')
+    run_guard "$BASH_REPO" "$JSON"
+    assert_exit "unproven loop target: $cmd" 2
+done
+
 echo "case: Bash command redirecting through an unresolved \$OUT variable is blocked"
 JSON=$(jq -n --arg cmd 'cmd > "$OUT"' '{tool_input:{command:$cmd}}')
 run_guard "${BASH_REPO}" "${JSON}"
