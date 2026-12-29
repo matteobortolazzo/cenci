@@ -81,13 +81,10 @@ Refinement ends with verification of the saved issue. Never start a worktree
 or implementation from a refinement approval.
 
 For bound work apply **Context budgets** and **Refinement recovery** in
-`orchestrate/references/coordinate.md`. Before each expensive operation,
-including gathering, delegation, review and write batches, run
-`node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> <next> <finish>`.
-On `handoff` stop new work. For a settled proposal use
-`budget refine <used> <window> finish <finish>` instead. Require `finish-only`
-and room for the remaining gates, confirmation if configured, writes and
-read-back. Never use the reserve to start another investigation.
+`orchestrate/references/coordinate.md`. Refinement requires no numeric context check.
+Continue through independent inventory, review and writes when telemetry is
+absent. On a native low-context warning stop new work and preserve the session
+and last verified packet. Keep all confirmation and verification gates.
 
 On bound runs after validating identity, use read-only `resume-refine <id> claude` and
 `pack-refine <id> claude <basis> <previous>` through that router. Give the

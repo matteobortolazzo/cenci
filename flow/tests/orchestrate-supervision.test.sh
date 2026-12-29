@@ -64,6 +64,12 @@ class Delegation(unittest.TestCase):
             self.assertIn("Codex for refinement", entry)
             self.assertIn("Claude for all other", entry)
 
+    def test_test_parameters_and_existing_decisions_are_not_new_product_choices(self):
+        scope = between(guide, "## Delegated decisions", "## Find the next action")
+        for rule in ("isolated test parameters", "production defaults", "original decision",
+                     "Never clear an `Input Needed` hold", "recommendation and consequence"):
+            self.assertIn(rule, scope)
+
     def test_handoffs_do_not_turn_into_idle_waits(self):
         loop = between(guide, "## Keep the run moving", "## Open a worker")
         for rule in ("before every wait", "Answer the live question", "next observation",

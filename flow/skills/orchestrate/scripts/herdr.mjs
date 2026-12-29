@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { delegatedPickup, invocationStatus, registerInvocation } from './invocation.mjs';
-import { command, createRecord, fingerprint, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
+import { command, createRecord, delegatedHeader, fingerprint, nonce, plans, readRecord, refinementGrant, requireValid } from '../../../codex/handoff.mjs';
 
 export function coreEnv(literal = false) {
   const env = { ...process.env };
@@ -252,6 +252,83 @@ export async function release(main, r, stage, handle) {
   createRecord(recordPath(main, handle) + '.exit', { fingerprint:proof.launch, turn:live.turn,
     actor:actor(), command:fingerprint('/exit'), assignment:fingerprint(JSON.stringify(r)), release:proof.release });
   runCore(['send', '--', live.address, '/exit'], true);
+  return 'submitted';
+}
+
+// Codex can stay done even after receiving focus. The worker explicitly
+// yields one reply or release. Screen text alone never opens this path.
+function pickedUp(main, handle) {
+  const file = recordPath(main, handle) + '.dispatch';
+  const sent = readRecord(file);
+  requireValid(sent && delegatedPickup(file, sent));
+  return sent;
+}
+
+export function yieldRefinement(main, r, handle, action) {
+  requireValid(['reply','release'].includes(action));
+  delegatedHeader(main, r.id, handle);
+  const sent = pickedUp(main, handle);
+  const token = nonce();
+  createRecord(recordPath(main, handle) + '.yield-' + token,
+    { action, launch:sent.fingerprint, issued:Date.now() });
+  return 'CENCI-' + action.toUpperCase() + ' ' + token;
+}
+
+function codexPrompt(screen, marker) {
+  const lines = screen.trimEnd().split('\n').map(line => line.trim());
+  const i = lines.findLastIndex(line => line.startsWith('›'));
+  requireValid(i > 0 && ['›','› Ask Codex to do anything'].includes(lines[i]) && !lines[i+1]);
+  const before = lines.slice(0,i).filter(Boolean);
+  const end = before.findLastIndex(line => line === marker || line === '• ' + marker);
+  requireValid(end >= 0);
+  // The installed Stop hook can appear between the answer and composer.
+  // Accept its exact message even when wrapped across display lines.
+  const trail = before.slice(end+1).filter(line => !/^Worked for [\d<smh ]+ • \d+:\d\d(?: [AP]M)?$/.test(line));
+  requireValid(!trail.length || trail.join(' ') === '↳ Hook · Capture only specific non-obvious lessons during ' +
+    'implementation. Shared guidance belongs in AGENTS.md; otherwise propose the lesson without editing main.');
+  const footer = lines.slice(i+1).filter(Boolean);
+  if (/^(?:← for agents · )?\? for shortcuts(?: +⚠ \d+ warnings? · f2 to view)?$/.test(footer.at(-1))) footer.pop();
+  requireValid(!footer.length || (footer.length === 1 && /^[^›❯]+ · [~/][^›❯]*$/.test(footer[0])));
+}
+
+export async function respondRefinement(main, r, handle, token, action, checkActive) {
+  requireValid(/^[a-f0-9]{32}$/.test(token));
+  const exit = action === 'release';
+  const text = exit ? '/exit' : fs.readFileSync(0,'utf8').replace(/\r?\n$/, '');
+  if (!exit) requireValid(text.trim() && text.length <= 2048 &&
+    !/[\p{Cc}\p{Zl}\p{Zp}]|^\s*[/!$]|cenci:/iu.test(text));
+  const file = recordPath(main, handle);
+  const request = file + '.yield-' + token;
+  const proof = readRecord(request);
+  requireValid(proof?.action === action && Number.isSafeInteger(proof.issued));
+  function verify() {
+    delegatedHeader(main,r.id,handle,true);
+    const grant = refinementGrant(main,r,handle);
+    const sent = pickedUp(main,handle);
+    const live = channel(main,r,'refine','codex',handle);
+    requireValid(live?.status?.state === 'done' && live.status.app === 'codex' && !live.status.kind
+      && live.address !== process.env.HC_TERMINAL_ID && live.turn > sent.turn
+      && live.ready.fingerprint === grant.fingerprint && proof.launch === grant.fingerprint
+      && Number.isSafeInteger(live.changed) && live.changed >= proof.issued && live.changed - proof.issued < 120000
+      && live.records && typeof live.records === 'object' && !Array.isArray(live.records)
+      && Object.values(live.records).every(item => ['done','idle'].includes(item?.state))
+      && !readRecord(file + '.exit') && !readRecord(request + '.used')
+      && JSON.stringify(readRecord(request)) === JSON.stringify(proof));
+    const screen = core('read', live.address);
+    codexPrompt(screen, 'CENCI-' + action.toUpperCase() + ' ' + token);
+    return { address:live.address, turn:live.turn, changed:live.changed, screen:fingerprint(screen) };
+  }
+  tabArgs();
+  const live = verify();
+  await sleep(500);
+  checkActive();
+  requireValid(JSON.stringify(verify()) === JSON.stringify(live));
+  const receipt = { fingerprint:proof.launch, turn:live.turn, actor:actor(), command:fingerprint(text),
+    assignment:fingerprint(JSON.stringify(r)), token };
+  createRecord(file + '.response-' + live.turn, receipt);
+  createRecord(request + '.used', receipt);
+  if (exit) createRecord(file + '.exit', receipt);
+  runCore(['send', '--', live.address, text], exit);
   return 'submitted';
 }
 

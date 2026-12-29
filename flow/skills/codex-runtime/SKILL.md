@@ -156,12 +156,8 @@ Approval check, before anything else: a Plan-mode-approved plan is a plan produc
 
 Otherwise start with `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"`.
 For a coordinated `refine` persist only, recheck the assigned worker and
-use **Context budgets** in `orchestrate/references/coordinate.md`. Run
-`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> finish <finish>`
-with a conservative estimate for this entire persist turn, including
-comparison, guard canary, write, digest, checkpoint and read-back.
-`finish-only` allows just these steps even at the ordinary handoff threshold.
-On `handoff`, unknown capacity or a native low-context stop, preserve the
+use **Context budgets** in `orchestrate/references/coordinate.md`. Persist
+requires no numeric context check. On a native low-context stop, preserve the
 session and use **Refinement recovery** without writing. A recovery packet
 never establishes approval. Keep the no-tools refusal above on a lost
 proposal or approval. No draft save belongs in this turn.

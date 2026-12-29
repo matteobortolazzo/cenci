@@ -217,7 +217,7 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `lazyboards.testKey` | `flow/skills/configure/phases/lazyboards.md` | derived | derived | Board actions rendering (#1813) |
 | `planning.autonomy` | `watch/internal/dispatch/autonomy.go` | `interactive` | keep | Delivery choice (#1810) |
 | `refinement.autonomy` | `flow/skills/refine/SKILL.md` | `interactive` | keep | Delivery choice (#1810) |
-| `refinement.contextBudget` | `flow/skills/orchestrate/scripts/refinement.mjs` | `400000` tokens | advanced | Hand-edited positive safe integer. Missing or invalid values use the default. Refinement reserves 20% of the smaller of this ceiling and the model window. |
+| `refinement.contextBudget` | `flow/skills/orchestrate/scripts/refinement.mjs` | `400000` tokens | advanced | Optional estimate only. A hand-edited positive safe integer overrides the default. Coordinated refinement has no numeric context gate. |
 | `refinement.confirmBeforeApply` | `flow/skills/refine/SKILL.md` | `false` | advanced | Prompt removed by #1823 |
 | `refinement.automerge` | `flow/skills/refine/SKILL.md` | `off` | advanced | Prompt removed by #1823 |
 | `security.sensitivePaths` | `flow/skills/configure/references/config-schema.md` | none, added to the built-in set | advanced | None: hand-edited |

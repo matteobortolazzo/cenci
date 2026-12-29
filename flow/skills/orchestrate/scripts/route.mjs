@@ -14,7 +14,7 @@ import { checkSource, grantRefinement, inspectRefinement, reviseRefinement, revo
 import { encodePacket, packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket } from './refinement.mjs';
 import { actor, channel, core, CoreLookupError, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
-  release, saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
+  release, respondRefinement, saveTerminal, send, tabArgs, terminalName, yieldRefinement } from './herdr.mjs';
 import { pickup, pickupDelegation, requirePickup, stageInvocation } from './invocation.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
@@ -325,6 +325,17 @@ function cli([op, ...args]) {
       count(2);
       requireValid(!process.env.CENCI_SANDBOX);
       return recover(main, assignment(main, a, kind(b)), b);
+    case 'yield-refine':
+      count(3);
+      return yieldRefinement(main, worker(a,'refine','codex'), b, c);
+    case 'reply-refine':
+    case 'release-refine': {
+      count(3);
+      requireValid(process.cwd() === main);
+      const r = coordinatorAssignment(a,'refine','codex');
+      return respondRefinement(main,r,b,c,op === 'reply-refine' ? 'reply' : 'release',
+        () => activeRun(main,r,'refine',b));
+    }
     case 'release': {
       count(2);
       requireValid(process.cwd() === main && !process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
