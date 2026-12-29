@@ -10,9 +10,8 @@
 // no flags means nothing was skipped except the excluded directories
 // (node_modules, vendor, dist, build, target, bin, obj, .worktrees, .git and
 // every dot directory), which are deliberately skipped without a flag. Files are
-// matched by exact name: a differently named or differently cased manifest or
-// Makefile (makefile, GNUmakefile, Package.json, .fsproj, .vbproj) is neither
-// read nor flagged, and an excluded or dot-named entry is skipped without a flag. Manifest
+// read by their actual names. Unrecognized casing of known manifests and
+// unsupported project types are flagged without guessing a command. Manifest
 // content never reaches the result: commands are fixed runner invocations
 // (`pnpm test`, `make test`) or table defaults, and every other value is a fixed
 // token or a checked path.
@@ -182,8 +181,10 @@ var lockfiles = map[string]string{
 // for; they are flagged, never guessed at.
 var unsupportedManifests = []string{"build.gradle", "build.gradle.kts", "Gemfile", "pom.xml"}
 
+var makefiles = []string{"Makefile", "makefile", "GNUmakefile"}
+
 var otherManifests = []string{
-	"Cargo.toml", "Makefile", "go.mod", "go.work", "package.json",
+	"Cargo.toml", "go.mod", "go.work", "package.json",
 	"pnpm-workspace.yaml", "pyproject.toml", "requirements.txt",
 }
 
@@ -394,10 +395,23 @@ func sourceFor(parent, name string) string {
 }
 
 func isManifestName(name string) bool {
-	if strings.HasSuffix(name, ".csproj") || lockfiles[name] != "" {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".csproj", ".fsproj", ".vbproj":
 		return true
 	}
-	return slices.Contains(otherManifests, name) || slices.Contains(unsupportedManifests, name)
+	for lock := range lockfiles {
+		if strings.EqualFold(name, lock) {
+			return true
+		}
+	}
+	for _, names := range [][]string{makefiles, otherManifests, unsupportedManifests} {
+		for _, known := range names {
+			if strings.EqualFold(name, known) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // analyze turns the walked directories into projects, boundaries and flags.
@@ -496,17 +510,12 @@ func (w *walker) analyzeDir(det *Detection, dir string) {
 	if files["go.work"] {
 		det.Boundaries = append(det.Boundaries, Finding{Value: boundaryGoWork, Source: s.file("go.work")})
 	}
-	for _, name := range unsupportedManifests {
-		if files[name] {
-			s.flag(FlagUnsupported, s.file(name))
-		}
-	}
-
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
 	slices.Sort(names)
+	var makeNames []string
 	for _, name := range names {
 		switch {
 		case name == "go.mod":
@@ -520,7 +529,12 @@ func (w *walker) analyzeDir(det *Detection, dir string) {
 			s.scanPython(name)
 		case strings.HasSuffix(name, ".csproj"):
 			s.scanCsproj(name)
-		default:
+		case slices.Contains(makefiles, name):
+			makeNames = append(makeNames, name)
+		case isManifestName(name) && lockfiles[name] == "" && !slices.Contains(otherManifests, name):
+			// A differently cased file may not be usable by the tool on another
+			// filesystem. Report its spelling without inferring a stack from it.
+			s.flag(FlagUnsupported, s.file(name))
 		}
 	}
 
@@ -528,10 +542,7 @@ func (w *walker) analyzeDir(det *Detection, dir string) {
 		w.flags = append(w.flags, s.flags...)
 		return
 	}
-	if files["Makefile"] {
-		s.scanMakefile()
-	}
-	s.resolveCommands()
+	s.resolveCommands(makeNames)
 
 	s.project.Flags = normalizeFlags(s.flags)
 	det.Projects = append(det.Projects, s.project)
@@ -693,12 +704,12 @@ func (s *dirScan) scanPackageJSON(det *Detection) {
 	}
 }
 
-func (s *dirScan) scanMakefile() {
-	data, ok := s.read("Makefile")
+func (s *dirScan) scanMakefile(name string) {
+	data, ok := s.read(name)
 	if !ok {
 		return
 	}
-	s.makeTarget, s.makeSource = map[string]bool{}, s.file("Makefile")
+	s.makeTarget, s.makeSource = map[string]bool{}, s.file(name)
 	for line := range strings.SplitSeq(string(data), "\n") {
 		if m := makeTargetRE.FindStringSubmatch(strings.TrimSuffix(line, "\r")); m != nil {
 			s.makeTarget[m[1]] = true
@@ -710,11 +721,21 @@ func (s *dirScan) scanMakefile() {
 // A declared entry point (a package.json script or a Makefile target) beats the
 // stack default; two declared sources, or two stacks with nothing declared, are a
 // conflict and propose nothing.
-func (s *dirScan) resolveCommands() {
+func (s *dirScan) resolveCommands(makeNames []string) {
 	nodeAllowed := s.pkg != nil
 	pm := ""
 	if s.pkg != nil {
 		pm, nodeAllowed = s.resolvePackageManager()
+	}
+
+	if len(makeNames) > 1 {
+		// The make implementation determines which file wins. Do not propose
+		// a gate from a file that may not be used.
+		s.flag(FlagConflict, s.dir)
+		return
+	}
+	if len(makeNames) == 1 {
+		s.scanMakefile(makeNames[0])
 	}
 
 	conflict := false

@@ -601,6 +601,66 @@ func TestDetect_TruncatedCap(t *testing.T) {
 	})
 }
 
+func TestDetect_AlternateMakefiles(t *testing.T) {
+	for _, name := range []string{"makefile", "GNUmakefile"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, map[string]string{"go.mod": goModLines, name: "test:\n\t@true\n"})
+			d := detectWithin(t, root)
+			p := projectAt(t, d, ".")
+			wantFinding(t, "test", p.Test, "make test", name)
+			wantFinding(t, "gate", p.Gate, "make test", name)
+			wantFinding(t, "lint", p.Lint, "golangci-lint run ./...", "go.mod")
+			if len(d.Flags) != 0 || !reflect.DeepEqual(d.Gates(), []string{"make test"}) {
+				t.Errorf("flags = %+v, gates = %v", d.Flags, d.Gates())
+			}
+		})
+	}
+}
+
+func TestDetect_CompetingMakefiles(t *testing.T) {
+	root := t.TempDir()
+	files := webFiles("")
+	files["Makefile"] = "test:\n"
+	files["GNUmakefile"] = "lint:\n"
+	write(t, root, files)
+	d := detectWithin(t, root)
+	if !hasFlag(d.Flags, FlagConflict, ".") {
+		t.Errorf("missing makefile conflict: %+v", d.Flags)
+	}
+	p := projectAt(t, d, ".")
+	wantNoFinding(t, "gate", p.Gate)
+	wantFinding(t, "package manager", p.PackageManager, "pnpm", "pnpm-lock.yaml")
+}
+
+func TestDetect_AlternateManifestNames(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"api/go.mod":             goModLines,
+		"api/MAKEFILE":           "test:\n",
+		"web/Package.json":       webPackageJSON,
+		"web/PNPM-LOCK.YAML":     pnpmLock,
+		"other/App.CSPROJ":       "",
+		"other/Tool.fsproj":      "",
+		"other/Library.vbproj":   "",
+		"other/GEMFILE":          "",
+		"other/Package.json.bak": "",
+	})
+	d := detectWithin(t, root)
+	for _, name := range []string{"api/MAKEFILE", "web/Package.json", "web/PNPM-LOCK.YAML",
+		"other/App.CSPROJ", "other/Tool.fsproj", "other/Library.vbproj", "other/GEMFILE"} {
+		if !hasFlag(d.Flags, FlagUnsupported, name) {
+			t.Errorf("missing unsupported flag for %s: %+v", name, d.Flags)
+		}
+	}
+	if len(d.Flags) != 7 || len(d.Projects) != 1 {
+		t.Errorf("unexpected detection: %+v", d)
+	}
+	if !hasFlag(projectAt(t, d, "api").Flags, FlagUnsupported, "api/MAKEFILE") {
+		t.Error("missing project flag for api/MAKEFILE")
+	}
+}
+
 func TestDetect_NoLockfileUnresolved(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, map[string]string{"package.json": webPackageJSON})
