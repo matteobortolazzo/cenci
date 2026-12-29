@@ -75,7 +75,9 @@ before every handoff, including recovery.
 * For `none` with no existing work, invoke
   `/cenci:implement 42 --orchestrated=new Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.`
   Let an authorized lean run continue in place. Keep the sizing check even
-  for tickets that appear trivial.
+  for tickets that appear trivial. If planning ends with a saved plan,
+  follow **Coordinated planning handoff** in the guide. Verify the old
+  worker is `finished` before resuming, even if approval arrived first.
 * For `resume` or `stale`, require `cenci pipeline plan-check <id> --require-authorized`
   to succeed for the same file. Use its full 64-character lowercase hex
   `plan.authorizedSha256` in

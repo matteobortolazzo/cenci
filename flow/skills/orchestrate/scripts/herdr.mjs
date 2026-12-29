@@ -238,23 +238,47 @@ export function delivery(main, r, stage, client, handle) {
 // Core 0.1.20 only supports an atomic status filter for idle and working.
 // Keep its normal draft and dialog protections. No arbitrary text or keys.
 export async function release(main, r, stage, handle) {
-  const live = channel(main, r, stage, 'claude', handle);
-  requireValid(live && live.turn > 0 && live.address !== process.env.HC_TERMINAL_ID);
+  const inspect = () => channel(main, r, stage, 'claude', handle);
+  const live = inspect();
+  requireValid(live && live.turn > 0 && live.address !== process.env.HC_TERMINAL_ID &&
+    Number.isSafeInteger(live.changed));
   tabArgs();
+  function verifyTurn(current) {
+    requireValid(current?.status?.state === 'done' && current.status.app === 'claude-code' &&
+      !current.status.kind && current.turn === live.turn && current.changed === live.changed &&
+      current.ready.fingerprint === live.ready.fingerprint &&
+      current.records && !Array.isArray(current.records) && typeof current.records === 'object' &&
+      Object.values(current.records).every(item => ['done','idle'].includes(item?.state)));
+  }
+  verifyTurn(live);
   const file = path.join(plans(main), '.question-' + live.ready.fingerprint);
-  const proof = readRecord(file);
+  function canAwaitStop(record) {
+    if (record === null || (record.closed === true && Object.keys(record).length === 1)) return true;
+    if (typeof record.question !== 'string' || typeof record.id !== 'string' || !/^[a-f0-9]{32}$/.test(record.id) ||
+        record.launch !== live.ready.fingerprint || record.run !== r.run || record.stage !== stage) return false;
+    const answer = readRecord(file + '.' + record.id + '.answer');
+    return answer?.actor === 'coordinator' && Number.isSafeInteger(answer.turn) &&
+      answer.turn > 0 && answer.turn < live.turn;
+  }
+  let proof = readRecord(file);
+  if (canAwaitStop(proof)) {
+    // Core can report done before the asynchronous Stop hook replaces the
+    // previous inbox. Wait for one change only. Never retry a reservation or send.
+    const previous = JSON.stringify(proof);
+    for (let i = 0; i < 20; i++) {
+      await sleep(100);
+      proof = readRecord(file);
+      if (JSON.stringify(proof) !== previous) break;
+    }
+    verifyTurn(inspect());
+  }
   requireValid(/^[a-f0-9]{32}$/.test(proof?.release) && proof.launch === live.ready.fingerprint &&
-    Number.isSafeInteger(live.changed) && Math.abs(live.changed - proof.issued) <= 5000 &&
+    Math.abs(live.changed - proof.issued) <= 5000 &&
     proof.run === r.run && proof.stage === stage && /^[a-f0-9]{64}$/.test(proof.session));
   if (live.ready.delivery === 2)
     requireValid(['picked-up','rejected'].includes(invocationStatus(main,r,stage,handle,live.ready)));
-  function verify(current) {
-    requireValid(current?.status?.state === 'done' && current.status.app === 'claude-code' &&
-      !current.status.kind && current.turn === live.turn && current.changed === live.changed &&
-      current.ready.fingerprint === proof.launch &&
-      current.records && !Array.isArray(current.records) && typeof current.records === 'object' &&
-      Object.values(current.records).every(item => ['done','idle'].includes(item?.state)) &&
-      proof.expires > Date.now() && JSON.stringify(readRecord(file)) === JSON.stringify(proof));
+  function verifyReceipt() {
+    requireValid(proof.expires > Date.now() && JSON.stringify(readRecord(file)) === JSON.stringify(proof));
   }
   function blank() {
     const lines = core('read', live.address).trimEnd().split('\n').map(line => line.trim());
@@ -268,11 +292,12 @@ export async function release(main, r, stage, handle) {
       (!footer.length || (footer.length <= 3 && mode.test(footer.at(-1)) &&
         footer.every(line => !/^(?:\d+[.)]|[❯›])/.test(line)))));
   }
-  verify(live);
+  verifyReceipt();
   blank();
   await sleep(500);
   blank();
-  verify(channel(main,r,stage,'claude',handle));
+  verifyTurn(inspect());
+  verifyReceipt();
   createRecord(recordPath(main, handle) + '.exit', { fingerprint:proof.launch, turn:live.turn,
     actor:actor(), command:fingerprint('/exit'), assignment:fingerprint(JSON.stringify(r)), release:proof.release });
   runCore(['send', '--', live.address, '/exit'], true);

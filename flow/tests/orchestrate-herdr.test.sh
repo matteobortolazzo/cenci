@@ -1241,8 +1241,11 @@ sys.stdin.read()
                         AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
         self.save()
         self.handle = self.cli("open", self.issue, "implement", "standard")
+        return self.ask_implementation_question(turn=1)
+
+    def ask_implementation_question(self, turn):
         status = dict(app="claude-code", state="done")
-        self.save(turn=1, status=status)
+        self.save(turn=turn, status=status)
         hook = self.question_hook()
         handle = self.cli("recover", self.issue, "implement")
         for _ in range(20):
@@ -1309,7 +1312,7 @@ sys.stdin.read()
         self.start_refinement("claude")
         release = ("release", self.issue, self.handle)
         status = dict(app="claude-code", state="done")
-        self.save(turn=1, status=status)
+        self.save(turn=1, status=status, status_ms=int(time.time()*1000))
         (self.root / "release").touch()
         view = self.root / "view"
         blank = "Completed.\nCENCI-RELEASE\n─────\n❯ \n─────"
@@ -1342,6 +1345,65 @@ sys.stdin.read()
         self.assertEqual(self.cli(*release), "submitted")
         self.cli(*release, ok=False)
         self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def release_during_planner_stop(self, changed=False, prior=None):
+        invoke = self.claude_implementation()
+        self.issue = "43"
+        handle = self.cli(*invoke, data="/cenci:implement 43 --orchestrated=new")
+        digest = (self.root / "initial").read_text().split("--invocation=")[1]
+        self.worker_cli("pickup", self.issue, "implement", digest)
+        if prior:
+            hook, answer = self.ask_implementation_question(turn=6)
+            self.assertEqual(self.cli(*answer, data="1. Integration."), "queued")
+            self.assertEqual(hook.wait(timeout=3), 2)
+            if prior == "closed":
+                self.assertEqual(self.question_hook("UserPromptSubmit").wait(timeout=3), 0)
+        message = "Plan saved.\nCENCI-RELEASE"
+        (self.root / "view").write_text(message + "\n─────\n❯ \n─────")
+        (self.root / "release").touch()
+        status = dict(status=dict(app="claude-code", state="done"), status_ms=int(time.time()*1000))
+        # Core consumes next-terminal after returning its first snapshot. Start
+        # the real asynchronous Stop hook only once the host has seen done.
+        following = self.root / "next-terminal"
+        turn = 7 if prior else 6
+        self.save(turn=turn + 1 if changed else turn, **status)
+        (self.root / "terminal").rename(following)
+        self.save(turn=turn, **status)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.cli, "release", self.issue, handle, ok=not changed)
+            deadline = time.monotonic() + 3
+            while following.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(following.exists())
+            self.assertEqual(self.question_hook(message=message).wait(timeout=3), 0)
+            return result.result(timeout=5)
+
+    def test_planner_can_release_when_done_precedes_the_receipt(self):
+        self.assertEqual(self.release_during_planner_stop(), "submitted")
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_planner_can_release_when_done_still_shows_the_previous_answer(self):
+        self.assertEqual(self.release_during_planner_stop(prior="answered"), "submitted")
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_planner_can_release_when_done_still_shows_the_closed_inbox(self):
+        self.assertEqual(self.release_during_planner_stop(prior="closed"), "submitted")
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_late_receipt_cannot_release_another_turn(self):
+        self.release_during_planner_stop(changed=True)
+        self.assertFalse((self.root / "sent").exists())
+
+    def test_neither_a_question_nor_its_answer_is_a_release_receipt(self):
+        hook, answer = self.completed_question()
+        self.save(turn=1, status=dict(app="claude-code", state="done"), status_ms=int(time.time()*1000))
+        (self.root / "view").write_text("Plan saved.\nCENCI-RELEASE\n─────\n❯ \n─────")
+        (self.root / "release").touch()
+        self.cli("release", self.issue, self.handle, ok=False)
+        self.assertEqual(self.cli(*answer, data="1. Integration."), "queued")
+        self.assertEqual(hook.wait(timeout=3), 2)
+        self.cli("release", self.issue, self.handle, ok=False)
+        self.assertFalse((self.root / "sent").exists())
 
     def test_release_viewer_only_focuses_the_identified_done_turn(self):
         self.start_refinement("claude")

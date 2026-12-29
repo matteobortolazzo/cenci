@@ -82,6 +82,21 @@ and submission. Never release a shared or ambiguous tab. Regular workflow
 input still requires idle. The worker launch disables Claude suggestions
 for that session so they cannot be mistaken for an unsent draft.
 
+### Releasing a Claude planner
+
+A coordinated Claude planner ends its [saved-plan report](../skills/implement/phases/phase-1-plan.md#coordinated-planning-handoff)
+with `CENCI-RELEASE` when its work is complete and no question or task
+remains in that session. Both coordinator clients can then
+[release the tab](../skills/orchestrate/references/coordinate.md#recovery-and-release)
+while the plan stays on hold. The helper allows up to two seconds for
+the asynchronous Stop hook to publish its receipt, even if the inbox
+still shows an earlier answered question. An unanswered question, changed
+turn, missing proof or nonempty prompt blocks the send.
+
+The coordinator must observe `finished` and independently verify the
+authorized plan digest before starting a fresh Claude session. Codex
+planning keeps its own approval and apply procedure.
+
 ## Completed Codex turns
 
 Codex 0.180.0 stayed in `done` after focus on Core 0.1.20. Run

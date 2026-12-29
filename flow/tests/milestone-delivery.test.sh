@@ -3,6 +3,7 @@
 # checkpoint, Stop hook, admission log, linked worktree, squash and ff pull.
 set -eu
 python3 - "$0" <<'PY'
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,7 +60,7 @@ elif args[0] == "run":
                    HC_TERMINAL_SOCKET=str(home / "socket")))
     print(json.dumps(dict(address=addr)))
 elif args[0] == "read":
-    print("Completed.\\nCENCI-RELEASE\\n─────\\n❯ \\n─────")
+    print(tabs[-1]["message"] + "\\n─────\\n❯ \\n─────")
 elif args[0] == "send" and args[1:] == ["--", tabs[-1]["address"], "/exit"]:
     assert tabs[-1]["status"]["state"] == "done"
     tabs[-1]["state"] = "finished"
@@ -82,6 +83,8 @@ elif args[0] == "open":
     assert args[1:] == ["--agent","codex"] or (args[1:5] == ["cf","--","--prompt-suggestions","off"] and len(args) == 6)
     (home / "launch").write_text(os.environ["CENCI_RUN_LAUNCH_ID"])
     if args[1] == "cf": (home / "prompt").write_text(args[5])
+elif args == ["pipeline", "plan-check", "42", "--require-authorized"]:
+    print((home / "plan-check").read_text())
 else: sys.exit(8)
 """)
         self.stub("gh", """
@@ -93,6 +96,7 @@ def once(key):
     (home / key).touch(exist_ok=False)
 merged = (home / "merged").exists()
 labels = [dict(name="Refined")] if (home / "published").exists() else []
+if (home / "plan-check").exists(): labels.append(dict(name="Planned"))
 issue = dict(number=42, title="Normalize names", body="Trim and lowercase", updatedAt="2026-03-19T10:00:00Z",
              milestone=dict(number=28), state="closed" if merged else "open",
              labels=labels, sub_issues_summary=dict(total=0))
@@ -163,6 +167,9 @@ else: sys.exit(6)
     def stage(self, stage, target="42", context=""):
         pr = (target,) if target != "42" else ()
         self.ms("set", "42", stage, *pr, data='["normalize.py"]')
+        return self.launch(stage, target, context)
+
+    def launch(self, stage, target, context):
         self.assertEqual(self.ms("next")["launch"], dict(issue="42", id=target, stage=stage))
         args = (target, stage, "standard")
         if stage == "refine":
@@ -331,6 +338,65 @@ else: sys.exit(6)
         self.assertEqual([t["stage"] for t in json.loads(self.tabs.read_text())],
                          ["refine","implement","review","address-review","ci-repair"])
 
+    def claude_done(self, message):
+        tabs = json.loads(self.tabs.read_text())
+        tabs[-1].update(turn=1, status=dict(app="claude-code", state="done"),
+                        status_ms=int(time.time()*1000), message=message)
+        self.tabs.write_text(json.dumps(tabs))
+        self.call("node", route.with_name("question-hook.mjs"), worker=True, data=json.dumps(dict(
+            hook_event_name="Stop", session_id="worker", last_assistant_message=message)))
+
+    def planner_handoff(self, approved_before_release):
+        self.cli("bind", "42", "implement")
+        self.ms("start", "pull")
+        (self.home / "dependency-closed").touch()
+        (self.home / "published").touch()
+        (self.home / "saved-body").write_text("Trim and lowercase")
+        handle = self.stage("implement", context=" --orchestrated=new")
+        plan = self.repo / ".plans/42-normalize.md"
+        plan.write_text("## Implementation Plan\nTrim and lowercase.\n")
+        pin = hashlib.sha256(plan.read_bytes()).hexdigest()
+        check = self.home / "plan-check"
+        check.write_text(json.dumps(dict(errors=["held"])))
+
+        def authorize():
+            check.write_text(json.dumps(dict(decision="resume", plan=dict(ticketId=42, authorizedSha256=pin),
+                pipeline=dict(stage="waiting_for_plan_approval", worktreeRegistered=False),
+                artifacts=[".plans/42-normalize.md"], warnings=[], errors=[])))
+
+        # Feed the actual worker instructions' closing lines to both the Stop hook and Core.
+        phase = (flow / "skills/implement/phases/phase-1-plan.md").read_text()
+        handoff = phase.partition("\n### Coordinated planning handoff\n")[2]
+        self.assertIn("```text\n", handoff, "Missing coordinated planner response")
+        tail = handoff.split("```text\n", 1)[1].split("\n```", 1)[0]
+        self.claude_done(plan.read_text() + "\nHeld for review.\n" + tail)
+        if approved_before_release:
+            authorize()
+        self.cli("finished", "42", handle, code=2)
+        self.assertIsNone(self.ms("next")["launch"])
+        self.cli("milestone", "set", "28", "42", "implement", data='["normalize.py"]', code=2)
+        self.assertEqual(self.cli("release", "42", handle), "submitted")
+        self.assertEqual(self.cli("finished", "42", handle), "finished")
+        self.ms("set", "42", "implement", data='["normalize.py"]')
+        if not approved_before_release:
+            self.assertIsNone(self.ms("next")["launch"])
+            self.cli("milestone", "reuse", "28", "42", pin, code=2)
+            authorize()
+
+        # Only the independent authorization check may supply the next invocation's digest.
+        [row] = self.ms("next")["attention"]
+        self.assertEqual((row["action"], row["authorizedSha256"]), ("resume", pin))
+        self.ms("reuse", "42", row["authorizedSha256"])
+        successor = self.launch("implement", "42", " --orchestrated=" + row["authorizedSha256"])
+        self.assertNotEqual(handle, successor)
+        self.assertEqual(len(json.loads(self.tabs.read_text())), 2)
+
+    def test_approval_during_done_waits_for_planner_exit_before_resuming(self):
+        self.planner_handoff(approved_before_release=True)
+
+    def test_planner_exit_preserves_hold_until_separate_authorization(self):
+        self.planner_handoff(approved_before_release=False)
+
     def test_eligible_worker_can_release_after_automatic_closure(self):
         self.cli("bind", "42", "refine")
         existing = self.attended()
@@ -339,11 +405,7 @@ else: sys.exit(6)
         self.refine(*existing)
         handle = self.stage("implement", context=" --orchestrated=new")
         (self.home/"auto-closed").touch()
-        tabs = json.loads(self.tabs.read_text())
-        tabs[-1].update(turn=1, status=dict(app="claude-code",state="done"),status_ms=int(time.time()*1000))
-        self.tabs.write_text(json.dumps(tabs))
-        self.call("node", route.with_name("question-hook.mjs"), worker=True, data=json.dumps(dict(
-            hook_event_name="Stop",session_id="worker",last_assistant_message="Completed.\nCENCI-RELEASE")))
+        self.claude_done("Completed.\nCENCI-RELEASE")
         self.assertEqual(self.cli("release","42",handle),"submitted")
         self.assertEqual(self.cli("finished","42",handle),"finished")
 

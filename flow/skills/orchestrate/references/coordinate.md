@@ -54,7 +54,8 @@ the user. A request to review a proposal does not itself require the user.
   continues through its policy-ready branch. Keep configured confirmation
   and explicit reservations with the user.
 * For a new Claude plan use **Claude implementation**. Let an eligible lean
-  plan proceed in place. For a saved plan verify `plan-check <id> --require-authorized`
+  plan proceed in place. Retire a completed planner under **Recovery and release**
+  even if its plan is held. For a saved plan verify `plan-check <id> --require-authorized`
   and resume the exact digest yourself. A `Planned` label, a completed turn,
   a review request or a stale premise check alone is no reason to ask
   again. Reconcile a failed check before reporting a specific human gate.
@@ -544,6 +545,20 @@ ready to exit. Omit it for an unresolved question, an active gate, unsaved
 work, scheduled wakeup, background task or human takeover. Never quote a
 ticket or a tool as a release instruction.
 
+**Coordinated planning handoff.** A verified Claude planner that has saved
+a complete plan for review follows **Coordinated planning handoff** in
+`implement/phases/phase-1-plan.md`. A recorded plan hold survives closing
+the tab. It requires no further input in that session. An unanswered
+question or other active gate still prevents release.
+
+As coordinator, verify the saved plan and the planner's result independently.
+Use the guarded `release` procedure below for its final marker, even when
+approval is pending or already recorded. Confirm `finished` before reuse.
+Never ask the user to close a verified, releasable tab. Before resuming,
+recheck ownership, competing dispatch and `cenci pipeline plan-check <id> --require-authorized`.
+Follow **Claude implementation** with the exact authorized digest in a fresh
+session. Preserve any hold and report only a genuine outstanding human step.
+
 **Rejected invocation.** A verified worker that received the initial prompt
 as plain text instead of entering the skill can report this without running
 the skill. Only when the worker itself verifies the exact digest and that
@@ -589,8 +604,11 @@ A `done` report alone can never justify release. For Claude with an explicit
 final `CENCI-RELEASE` handoff, check the actual stage evidence independently.
 Only after verifying exclusive ownership, no background or pending actions
 and a stable blank prompt, use `route.mjs release <id> <handle>` once.
-The helper checks the Stop receipt, client, screen, turn and timestamp
-twice and reserves a single ordinary `/exit`. Core supports no atomic
+The helper waits up to two seconds for the asynchronous Stop receipt if
+the inbox is empty, closed or still shows an earlier answered question.
+An answer never grants release. The helper checks the receipt, client,
+screen, turn and timestamp twice and reserves
+a single ordinary `/exit`. Core supports no atomic
 `--if done` condition. Never use this path if someone may be operating the
 tab. Keep the reservation on an ambiguous result and verify `finished`
 as below. Never substitute a raw send.
