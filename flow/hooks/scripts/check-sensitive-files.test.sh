@@ -425,6 +425,17 @@ JSON=$(jq -n --arg cmd "${BASH_CMD}" '{tool_input:{command:$cmd}}')
 run_check "${JSON}"
 assert_exit "bash 2>/dev/null allowed" 0
 
+echo "case: every literal loop log reaches sensitive-file policy"
+BASH_CMD='for app in coach client; do (build $app) > '"$BASH_TEST_ROOT"'/$app.log 2>&1; done'
+JSON=$(jq -n --arg cmd "$BASH_CMD" '{tool_input:{command:$cmd}}')
+run_check "$JSON"
+assert_exit "ordinary per-app logs" 0
+touch "$BASH_TEST_ROOT/.env" || exit 1
+ln -s "$BASH_TEST_ROOT/.env" "$BASH_TEST_ROOT/client.log" || exit 1
+run_check "$JSON"
+assert_exit "second log symlinks to .env" 2
+[[ "$CHECK_STDERR" == *'[policy/environment]'* ]] || fail "second log should reach environment policy"
+
 echo "case: Bash command redirecting through an unresolved \$OUT variable is blocked without naming the target"
 BASH_CMD='cmd > "$OUT"'
 JSON=$(jq -n --arg cmd "${BASH_CMD}" '{tool_input:{command:$cmd}}')

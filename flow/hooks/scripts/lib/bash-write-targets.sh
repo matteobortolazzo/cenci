@@ -332,7 +332,7 @@
 # Functions:
 #   bwt_has_write_candidate <command>    -- cheap early-exit predicate
 #   bwt_is_read_only <command> <lib-dir> -- complete read-only command
-#   bwt_extract_targets <command>        -- emits one raw target per line
+#   bwt_extract_targets <command>        -- emits one target per line
 #   bwt_zero_parse_suspicious <command>  -- empty-parse backstop trigger
 #   bwt_has_delimited_tee <command>      -- delimited-tee raw-text scan (#810)
 #   bwt_is_exempt_device <target>        -- true for /dev/null etc.
@@ -1291,6 +1291,12 @@ bwt_is_unresolved_literal() {
 # remaining word up to the next unquoted `|`, `&`, or `;` is an operand,
 # matched by basename so `/usr/bin/tee`/`./tee` are detected too.
 #
+# One exception to raw output is a loop such as
+# `for app in coach client; do (build "$app") > /tmp/$app.log; done`.
+# expand_loop_logs emits each absolute log path for normal policy checks.
+# Limit the grammar to short commands and 16 literal values to bound the
+# extra filesystem checks. Unsupported forms retain the unresolved target.
+#
 # Tee-detection design decision (#795, round 3): a flushed plain word whose
 # basename equals `tee` sets `tee = 1` UNCONDITIONALLY -- regardless of its
 # position in the command -- deliberately including non-command-position
@@ -1815,8 +1821,54 @@ bwt_extract_targets() {
       if (ENVIRON["BWT_MODE"] == "writesyntax") {
         print pathwrite
       } else {
+        if (outn == 1 && index(outbuf[1], "/$")) expand_loop_logs(cmd, outbuf[1])
         for (k = 1; k <= outn; k++) print outbuf[k]
       }
+    }
+
+    # Prove a single redirect against the entire raw command. The tokenizer
+    # has removed quotes and escapes, so its target alone cannot distinguish
+    # a literal dollar sign or establish which loop owns the redirect.
+    # Leave outbuf unchanged on any mismatch. Both guards must still check
+    # every concrete path, including symlinks on later iterations.
+    function expand_loop_logs(s, target,   parts, last, pre, p, hdr, count, name, dir, leaf, body, j) {
+      if (length(s) > 4096 || target !~ /^\/[-A-Za-z0-9_.\/]*\/[$]/) return
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t\n]+$/, "", s)
+      last = split(s, parts, /[ \t]*;[ \t\n]*/)
+      if (last < 3 || parts[last] != "done") return
+
+      # Only literal cd and executable paths may precede the loop. In
+      # particular, no declarations, shell options or variable assignments.
+      p = split(parts[1], pre, /[ \t]*&&[ \t\n]*/)
+      for (j = 1; j < p; j++)
+        if (pre[j] !~ /^(cd|[.]?\/[-A-Za-z0-9_.\/]+)([ \t]+[-A-Za-z0-9_.\/]+)+$/) return
+      count = split(pre[p], hdr, /[ \t]+/)
+      if (count < 4 || count - 3 > 16 || hdr[1] != "for" || hdr[3] != "in") return
+      name = hdr[2]
+      if (name !~ /^[a-z][a-z0-9_]*$/) return
+      for (j = 4; j <= count; j++)
+        if (hdr[j] !~ /^[A-Za-z0-9_][-A-Za-z0-9_]*$/) return
+
+      dir = substr(target, 1, index(target, "$") - 1)
+      leaf = substr(target, length(dir) + 1)
+      if (leaf != "$" name ".log" && leaf != "${" name "}.log") return
+
+      # The redirect belongs to the first subshell, before its commands
+      # execute. No earlier body command can change the binding. Match the
+      # original word exactly, either bare or double quoted as a whole.
+      body = parts[2]
+      if (!sub(/^do[ \t\n]*\(([-A-Za-z0-9_.\/:$ \t&]|"[-A-Za-z0-9_.\/:$ \t]+")+\)[ \t]*>>?[ \t]*/, "", body)) return
+      sub(/[ \t]+2>&1$/, "", body)
+      if (body != target && body != dq target dq) return
+
+      # Permit status reporting and reading the log between iterations.
+      for (j = 3; j < last; j++)
+        if (parts[j] !~ /^[a-z][a-z0-9_]*=[$][?]$/ &&
+            parts[j] !~ /^(echo|tail)[ \t]+([-A-Za-z0-9_.\/:$ \t]|"[-A-Za-z0-9_.\/:$ \t]+")+$/) return
+
+      outn = count - 3
+      for (j = 1; j <= outn; j++) outbuf[j] = dir hdr[j + 3] ".log"
     }
 
     # is_boundary_char(lastsig, beforesig) (#810 round-4 security review):

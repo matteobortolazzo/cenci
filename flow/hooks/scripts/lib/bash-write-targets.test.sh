@@ -201,6 +201,17 @@ assert_true "fd-prefixed redirect -> candidate" bwt_has_write_candidate "echo x 
 echo "case: bwt_extract_targets basic operators"
 assert_targets "> operator" "echo x > ${TEST_ROOT}/a.txt" "${TEST_ROOT}/a.txt"
 assert_targets ">> operator" "echo x >> ${TEST_ROOT}/a.txt" "${TEST_ROOT}/a.txt"
+assert_targets "literal loop logs in iteration order" \
+    'for job in build-2 build_1 debug; do (run "$job") >> "/tmp/$job.log" 2>&1; done' \
+    $'/tmp/build-2.log\n/tmp/build_1.log\n/tmp/debug.log'
+assert_targets "single-quoted loop log stays unresolved" \
+    "for job in a b; do (run) > '/tmp/\$job.log'; done" '/tmp/$job.log'
+assert_targets "special shell variables are not ordinary loop names" \
+    'for RANDOM in a b; do (run) > /tmp/$RANDOM.log; done' '/tmp/$RANDOM.log'
+assert_targets "do not partially expand an oversized loop" \
+    'for job in a b c d e f g h i j k l m n o p q; do (run) > /tmp/$job.log; done' '/tmp/$job.log'
+assert_targets "a prior variable declaration changes assignment semantics" \
+    'declare -i job && for job in a b; do (run) > /tmp/$job.log; done' '/tmp/$job.log'
 assert_targets ">| operator (clobber)" "echo x >| ${TEST_ROOT}/a.txt" "${TEST_ROOT}/a.txt"
 assert_targets "fd-prefixed 2>" "echo x 2> ${TEST_ROOT}/err.txt" "${TEST_ROOT}/err.txt"
 assert_targets "fd-prefixed 2>>" "echo x 2>> ${TEST_ROOT}/err.txt" "${TEST_ROOT}/err.txt"
