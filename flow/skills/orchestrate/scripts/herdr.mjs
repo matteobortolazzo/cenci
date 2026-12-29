@@ -86,12 +86,12 @@ function lookup(target) {
   }
 }
 
-function snapshot(r, stage, target) {
+function snapshot(r, stage, target, detail) {
   const name = terminalName(r);
   requireValid(['refine', 'implement', ...prStages].includes(stage));
   requireValid(target === name || /^t[a-z0-9]+$/.test(target));
   const { address, state, pid, created_ms: created, name: actual, status, status_ms: changed, turn = 0, records = {} } =
-    lookup(target);
+    detail ?? lookup(target);
   requireValid(/^t[a-z0-9]+$/.test(address) && (target === name || address === target) && name === actual);
   requireValid(state === 'live' && Number.isSafeInteger(created) && created > 0);
   const { parent, start } = hostProcess(pid);
@@ -165,13 +165,37 @@ export function registerTerminal(main, r, stage, fingerprint, access, invocation
   return prompt;
 }
 
+function verifyExit(rec, t) {
+  requireValid(t.address === rec.address && t.name === rec.name
+    && t.created_ms === rec.created && t.state === 'finished');
+}
+
 export function finished(main, r, handle) {
   const rec = loadTerminal(main, r.id, handle);
   requireValid(r.run === rec.run && /^t[a-z0-9]+$/.test(rec.address));
-  const t = JSON.parse(core('get', rec.address, '--json'));
-  requireValid(t.address === rec.address && t.name === rec.name
-    && t.created_ms === rec.created && t.state === 'finished');
+  verifyExit(rec, lookup(rec.address));
   return 'finished';
+}
+
+// A Core status is a hint to inspect this worker, never proof of pickup,
+// workflow completion or authority to send input. No screen data is needed.
+export function workerAttention(r, rec, detail) {
+  requireValid(rec.run === r.run && rec.name === terminalName(r) && /^t[a-z0-9]+$/.test(rec.address));
+  const tab = detail ?? lookup(rec.address);
+  if (tab.state === 'finished') {
+    verifyExit(rec, tab);
+    return 'handoff';
+  }
+  const { record, status, records } = snapshot(r, rec.stage, rec.address, tab);
+  requireValid(handleFor(record) === handleFor(rec));
+  const client = rec.stage === 'refine' ? r.refiner : r.implementer;
+  if (status?.app) requireValid(status.app === client || (client === 'claude' && status.app === 'claude-code'));
+  requireValid(records && typeof records === 'object' && !Array.isArray(records));
+  const helpers = Object.values(records);
+  if (status?.state === 'blocked' || helpers.some(h => h?.state === 'blocked')) return 'question';
+  if (status?.state === 'done') return 'question';
+  if (status?.state === 'working' && helpers.every(h => ['idle','done','working'].includes(h?.state))) return null;
+  return 'inspect';
 }
 
 // A Core terminal can be live before the audit or client has started. Keep

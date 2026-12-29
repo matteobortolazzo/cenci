@@ -99,7 +99,7 @@ os.execlp("codex", "codex")
             for _ in range(80):
                 row = json.loads(cmd("herdr-core", "get", address, "--json"))
                 if row["state"] == "finished":
-                    assert state == "finished"
+                    assert state == "finished", (state, row.get("exit_code"))
                     return
                 if (row.get("status") or {}).get("state") == state and row.get("turn", 0) == turn:
                     return
@@ -114,8 +114,11 @@ os.execlp("codex", "codex")
         # the simulated worker's first request per turn makes a receipt.
         markers = {}
         lock = threading.Lock()
+        allow_reply = threading.Event()
 
         def yield_turn(action):
+            if action == "reply" and not allow_reply.wait(timeout=20):
+                raise RuntimeError("coordinator missed working state")
             with lock:
                 if action not in markers:
                     if action == "reply":
@@ -127,15 +130,25 @@ os.execlp("codex", "codex")
         cmd("node", route, "grant-refine", "42", handle, "new")
         cmd("node", route, "send", "42", handle,
             data=f"$cenci:refine 42 --delegated={handle} Apply orchestrate L stories.")
+        try:
+            wait("working", 0)
+            assert json.loads(cmd("node", route, "attention", "42", handle)) == []
+            assert json.loads(cmd("node", route, "read", "42", handle)) == {"state": "working"}
+        finally:
+            allow_reply.set()
         for turn, action in enumerate(("reply", "release"), 1):
             wait("done", turn)
-            screen = cmd("herdr-core", "read", address)
+            ready = json.loads(cmd("node", route, "attention", "42", handle))
+            assert ready == [dict(id="42", handle=handle, action="question")]
+            screen = cmd("node", route, "read", "42", handle)
             assert markers[action] in screen and "› Ask Codex to do anything" in screen
             result = cmd("node", route, action + "-refine", "42", handle, markers[action].split()[1],
                          data="Routine response" if turn == 1 else "")
             assert result == "submitted"
         wait("finished", 2)
-        print("Verified Codex reply and release without manual focus.")
+        ready = json.loads(cmd("node", route, "attention", "42", handle))
+        assert ready == [dict(id="42", handle=handle, action="handoff")]
+        print("Verified Codex attention, reply and release without manual focus.")
     finally:
         cmd("herdr-core", "server", "stop")
 

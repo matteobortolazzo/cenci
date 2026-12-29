@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assignment, command, createRecord, fingerprint, nonce, plans, readRecord, requireValid, ticket }
   from '../../../codex/handoff.mjs';
-import { core, finished, loadTerminal, prStages, reclaim, terminalName } from './herdr.mjs';
+import { core, finished, loadTerminal, prStages, reclaim, terminalName, workerAttention } from './herdr.mjs';
 import { resumeDigest } from './invocation.mjs';
 
 const actions = ['refine', 'implement', 'human', 'done', 'removed', 'resume', 'supervise', ...prStages];
@@ -164,14 +164,19 @@ function matching(trees, issue) {
 
 // A plan may be authorized before Phase 2 ever ran. Pin the absence of a
 // checkout too, so a newly arrived writer cannot turn this into an attach.
-function beforeFirstCheckout(main, issue, digest) {
+function beforeFirstCheckout(main, issue) {
   const check = JSON.parse(command('cenci', ['pipeline','plan-check',issue,'--require-authorized'], main));
   const p = check.pipeline;
+  const digest = check.plan?.authorizedSha256;
   requireValid(['resume','stale'].includes(check.decision) && check.plan?.ticketId === Number(issue)
-    && check.plan.authorizedSha256 === digest && Array.isArray(check.artifacts) && check.artifacts.length === 1
+    && typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)
+    && Array.isArray(check.artifacts) && check.artifacts.length === 1
+    && typeof check.artifacts[0] === 'string' && check.artifacts[0].trim()
+    && Array.isArray(check.warnings) && !check.warnings.length
     && Array.isArray(check.errors) && !check.errors.length
     && ['waiting_for_plan_approval','plan_approved'].includes(p?.stage) && p.worktreeRegistered === false
-    && p.worktreePath === undefined && p.branch === undefined && p.prUrl === undefined);
+    && p.worktreePath === undefined && p.branch === undefined && p.prUrl === undefined && p.prNumber === undefined);
+  return digest;
 }
 
 function snapshot(main, log) {
@@ -201,14 +206,19 @@ function snapshot(main, log) {
     live.set(r.id, detail);
     open++;
   }
-  const add = (row, action) => attention.push({ id: row.id, issue: row.issue, stage: row.stage, handle: row.handle, action });
+  const add = (row, action, extra) => attention.push({ id: row.id, issue: row.issue, stage: row.stage,
+    handle: row.handle, action, ...extra });
   for (const row of rows.values()) {
     const tab = live.get(row.id);
     live.delete(row.id);
     if (row.pending || tab || row.handle) {
+      let action;
       if (tab) {
-        const rec = row.handle && loadTerminal(main,row.id,row.handle);
-        if (!rec || rec.address !== tab.address || rec.created !== tab.created_ms || rec.pid !== tab.pid) {
+        try {
+          const rec = loadTerminal(main,row.id,row.handle);
+          requireValid(rec.stage === row.stage && rec.run === row.assignment);
+          action = workerAttention(tracked.get(tab.name), rec, tab);
+        } catch {
           busy.push([]);
           writers++;
           add(row,'reconcile');
@@ -225,11 +235,7 @@ function snapshot(main, log) {
           finished(main,r,row.handle);
           add(row,'handoff');
         } else { open++; add(row,'reconcile'); }
-      } else {
-        const state = tab.status?.state;
-        add(row, state === 'done' || state === 'blocked' ? 'question' :
-          state === 'working' ? 'monitor' : 'inspect');
-      }
+      } else if (action) add(row,action);
       continue;
     }
     if (row.aborted) { add(row,'reconcile'); continue; }
@@ -260,12 +266,25 @@ function snapshot(main, log) {
     const labels = new Set(issue.labels.map(l => l.name.toLowerCase()));
     if (!prStages.includes(row.stage)) {
       const heldLabels = ['input needed','in review','implemented','dispatch-failed','plan-invalid','reconcile-stuck'];
-      if (!row.reuse) heldLabels.push('planned');
       if (!row.reuse || row.reuse.first) heldLabels.push('working');
       if (heldLabels.some(label => labels.has(label)) || (row.reuse?.first && !labels.has('planned'))) {
         busy.push(row.paths);
         if (labels.has('working')) writers++;
         add(row,'reconcile');
+        continue;
+      }
+      if (!row.reuse && labels.has('planned')) {
+        // A Planned label alone says nothing about authorization. Offer a
+        // verified resume, keeping the reservation and admission checks.
+        busy.push(row.paths);
+        try {
+          const r = assignment(main, row.id);
+          requireValid(!grant.revoked && row.stage === 'implement' && row.assignment === r.run
+            && r.implementer === 'claude' && issue.sub_issues_summary?.total === 0);
+          add(row,'resume',{ authorizedSha256:beforeFirstCheckout(main,row.issue) });
+        } catch {
+          add(row,'reconcile');
+        }
         continue;
       }
       if (row.stage === 'implement' && (issue.sub_issues_summary?.total !== 0 ||
@@ -281,7 +300,7 @@ function snapshot(main, log) {
     writers++;
     attention.push({ id, action:'reconcile' });
   }
-  const priority = ['question','resume','handoff','reconcile','inspect','supervise','human','monitor'];
+  const priority = ['question','resume','handoff','reconcile','inspect','supervise','human'];
   attention.sort((a,b) => priority.indexOf(a.action) - priority.indexOf(b.action) || Number(a.id)-Number(b.id));
   const drain = open > grant.workers || writers > grant.implementations;
   let launch = null;
@@ -376,7 +395,7 @@ export function milestone(main, [op, number, ...args]) {
     const trees = matching(checkouts(main),a);
     if (!trees.length) {
       requireValid(assignment(main,a).implementer === 'claude');
-      beforeFirstCheckout(main,a,b);
+      requireValid(beforeFirstCheckout(main,a) === b);
       append({ op, issue:a, reuse:{ tree:fingerprint(JSON.stringify(trees)), plan:b, first:true } });
       return { pinned:true };
     }
@@ -410,7 +429,7 @@ export function admit(main, r, stage, invocation, argv) {
   host(main);
   requireValid(!log.grant.revoked && log.grant.repo === r.repo);
   const reuse = log.rows.get(r.id)?.reuse;
-  if (stage === 'implement' && reuse?.first) beforeFirstCheckout(main,r.id,reuse.plan);
+  if (stage === 'implement' && reuse?.first) requireValid(beforeFirstCheckout(main,r.id) === reuse.plan);
   const next = snapshot(main,log).launch;
   requireValid(next?.id === r.id && next.stage === stage && log.rows.get(next.issue).assignment === r.run);
   if (stage === 'implement' && reuse) requireValid(resumeDigest(main,r,invocation) === reuse.plan);

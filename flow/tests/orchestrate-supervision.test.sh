@@ -54,6 +54,7 @@ class Delegation(unittest.TestCase):
         scope = between(guide, "## Delegated decisions", "## Find the next action")
         decisions = dict(re.findall(r"\| ([^|]+?) \| ([^|]+?) \|", scope))
         for case, action in (("Routine choice", "Decide"),
+                             ("Routine refinement or plan", "Review"),
                              ("Eligible sizing or split", "Choose"),
                              ("Human-only gate", "Recommend"),
                              ("Unresolved material tradeoff", "Ask")):
@@ -73,12 +74,29 @@ class Delegation(unittest.TestCase):
     def test_handoffs_do_not_turn_into_idle_waits(self):
         loop = between(guide, "## Keep the run moving", "## Open a worker")
         for rule in ("before every wait", "Answer the live question", "next observation",
-                     "worker prompt", "once a minute", "immediately", "independent", "no progress",
+                     "Herdr", "immediately", "independent", "no progress",
                      "reconcile", "never wait silently"):
             with self.subTest(rule=rule):
                 self.assertIn(rule, loop)
         advance = between(guide, "## Advance and verify", "1. **Refine.**")
         self.assertIn("**Keep the run moving**", advance)
+
+    def test_foreground_wait_uses_core_attention_and_delegated_review(self):
+        loop = between(guide, "## Keep the run moving", "## Open a worker")
+        for rule in ("attention --wait", "working", "never read", "blocked", "done",
+                     "delegate-refine", "needs-input", "reconcile"):
+            self.assertIn(rule, loop.lower())
+        for old in ("read the active workers", "check interactive prompts", "including other batches and live prompts",
+                    "At most 60 seconds between observations"):
+            self.assertNotIn(old.lower(), loop.lower())
+        for client in ("SKILL.md", "codex.md"):
+            entry = " ".join((skill / client).read_text().split())
+            self.assertIn("routine refinement and plan approvals", entry)
+            self.assertIn("attention --wait", entry)
+            self.assertIn("working", entry)
+        policy = between(guide, "## Delegated decisions", "## Find the next action")
+        for rule in ("ordinary issue", "publication", "lean", "--require-authorized", "human-only"):
+            self.assertIn(rule, policy.lower())
 
     def test_early_tick_and_input_interrupt_a_long_supervisor_delay(self):
         wait = between(guide, "## Keep the run moving", "## Open a worker")

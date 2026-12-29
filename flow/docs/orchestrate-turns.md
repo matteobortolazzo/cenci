@@ -10,6 +10,20 @@ question. A lost host response can be reconciled by reading `question`
 again. A queued answer is evidence of publication only. Check the subsequent
 worker action for consumption.
 
+After pickup, `route.mjs attention <id> <handle> ...` checks the saved
+workers using Core metadata. With `--wait <seconds>` before the pairs it
+subscribes to [Core events](https://github.com/herdrdev/herdr-core/blob/v0.1.23/schema/README.md#events)
+first, so a change during setup is visible.
+Only affected workers need a closer look. A healthy working tab stays
+out of the results and still occupies its slot. A blocked helper takes
+priority over a working parent. A lost or replaced terminal needs
+reconciliation. Neither the snapshot nor the wait reads screen content.
+
+The coordinator reviews routine proposals against the user's scope. It
+uses the launch grant for delegated refinement and verifies the recorded
+plan digest for a Claude resume. A pending question, packet acknowledgement
+or Core status grants no authority.
+
 The inbox and single-use answer receipts live beside the private launch
 records in `.plans/`. They include question and answer text, assignment
 and session fingerprints, the Core turn and coordinator terminal when
@@ -23,6 +37,11 @@ Run `python3 flow/tests/orchestrate-core-smoke.py` from the repository root.
 It uses a disposable Git repository, an isolated Core session and a synthetic
 program that reports Claude Code states via OSC 7501. It uses no account,
 external repository, installed agent session or existing Core terminal.
+
+On Core 0.1.23 the wait returned an empty list while the reporter was
+working. A second wait woke before its deadline when the reporter
+finished its turn with a question. The hook delivered the answer and
+the reporter returned to idle after focus.
 
 On Core 0.1.20 a fresh terminal was live at turn 0 with no status. Both the
 visible-screen read and a read with 20 lines of history returned success
@@ -70,8 +89,10 @@ Codex 0.180.0 stayed in `done` after focus on Core 0.1.20. Run
 [explicit reply and release](../skills/orchestrate/references/coordinate.md#completed-codex-turns).
 The test uses the real interactive client and a private Core with a loopback
 model. A fixture simulates GitHub and the worker's pickup and handoff calls.
-It checks that one routine reply starts a second turn and that release
-finishes the terminal without manual focus. Core still protects drafts and
+With the same client on Core 0.1.23 the working tab stayed out of
+`attention`. The two completed turns each returned `question`, one
+routine reply started the second turn and release returned `handoff`
+without manual focus. Core still protects drafts and
 dialogs. Only use this procedure with exclusive control of the terminal.
 
 ## Reproduce milestone delivery

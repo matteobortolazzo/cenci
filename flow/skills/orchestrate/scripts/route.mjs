@@ -8,16 +8,17 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
 import { exchange } from './questions.mjs';
+import { attention } from './attention.mjs';
 import { focus } from './focus.mjs';
 import { delegatedMode } from '../../../codex/delegated-mode.mjs';
 import { checkSource, grantRefinement, inspectRefinement, reviseRefinement, revokeRefinement } from './refine-grant.mjs';
 import { encodePacket, packRefinement, refinementBudget, resumeRefinement, saveRefinement, stageRefinement,
   stagedPacket } from './refinement.mjs';
 import { actor, channel, core, CoreLookupError, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
-  release, respondRefinement, saveTerminal, send, tabArgs, terminalName, yieldRefinement } from './herdr.mjs';
+  release, respondRefinement, saveTerminal, send, tabArgs, terminalName, workerAttention, yieldRefinement } from './herdr.mjs';
 import { pickup, pickupDelegation, requirePickup, stageInvocation } from './invocation.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, delegatedHeader, fingerprint, header, nonce, plans,
-  readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
+  readRecord, requireDelegationPolicy, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const workerAgent = (r, stage) => stage === 'refine' ? r.refiner : r.implementer;
@@ -36,7 +37,13 @@ function savedRefinement(r) {
 
 function checkRefinement(r) {
   const status = savedRefinement(r);
-  if (status === 'planned') return 'await-human-apply';
+  if (status === 'planned') {
+    // An attended checkpoint can be adopted under a fresh grant. This is
+    // a routing hint only. The grant and worker recheck policy and identity.
+    try { requireDelegationPolicy(main); }
+    catch { return 'await-human-apply'; }
+    return 'delegate-refine';
+  }
   if (status === 'needs-input') return 'needs-input';
   if (status !== 'complete') return 'wait';
   const issue = JSON.parse(command('gh', ['issue', 'view', r.id, '--repo', r.repo, '--json', 'number,state,labels'], main));
@@ -55,7 +62,7 @@ function poll(id) {
   }
 }
 
-// A bounded wait returns control for prompt checks even on a quiet milestone.
+// Checkpoint waits are for rows without a live worker to follow through Core.
 // Both pending states remain live. A blocked or ready sibling wakes the batch.
 async function wait(ids, pending) {
   const deadline = Date.now() + 30000;
@@ -121,9 +128,9 @@ function terminal(id, handle, checking = () => {}) {
   const rec = loadTerminal(main, id, handle);
   const r = assignment(main, id, kind(rec.stage));
   checking('identity comparison');
-  const current = inspect(r, rec.stage, rec.address);
-  requireValid(JSON.stringify(current) === JSON.stringify(rec));
-  return current.address;
+  const action = workerAttention(r, rec);
+  requireValid(action !== 'handoff');
+  return { address: rec.address, action };
 }
 
 class ReadFailure extends Error {}
@@ -135,11 +142,16 @@ function readScreen(id, handle) {
   let after = '';
   const verify = () => terminal(id, handle, name => { step = name; });
   try {
-    const address = verify();
+    const { address, action } = verify();
+    // A worker can resume between notification and inspection. Don't read
+    // a running tab or return stale prompt text if it resumed during read.
+    if (!action) return { state: 'working' };
     step = 'Core read';
     const screen = core('read', address);
     after = 'post-read ';
-    requireValid(verify() === address);
+    const current = verify();
+    requireValid(current.address === address);
+    if (!current.action) return { state: 'working' };
     return screen.trim();
   } catch (error) {
     throw new ReadFailure(after + (error instanceof CoreLookupError ? 'Core lookup' : step));
@@ -267,6 +279,8 @@ function cli([op, ...args]) {
     case 'check':
       requireValid(args.length === 2 || args.length === 3);
       return checkProposal(a, b, c);
+    case 'attention':
+      return attention(main, args);
     case 'poll':
       requireValid(args.length > 0 && args.every(ticket));
       return args.map(poll);
@@ -320,7 +334,7 @@ function cli([op, ...args]) {
       return open(a, b, c);
     case 'inspect':
       count(2);
-      return terminal(a, b);
+      return terminal(a, b).address;
     case 'recover':
       count(2);
       requireValid(!process.env.CENCI_SANDBOX);
