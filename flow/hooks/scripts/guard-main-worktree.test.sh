@@ -3203,6 +3203,8 @@ rg_new_run() {
 # manifest: 2/4 are this guard's main-worktree probes, 1/3 the .env probes.
 rg_write_probes() {
     local run="$1" hex="$2"
+    # plan records physical paths even when /var or /tmp is a symlink.
+    run="$(cd "${run}" && pwd -P)" || exit 1
     {
         printf 'V1\nHEX\t%s\nMAIN\t%s\n' "${hex}" "${RG_ROOT}"
         printf 'PROBE\t1\tapply_patch\tcheck-sensitive-files\tWrite|Edit\t%s/write-edit-1.env\n' "${run}"

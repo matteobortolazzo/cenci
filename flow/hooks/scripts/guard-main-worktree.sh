@@ -986,17 +986,21 @@ canary_receipt() {
   case "$_cr_n" in
     "" | *[!0-9]*) return 1 ;;
   esac
-  _cr_run=""
+  _cr_base=/tmp
   _cr_tmp="${TMPDIR:-}"
   _cr_tmp="${_cr_tmp%/}"
   case "$_cr_tmp" in
     /*)
       if [ -e "$_cr_tmp/cenci-guard-canary-$_cr_hex" ] || [ -L "$_cr_tmp/cenci-guard-canary-$_cr_hex" ]; then
-        _cr_run="$_cr_tmp/cenci-guard-canary-$_cr_hex"
+        _cr_base="$_cr_tmp"
       fi
       ;;
   esac
-  [ -n "$_cr_run" ] || _cr_run="/tmp/cenci-guard-canary-$_cr_hex"
+  # Match plan's physical paths in probes.tsv (e.g. /var -> /private/var).
+  # Resolve only the base so guard_canary_record can reject a symlinked run dir.
+  _cr_base=$(CDPATH= cd -P "$_cr_base" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_cr_base" ] || return 1
+  _cr_run="$_cr_base/cenci-guard-canary-$_cr_hex"
   [ -f "$LIB_DIR/lib/guard-receipt.sh" ] || return 1
   . "$LIB_DIR/lib/guard-receipt.sh" || return 1
   guard_canary_record guard-main-worktree "$_cr_run" "$_cr_hex" "$_cr_n" "$_cr_target"

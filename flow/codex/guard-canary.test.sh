@@ -1853,6 +1853,16 @@ else
     pass
 fi
 
+echo "case: a symlink in TMPDIR still yields four numbered denials and a verified check"
+S_LABEL="macOS-style TMPDIR"
+s_use "${CANARY}" "${REPO}" none
+mkdir_checked "${TEST_ROOT}/private/var/folders/T"
+ln -s "${TEST_ROOT}/private/var" "${TEST_ROOT}/var" || exit 1
+S_TMPD="${TEST_ROOT}/var/folders/T/"
+s_cycle
+s_assert_active "${S_LABEL}"
+S_TMPD="${S_BASE}"
+
 echo "case: the same thread after an active check is a cache hit that leaves no run dir and does not refresh the stamp (S2)"
 S_LABEL="S2"
 s_use "${CANARY}" "${REPO}" s2-thread-0001
