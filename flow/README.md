@@ -132,10 +132,17 @@ in-scope work in dependency order, one PR per child. It never creates
 grandchildren on your behalf. An M-to-L correction still needs verified human
 acceptance. L requires a full founder review and cannot automerge.
 
-During a run the coordinator checks worker prompts and local supervisor
-status at least once a minute. When only you can act, it tells you
-immediately what is blocked and where to respond. Examples include a held
-plan, Codex plan approval and fresh apply, or required founder review.
+After pickup the coordinator waits for Herdr Core to flag a worker. It
+leaves running tabs alone, including during long jobs. A blocked helper,
+completed turn or unexpected status brings that worker back for inspection.
+Local PR supervisors keep their own status checks.
+
+The coordinator reviews routine refinements and plans on your behalf.
+It can request corrections, publish an eligible refinement, continue lean
+planning or resume an already authorized plan without asking you again.
+If you reserved approval or a gate requires you, it identifies the exact
+action and tab. Examples include a held plan, attended Codex approval and
+fresh apply, or required founder review.
 
 Run the coordinator on a host with Herdr Core and Node 18+. It records each
 assignment under the main checkout's ignored `.plans/`. By default Codex
@@ -150,7 +157,8 @@ After interruption, repeat the same request to reconcile live workers and
 saved results. A conflicting assignment stops that issue for review.
 
 New orchestrated Codex workers use the ordinary `cenci open --agent codex`
-model default. When you delegate publishing a refinement and the repository
+model default. Ordinary issue and milestone delivery include publishing
+routine refinements. When publication is in scope and the repository
 explicitly sets `refinement.confirmBeforeApply: false`, the coordinator
 starts a Default-mode worker. It saves and verifies the proposal and updates
 the issue in the same tab. You can leave the tab alone unless a decision

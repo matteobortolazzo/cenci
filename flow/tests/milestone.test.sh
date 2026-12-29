@@ -99,7 +99,20 @@ else: sys.exit(8)
         status=self.ms('next')
         self.assertEqual(status['open'],5)
         self.assertIsNone(status['launch'])
-        self.assertEqual(status['attention'][0]['id'],'4')
+        self.assertEqual([(r['id'],r['action']) for r in status['attention']],
+                         [('4','question'),('6','question'),('7','inspect')])
+        self.assertEqual(status['writers'],2)
+        pairs = [part for i in ('1','4','6','7','8') for part in (i,status['progress'][i]['handle'])]
+        tabs[0]['created_ms']+=1
+        self.write('tabs',tabs)
+        ready=json.loads(self.call('attention',*pairs))
+        self.assertEqual([(r['id'],r['action']) for r in ready],
+                         [('1','reconcile'),('4','question'),('6','question'),('7','inspect')])
+        tabs[0]['created_ms']-=1
+        # A helper can be waiting for input while its parent is still working.
+        tabs[0]['records']={'helper':dict(state='blocked')}
+        self.write('tabs',tabs)
+        self.assertEqual(self.ms('next')['attention'][0]['id'],'1')
         self.ms('limits',2,1)
         self.assertTrue(self.ms('next')['drain'])
         self.call('open',9,'refine','standard',ok=False)
@@ -123,7 +136,10 @@ else: sys.exit(8)
         subprocess.run(['node',route,'register','1','implement','claude','herdr'],env=env,cwd=self.root,
                        capture_output=True,check=True)
         handle=self.ms('recover',1)['handle']
-        self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
+        recovered=self.ms('next')
+        self.assertEqual(recovered['progress']['1']['handle'],handle)
+        self.assertEqual(recovered['attention'],[])
+        self.assertEqual((recovered['open'],recovered['writers']),(1,1))
         self.assertEqual(len(self.tabs()),1)
 
     def test_lost_launch_finishes_before_reconciliation(self):
@@ -250,21 +266,32 @@ else: sys.exit(8)
         labels=self.issues[0]['labels']
         labels.append(dict(name='Planned'))
         self.write('issues',self.issues)
-        self.assertIsNone(self.ms('next')['launch'])
         self.stub('cenci', """
 assert sys.argv[1:]==['pipeline','plan-check','1','--require-authorized']
 print(Path('check').read_text())
 """)
+        self.assertIsNone(self.ms('next')['launch'])
         pin='a'*64
         pipeline=dict(stage='waiting_for_plan_approval',worktreeRegistered=False)
         result=dict(decision='resume',plan=dict(ticketId=1,authorizedSha256=pin),pipeline=pipeline,
-                    artifacts=['.plans/1-story.md'],errors=[])
+                    artifacts=['.plans/1-story.md'],warnings=[],errors=[])
         for bad in [dict(decision='none'), dict(artifacts=[]), dict(pipeline=dict(pipeline,branch='feature/1-other')),
+                    dict(artifacts=[None]), dict(pipeline=dict(pipeline,prNumber=73)), dict(warnings=['ambiguous']),
+                    dict(plan=dict(ticketId=1)), dict(plan=dict(ticketId=1,authorizedSha256='bad')),
+                    dict(plan=dict(ticketId=2,authorizedSha256=pin)),
                     dict(pipeline=dict(pipeline,worktreeRegistered=True)), dict(errors=['held'])]:
             self.write('check',dict(result,**bad))
+            blocked=self.ms('next')
+            self.assertIsNone(blocked['launch'])
+            self.assertEqual(blocked['attention'][0]['action'],'reconcile')
+            self.assertNotIn('authorizedSha256',blocked['attention'][0])
             self.ms('reuse',1,pin,ok=False)
         self.write('check',result)
-        self.ms('reuse',1,pin)
+        ready=self.ms('next')
+        self.assertIsNone(ready['launch'])
+        row=ready['attention'][0]
+        self.assertEqual((row['action'], row['authorizedSha256']),('resume',pin))
+        self.ms('reuse',1,row['authorizedSha256'])
         self.assertEqual(self.ms('next')['launch']['id'],'1')
         for label in ('Working','Input Needed'):
             labels.append(dict(name=label))
@@ -290,7 +317,7 @@ print(Path('check').read_text())
         self.issues[0]['labels'].append(dict(name='Planned'))
         self.write('issues',self.issues)
         self.stub('cenci', """print(json.dumps(dict(decision='stale',plan=dict(ticketId=1,authorizedSha256='a'*64),
-            pipeline=dict(stage='plan_approved',worktreeRegistered=False),artifacts=['p'],errors=[])))""")
+            pipeline=dict(stage='plan_approved',worktreeRegistered=False),artifacts=['p'],warnings=[],errors=[])))""")
         self.ms('reuse',1,'a'*64)
         self.git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','base')
         self.git('worktree','add','-qb','feature/1-existing','.worktrees/1-existing')
@@ -318,8 +345,10 @@ print(Path('check').read_text())
         self.prepare(2,['other'])
         self.assertIsNone(self.ms('next')['launch'])
         self.assertEqual(self.ms('recover',1)['handle'],handle)
-        self.assertEqual(self.ms('next')['attention'][0]['handle'],handle)
-        self.assertEqual(self.ms('next')['launch']['id'],'2')
+        state=self.ms('next')
+        self.assertEqual(state['progress']['1']['handle'],handle)
+        self.assertEqual(state['attention'],[])
+        self.assertEqual(state['launch']['id'],'2')
         self.call('open',1,'implement','standard',ok=False)
         self.assertEqual(len(self.tabs()),1)
         def verify():

@@ -40,12 +40,13 @@ def main(root):
     try:
         reporter = r'''
 import json, os, subprocess, sys, time, tty
-route, hook = sys.argv[1:]
+route, hook, signal = sys.argv[1:]
 launch = subprocess.check_output(["node", route, "register", "42", "implement", "claude", "herdr"],
                                  text=True).strip()
-time.sleep(1)
 print("\x1b]7501;state=working:app=claude-code\x07", flush=True)
-time.sleep(.4)
+while not os.path.exists(signal):
+    time.sleep(.05)
+time.sleep(.8)
 message = "CENCI-QUESTION\n1. Which test? Integration or unit"
 print(message + "\n❯ \x1b]7501;state=done:app=claude-code\x07", flush=True)
 event = dict(hook_event_name="Stop", session_id="isolated", last_assistant_message=message)
@@ -60,33 +61,39 @@ if result.returncode == 2 and "1. Integration." in result.stderr:
     print("\x1b[?1004h\r\nHook delivered the coordinator reply\r\n❯ \x1b]7501;state=done:app=claude-code\x07", flush=True)
     if os.read(0, 100) == b"\x1b[I":
         print("\x1b]7501;state=idle:app=claude-code\x07", flush=True)
-time.sleep(5)
+time.sleep(30)
 '''
+        signal = Path(root) / "ask"
         address = json.loads(hc("run", "--bg", "--json", "--no-parent", "--name", "cenci-" + binding["run"][:20],
-                                "--", sys.executable, "-c", reporter, str(route), str(scripts / "question-hook.mjs")).stdout)["address"]
+                                "--", sys.executable, "-c", reporter, str(route), str(scripts / "question-hook.mjs"),
+                                str(signal)).stdout)["address"]
         handle = run("node", "--input-type=module", "-e", """
             const [module, binding, address] = process.argv.slice(1);
             const { inspect, saveTerminal } = await import(module);
             console.log(saveTerminal(process.cwd(), inspect(JSON.parse(binding), 'implement', address)));
         """, str(scripts / "herdr.mjs"), json.dumps(binding), address)
         assert call("inspect", "42", handle) == address
-        print("first screen", call("read", "42", handle))
-        for i in range(60):
-            row = json.loads(hc("get", address, "--json").stdout)
-            status = row.get("status") or {}
-            if i == 0 or status.get("state") == "done":
-                print(row["state"], row.get("turn"), status)
-                for args in ((), ("--lines", "20"), ("--json",)):
-                    read = hc("read", address, *args, check=False)
-                    print("read", args, read.returncode, read.stdout.strip()[:400])
-            if status.get("state") == "done":
-                result = hc("send", "--if", "idle", "--", address, "Use integration.", check=False)
-                print("send --if idle", result.returncode, result.stdout, result.stderr)
-                assert result.returncode == 10 and "status_mismatch" in result.stderr
+        for _ in range(60):
+            status = json.loads(hc("get", address, "--json").stdout).get("status") or {}
+            if status.get("state") == "working":
                 break
             time.sleep(.1)
         else:
-            raise RuntimeError("missing done")
+            raise RuntimeError("missing working")
+        assert json.loads(call("read", "42", handle)) == {"state": "working"}
+        assert json.loads(call("attention", "--wait", "1", "42", handle)) == []
+        signal.touch()
+        started = time.monotonic()
+        ready = json.loads(call("attention", "--wait", "8", "42", handle))
+        assert ready == [dict(id="42", handle=handle, action="question")]
+        assert time.monotonic() - started < 7, "question detected only at timeout"
+        print("Verified quiet wait and early wake on a worker question.")
+        for args in ((), ("--lines", "20"), ("--json",)):
+            read = hc("read", address, *args, check=False)
+            print("read", args, read.returncode, read.stdout.strip()[:400])
+        result = hc("send", "--if", "idle", "--", address, "Use integration.", check=False)
+        print("send --if idle", result.returncode, result.stdout, result.stderr)
+        assert result.returncode == 10 and "status_mismatch" in result.stderr
         for _ in range(20):
             request = json.loads(call("question", "42", handle))
             if request:
@@ -107,7 +114,7 @@ time.sleep(5)
             assert call("focus", "42", handle) == "idle"
         finally:
             after = json.loads(hc("get", address, "--json").stdout)
-            print("after viewer", after.get("turn"), after.get("status", {}).get("state"))
+            print("after viewer", after.get("turn"), (after.get("status") or {}).get("state"))
         print("Verified viewer focus and reporter transition to idle.")
     finally:
         hc("server", "stop")

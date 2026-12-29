@@ -18,14 +18,19 @@ and no `check`; never reuse a remembered status.
 
 Follow `references/coordinate.md` beside this file. Resolve **Delegated decisions**
 first and **Keep the run moving** through every handoff. Decide routine worker
-questions, eligible L stories and splits yourself. Default to Codex for refinement
-and Claude for all other worker stages. Execute an authorized
+questions, eligible L stories and splits yourself. Own routine refinement
+and plan approvals within scope. Review the proposal, request corrections
+or continue through delegated publication and authorized implementation
+without asking again. Default to Codex for refinement and Claude for all
+other worker stages. Execute an authorized
 merge as soon as its gates pass. Surface human-only actions immediately in
 the root conversation through the client's available user-input mechanism.
 
 For milestone delivery, follow **Milestone scheduling** in the shared guide.
 Use the durable grant, service live questions and resume existing work first.
 Run eligible implementation ahead of new refinement.
+After pickup use `route.mjs attention --wait` for issue, PR and milestone
+workers. Leave `working` tabs alone. Read only the flagged tab when needed.
 
 Never use `cenci run` on a bound target. It lacks coordinator registration.
 To return to standalone runs, follow the owner's release procedure in
@@ -37,7 +42,7 @@ installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
 tab in the caller's space through `scripts/open.sh` and the audited cenci
 sandbox. Immediately follow **Start and verify the worker**. For Claude,
 use `invoke` with the authorized workflow on stdin at launch. For Codex,
-use `send` at the verified prompt. Check `delivery` and `read` for pickup.
+use `send` at the verified prompt. Check `delivery` and workflow evidence for pickup.
 Require `picked-up` for Claude and delegated Codex refinement. Use **Delegated Codex refinement** when
 eligible. Use the same procedure to grant, revoke or transfer refinement
 publication for a verified draft or checkpoint. Leave attended Codex persist
@@ -63,8 +68,10 @@ and approval handoff below. At the verified attended Codex prompt enter
 `/plan $cenci:address-review 73` for the selected stage. For draft-only
 publication use the command in **Hand off a draft** instead.
 
-Follow the `codex-runtime` **Approved-plan handoff**. Verify the complete
-`CENCI-HANDOFF` line inside the proposal before presenting it. Give the
+Only for attended Codex work, follow the `codex-runtime` **Approved-plan handoff**.
+Never apply this handoff to delegated refinement or to Claude planning.
+Verify the complete `CENCI-HANDOFF` line inside the proposal before
+presenting it. Give the
 human the explicit same-session Default-mode `persist` command. Never
 recommend a generic implementation button or infer retained context from
 its wording. Only a human issues

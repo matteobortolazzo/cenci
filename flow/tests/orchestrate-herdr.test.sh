@@ -150,7 +150,7 @@ esac
     def open(self, **kw):
         return self.cli("open", "42", "refine", "standard", **kw)
 
-    def start_refinement(self, client="codex"):
+    def prepare_refinement(self, client="codex"):
         self.invoke("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                     "commit", "-qm", "seed", "--allow-empty")
         self.issue = "42" if client == "codex" else "43"
@@ -167,6 +167,9 @@ cat issue""")
         self.source = dict(number=int(self.issue), title="Demo", body="Keep this scope",
                            updatedAt="2026-03-19T10:00:00Z", state="OPEN", labels=[])
         (self.root / "issue").write_text(json.dumps(self.source))
+
+    def start_refinement(self, client="codex"):
+        self.prepare_refinement(client)
         self.handle = self.cli("open", self.issue, "refine", "standard")
         self.notes = dict(answers=["Q1 → local only"], decisions=["No polling"],
                           assumptions=["Linux and macOS"], investigation=["Existing retry is idempotent"],
@@ -894,6 +897,9 @@ esac
         self.cli("exit", "42", h, ok=False)
 
     def test_following_the_documented_example_starts_the_assigned_workflow(self):
+        self.prepare_refinement()
+        self.policy(False)
+        self.env["CODEX_THREAD_ID"] = "coordinator-original"
         guide = (route.parents[1] / "references/coordinate.md").read_text()
         example = guide.split("**Codex.** Opening a tab")[1].split("### Recovery and release\n")[0]
         steps = []
@@ -909,14 +915,127 @@ esac
                 data, argv = argv[2], argv[4:]
             self.assertEqual(argv[:2], ["node", "<installed-helper>/route.mjs"])
             args = [handle if arg == "<handle>" else arg for arg in argv[2:]]
+            if handle:
+                data = data.replace("<handle>", handle)
             result = self.cli(*args, data=data)
             steps.append(args[0])
             if args[0] == "open":
                 handle = result
             if args[0] == "send":
                 self.assertTrue((self.root / "sent").read_text().startswith(
-                    "/plan $cenci:refine 42 Apply orchestrate L stories."))
-        self.assertEqual(steps, ["bind", "open", "inspect", "read", "delivery", "send", "delivery", "read"])
+                    f"$cenci:refine 42 --delegated={handle} Apply orchestrate L stories."))
+        self.assertEqual(steps, ["bind", "inspect-refine", "open", "inspect", "read", "delivery",
+                                 "grant-refine", "send", "delivery"])
+        self.assertIn("phase=delegated", self.worker_cli("delegated-refine", "42", handle))
+
+    def test_attention_reports_only_actionable_workers_without_reading_the_screen(self):
+        handle = self.open()
+        (self.root / "read-error").touch()
+        pins = self.root / "pins"
+        pins.write_text("")
+        def attention(**changes):
+            self.save(**changes)
+            return json.loads(self.cli("attention", "42", handle))
+        working = dict(app="codex", state="working", message="private")
+        for _ in range(2):
+            self.assertEqual(attention(status=working), [])
+        self.assertEqual(attention(status=working, records={"task": dict(state="working")}), [])
+        for state, action in [("done", "question"), ("blocked", "question"), ("idle", "inspect"),
+                              ("error", "inspect"), (None, "inspect")]:
+            with self.subTest(state=state):
+                status = state and dict(app="codex", state=state, message="private")
+                self.assertEqual(attention(status=status), [dict(id="42", handle=handle, action=action)])
+        self.assertEqual(attention(status=working, records={"task": dict(state="blocked")})[0]["action"], "question")
+        self.assertEqual(attention(state="finished")[0]["action"], "handoff")
+        for change in (dict(created_ms=1), dict(pid=1), dict(name="other"), dict(state="lost"),
+                       dict(status=dict(app="claude-code", state="working"))):
+            self.assertEqual(attention(**dict(dict(status=working), **change))[0]["action"], "reconcile")
+        (self.root / "lookup-error").touch()
+        self.assertEqual(attention(status=working)[0]["action"], "reconcile")
+        self.assertEqual({line.split()[0] for line in pins.read_text().splitlines()}, {"get"})
+        self.cli("attention", ok=False)
+        self.cli("attention", "42", ok=False)
+        self.cli("attention", "42", "not-a-handle", ok=False)
+        self.cli("attention", "--wait", "301", "42", handle, ok=False)
+
+    def test_read_skips_a_worker_that_resumed_after_the_attention_event(self):
+        handle = self.open()
+        self.save(status=dict(app="codex", state="done"))
+        self.assertEqual(json.loads(self.cli("attention", "42", handle))[0]["action"], "question")
+        self.save(status=dict(app="codex", state="working"))
+        self.assertEqual(json.loads(self.cli("read", "42", handle)), {"state": "working"})
+        self.assertNotIn("read ", (self.root / "pins").read_text())
+        (self.root / "terminal").rename(self.root / "next-terminal")
+        self.save(status=dict(app="codex", state="done"))
+        self.assertEqual(json.loads(self.cli("read", "42", handle)), {"state": "working"})
+        self.save(status=dict(app="codex", state="working"), records={"helper": dict(state="blocked")})
+        self.assertEqual(self.cli("read", "42", handle), "verified prompt")
+
+    def events(self, body):
+        (self.root / "viewer.py").write_text("""
+import json, os, sys, time
+from pathlib import Path
+Path("viewer-pid").write_text(str(os.getpid()))
+def answer(method, result):
+    request = json.loads(input())
+    assert request["method"] == method
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+def notify(seq, address):
+    params = dict(seq=seq, type="status", terminal=address, data=dict(status=dict(state="blocked")))
+    print(json.dumps(dict(jsonrpc="2.0", method="event", params=params)), flush=True)
+answer("hello", dict(generation=1))
+answer("events.subscribe", dict(seq=1, terminals=[json.loads(Path("terminal").read_text())]))
+while "get " not in Path("pins").read_text():
+    time.sleep(.01)
+""" + body)
+        (self.root / "pins").write_text("")
+
+    def test_wait_for_core_attention_ignores_other_tabs_and_rechecks_the_exact_worker(self):
+        handle = self.open()
+        self.save(status=dict(app="codex", state="working"))
+        self.events("""
+notify(2, "t9")
+time.sleep(.1)
+tab = json.loads(Path("terminal").read_text())
+tab.update(status=dict(app="codex", state="blocked", message="private"))
+Path("terminal").write_text(json.dumps(tab))
+notify(3, "t1")
+sys.stdin.read()
+""")
+        result = self.cli("attention", "--wait", "3", "42", handle)
+        self.assertEqual(json.loads(result), [dict(id="42", handle=handle, action="question")])
+        # One initial check, then only the target's event needs another get.
+        self.assertEqual([line.split()[0] for line in (self.root / "pins").read_text().splitlines()],
+                         ["connect","get","get"])
+
+    def test_quiet_wait_closes_the_subscription_and_stream_errors_are_not_success(self):
+        handle = self.open()
+        self.save(status=dict(app="codex", state="working"))
+        self.events('print(json.dumps(dict(method="heartbeat", params=dict(seq=1))), flush=True)\nsys.stdin.read()')
+        started = time.monotonic()
+        self.assertEqual(self.cli("attention", "--wait", "1", "42", handle), "[]")
+        self.assertGreaterEqual(time.monotonic() - started, 0.9)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "viewer-pid").read_text()), 0)
+        for body in ("", "print('not JSON')"):
+            self.events(body)
+            self.cli("attention", "--wait", "2", "42", handle, ok=False)
+            self.assertNotIn("read ", (self.root / "pins").read_text())
+
+    def test_missed_event_reconciles_identity_without_reading_replacement(self):
+        handle = self.open()
+        self.save(status=dict(app="codex", state="working"))
+        self.events("""
+time.sleep(.15)
+tab = json.loads(Path("terminal").read_text())
+tab.update(created_ms=1)
+Path("terminal").write_text(json.dumps(tab))
+print(json.dumps(dict(method="missed", params=dict(seq=9, terminals=[tab]))), flush=True)
+sys.stdin.read()
+""")
+        result = self.cli("attention", "--wait", "3", "42", handle)
+        self.assertEqual(json.loads(result), [dict(id="42", handle=handle, action="reconcile")])
+        self.assertNotIn("read ", (self.root / "pins").read_text())
 
     def test_core_calls_drop_the_inherited_repository_pin(self):
         cases = (

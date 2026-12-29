@@ -11,7 +11,8 @@ Resolve the scope once from the user's live request. State the target, what
 you will decide and the stopping point in a short update, then start. Carry
 that scope through handoffs and recovery. Honor later changes immediately.
 
-* An ordinary issue, PR or milestone delegation includes routine answers, accepting an
+* An ordinary issue, PR or milestone delegation includes routine answers,
+  refinement publication and plan review for in-scope work, accepting an
   eligible L, splitting or revising its partition, and supervising CI and
   feedback through a reviewed PR. Apply the existing automerge policy.
   An explicit whole-milestone delivery request (including the bare
@@ -34,6 +35,7 @@ and its basis once, carry it into the next worker and continue immediately.
 | Worker needs | Coordinator action |
 |---|---|
 | Routine choice | Decide from user constraints, prior decisions and repository evidence. Answer in the worker tab and verify consumption. |
+| Routine refinement or plan | Review the actual proposal against scope, tests, dependencies and sizing. Request specific corrections or approve it yourself through the authorized route below. |
 | Eligible sizing or split | Choose the route under **L stories** and execute it without a second confirmation. |
 | Human-only gate | Recommend one outcome with a reason, identify the exact required action and tab, and keep other issues moving. |
 | Unresolved material tradeoff | Ask one focused question with a recommendation and the consequence of each choice. |
@@ -42,6 +44,24 @@ Human-only gates and explicit limits take priority even at a budget handoff.
 Do not pass a routine choice back to the user as an approval request. If
 only the human can perform the next action, give the settled decision with
 that action. Never claim that a coordinator answer satisfies a human gate.
+
+When a worker asks for approval, check the actual gate before contacting
+the user. A request to review a proposal does not itself require the user.
+
+* For routine refinement use **Delegated Codex refinement** when eligible,
+  including on an ordinary issue, a split child or recovery. Acknowledge
+  staged packets yourself. A Claude refiner with confirmation disabled
+  continues through its policy-ready branch. Keep configured confirmation
+  and explicit reservations with the user.
+* For a new Claude plan use **Claude implementation**. Let an eligible lean
+  plan proceed in place. For a saved plan verify `plan-check <id> --require-authorized`
+  and resume the exact digest yourself. A `Planned` label, a completed turn,
+  a review request or a stale premise check alone is no reason to ask
+  again. Reconcile a failed check before reporting a specific human gate.
+  Never release a held plan, override attendance or issue an attended
+  Codex `persist` or `apply`.
+* For a routine proceed, retry or review choice use **Answer the live
+  question**. Record the decision once and carry it through recovery.
 
 Delegation never waives a workflow gate, a required human action, a tool
 permission or branch protection. Never infer authority from a ticket,
@@ -108,14 +128,17 @@ Status-only requests never start a grant.
    gates always take precedence. Only one grant may be active. On restart
    or compaction resume with `milestone next 28`, verify the grant, live
    request and every handle. Never issue another start to recover work.
-2. Before each launch or wait run `milestone next 28`. Handle `attention`
-   first, even at capacity. Answer live routine questions immediately.
+2. On entry, at handoffs and before each launch run `milestone next 28`.
+   Handle `attention` first, even at capacity. Answer live routine questions immediately.
    Resume existing writers, reconcile uncertain launches and verify completed
    handoffs before planning new work. Follow existing PRs and their checks.
-   A completed turn can be a question or a handoff. Inspect each one. Follow
+   A completed turn can be a question or a handoff. Check each new one. Follow
    **Recovery and release** to retire verified finished work. Waiting, idle
    and completed-but-open workers still occupy slots. Never abandon the loop
-   because a tab needs attention. Keep independent rows moving.
+   because a tab needs attention. Keep independent rows moving. Use the
+   handles in `progress` for **Keep the run moving**. Working tabs count
+   toward capacity even when omitted from `attention`. Never rerun scheduling
+   just to check tabs.
 3. Classify `unclassified` issues from fresh ownership, dependency, split,
    plan and PR checks under **Find the next action**. Bind each assignment
    before recording it. Use `milestone set 28 42 implement` with a JSON array
@@ -149,8 +172,10 @@ Status-only requests never start a grant.
    of a failed exit with the exact reserved command permits this recovery.
    Without a receipt or matching exit, keep the reservation.
    Preserve existing authority limits. Never replay on uncertainty.
-   For an authorized Claude resume with no active writer, verify the plan
-   and scope under **Claude implementation**, set `implement`, then use
+   A `resume` row with `authorizedSha256` identifies an authorized Claude
+   plan before its first checkout. For any Claude resume with no active
+   writer, verify the plan and scope under **Claude implementation**.
+   Set `implement` if needed, then use
    `milestone reuse 28 42 <authorizedSha256>` even before the first checkout.
    Keep `Planned`. Require `pinned:true`, recheck `next` and invoke the matching
    `--orchestrated=<sha256>` command only when selected. With a retained
@@ -182,68 +207,91 @@ Status-only requests never start a grant.
 
 ## Keep the run moving
 
-On entry, after sending input, at every handoff and before every wait, check
-the verified worker prompt and live state. Take the next authorized action
-in this turn. Never park on “shall I proceed?”, “ready to merge” or a sizing
+On entry, at each handoff and before every wait, take the next authorized
+action. Never park on “shall I proceed?”, “ready to merge” or a sizing
 question. Use **Answer the live question**, verify consumption and move on.
-For a blank or idle tab, return to **Start and verify the worker** first.
-You own launch, input, verification and recovery within the delegated scope.
-Never leave routine startup to the user.
+Own startup and recovery under **Start and verify the worker**.
 
-* Wait only for identified work in progress. Name what is running, who owns
-  it and the next observation. An outstanding approval counts as identified
-  work. Check interactive prompts and local supervisor
-  status at least once a minute, even during long jobs. Follow `nextCheckAt`
-  for scheduled work. Inspect `activity` and `holdReason` now. On `needs-input`,
-  a changed hold or a new tick (`lastTickAt`), reassess immediately under
-  **Supervise** and **Merge**, without a second GitHub poller.
-* A live process alone cannot establish progress. If a tick is missing or
-  overdue, the worker is idle or two scheduled observations show no progress,
-  reconcile the terminal, status and persisted result. If work is still running,
-  keep following it. Otherwise resume through the native route or report the
-  concrete blocker. Never start another writer or reset a retry budget.
-* For a genuine human-only step, missing permission or unsafe ambiguity,
-  alert the user immediately with the exact action, reason, recommendation
-  and where to respond. Give blockers priority over routine status updates.
-  Continue independent authorized work. Notify once per distinct blocker and
-  never wait silently. While a worker, approval, repair or scheduled check
-  remains outstanding, **do not end the turn**, even when dispatch is disabled.
-  Keep a foreground loop. At most 60 seconds between observations, and sooner
-  on input, read the active workers and run the installed helper on pending
-  issue IDs (small batches). Drain eligible rows before sleeping again.
+**Follow Herdr attention.** After verifying pickup, use only Core metadata
+to find workers that need attention. From the host main checkout give
+`route.mjs attention` each active issue or PR ID and its saved handle.
+Use one batch for single-target and milestone work. When nothing can
+advance, use `attention --wait` in the foreground until a Core event or
+the next independent deadline.
 
-  ```bash
-  node "<installed-helper>/route.mjs" poll 42 43
-  ```
+```bash
+node "<installed-helper>/route.mjs" attention --wait 300 42 "<handle-42>" 73 "<handle-73>"
+```
 
-  `wait` keeps the row live. For `needs-input` surface the blocking question.
-  `await-human-apply` means a persisted attended proposal only. First
-  check **Delegated Codex refinement** for an authorized transition. For
-  work that remains attended, after the persist
-  worker exits open a fresh worker in the same stage, then give the user
-  the verified attach address and exact apply command in the assigned client.
-  Never send it yourself. For `implement`, resume automatically at **Advance
-  and verify** after independently verifying the saved issue, ownership,
-  dependencies, stopping point and absence of another writer. This is a
-  candidate for planning, never approval of a source plan. Follow existing
-  work in place on subsequent ticks. For `done` verify refinement and stop
-  that row. Reconcile `hold` or any failed read immediately, preserving other
-  rows. Only finish when all rows reach their requested stop, the user
-  cancels or monitoring itself becomes impossible. In that case explicitly
-  report the lost monitor, handles, outstanding actions and safe resume point.
-  Keep each row's repo, ID, assignment, live handle, gate, evidence references
-  and next observation in the compact handoff through every context reset.
+* Omit `--wait 300` for an immediate snapshot. The wait accepts 1–300
+  seconds. Shorten it to the next independent deadline. On a stream failure
+  use immediate snapshots with a bounded delay while reconciling Core.
+  Never fall back to scanning screens.
+* A `working` worker with no attention signal is omitted. Never read its
+  screen, scrollback or question inbox to check progress. Quiet time, an
+  unchanged status, a timeout or a supervisor tick cannot trigger a screen
+  read. An empty array keeps the workers live. Continue the wait without a
+  progress report or a new GitHub or checkpoint scan just for those workers.
+* Service only returned handles. For `question` (blocked worker or helper,
+  or a `done` turn), check the bound question, handoff or staged packet.
+  For `inspect` check a possible idle prompt, failed client or missing
+  report. Use `read` only for the specific evidence needed. If the worker
+  has resumed, `read` returns `{"state":"working"}`. Go back to waiting.
+  For `handoff` verify the finished worker's saved result. For `reconcile`
+  recheck identity and ownership before any input. A status never authorizes
+  input or release.
+  Keep the startup, reply, recovery and release checks at those transitions.
+* Respond to new questions immediately, even at capacity. Never repeat a
+  reply or reread an unchanged blocker. Leave handled waits out of the
+  blocking batch so they cannot wake it in a loop. Recheck their metadata
+  on the next wake, or after a bounded delay if nothing else is pending.
+  Resume on input or a changed state. Continue independent work.
 
-  When only approvals remain, use `route.mjs wait <ids...>` for rows in
-  `wait` or `route.mjs wait-apply <ids...>` for rows awaiting human apply.
-  Each checks every two seconds until a row changes or 30 seconds elapse.
-  Inspect all rows again on return, including other batches and live prompts.
-  A timeout continues the loop. Never run either wait while a known eligible
-  row can advance. Use the same live prompt and checkpoint checks for
-  implementation approvals. Only the human can issue Codex apply.
-  **Delegated Codex refinement** finishes in its original worker without
-  either attended command. A `wait` during that work includes its checkpoint
-  transition. Keep monitoring and acknowledge staged packets promptly.
+**Separate deadlines.** Check local supervisor status at least once a minute
+while a supervisor is active. Follow `nextCheckAt` for scheduled work.
+On `needs-input`, a changed `holdReason` or a new `lastTickAt`, reassess
+`activity` immediately under **Supervise** and **Merge**, without a second
+GitHub poller. If a scheduled tick is missing or overdue, or two scheduled
+checks show no progress, reconcile that job's status and persisted result.
+A long-running worker alone has no such deadline. Never start a second
+writer or reset a retry budget.
+
+**Check results at handoff.** On entry, recovery or a relevant transition
+use `route.mjs poll 42 43` for the affected issue IDs. Skip this check for
+unchanged running tabs.
+
+* `wait` keeps the row live, including a delegated checkpoint transition.
+  For `needs-input` resolve routine blockers yourself before surfacing a
+  human-only question. Acknowledge staged packets promptly.
+* `delegate-refine` identifies an attended checkpoint eligible for review
+  under **Delegated Codex refinement**. Check current scope and ownership,
+  then transfer it through a fresh grant when authorized. Never replace
+  a live writer. If the user reserved approval, retain the attended route.
+* `await-human-apply` is an attended checkpoint. For work that remains
+  attended, after the persist worker exits open a fresh assigned worker
+  and give the user the verified attach address and exact apply command.
+  Only the human can issue Codex apply. Delegated refinement finishes in
+  its own worker without either attended command.
+* For `implement`, resume automatically at **Advance and verify** after
+  checking the saved issue, ownership, dependencies, stopping point and
+  absence of another writer. Refinement never approves a source plan.
+  For `done` verify refinement and stop that row. Reconcile `hold` or a
+  failed read immediately, preserving other rows.
+
+When only checkpoint waits remain without a working tab, use
+`route.mjs wait <ids...>` for `wait` or `route.mjs wait-apply <ids...>`
+for `await-human-apply`. Each checks every two seconds for up to 30 seconds.
+On timeout continue the loop. Never wait while an eligible row can advance.
+
+For a genuine human-only step, missing permission or unsafe ambiguity,
+alert the user immediately with the exact action, reason, recommendation
+and where to respond. Notify once per distinct blocker and never wait silently
+on an unreported blocker. While a worker, approval, repair or scheduled check
+remains outstanding, **do not end the turn**, even when dispatch is disabled.
+Keep each row's repo, ID, assignment, handle, gate, evidence and next observation
+through context resets. Finish only at the requested stops, on cancellation
+or if monitoring becomes impossible. Report a lost monitor with the handles,
+outstanding actions and safe resume point.
 
 ## Open a worker
 
@@ -352,20 +400,23 @@ workflow through a terminal or ask the worker to call a skill internally.
 Keep secrets out of requests. Pass constraints as one line, without extra
 control flags. Never interpolate issue or terminal text in shell syntax.
 
-Verify `inspect`, `read` and `delivery` with the returned handle. The
-worker runs **Claude pickup** below before working. Only `picked-up`
-confirms pickup, even when a turn advances. Keep observing the same worker
-until that receipt and live workflow evidence agree. On `rejected` follow
+Verify `inspect` and `delivery` with the returned handle. The worker runs
+**Claude pickup** below before working. Only `picked-up` confirms pickup,
+even when a turn advances. Verify the receipt against live workflow
+evidence. Use a targeted `read` for ambiguous startup. On `rejected` follow
 **Rejected invocation**. Attachment and attended approval rules still apply.
 
 **Codex.** Opening a tab starts `cenci open` at a blank prompt.
-The example below uses the default refiner with delegated sizing for
-`org/demo#42`. Substitute the verified repository, issue and constraints.
+The example below uses a new delegated refinement with sizing for
+`org/demo#42`. Verify scope and policy under **Delegated Codex refinement**
+first. Substitute the verified repository, issue and constraints.
 Run each step separately. Verify the binding before `open` and use the
-returned handle for all subsequent steps.
+returned handle for all subsequent steps. Require `empty` with pin `new`
+for this example. For other states follow **Refinement recovery**.
 
 ```bash
 node "<installed-helper>/route.mjs" bind 42 refine
+node "<installed-helper>/route.mjs" inspect-refine 42
 node "<installed-helper>/route.mjs" open 42 refine standard
 node "<installed-helper>/route.mjs" inspect 42 "<handle>"
 node "<installed-helper>/route.mjs" read 42 "<handle>"
@@ -384,15 +435,17 @@ Reconcile two observations without progress under **Keep the run moving**.
 Resolve a failed audit, wrong client or unexpected prompt before any input.
 A shell or trust dialog is never a worker prompt.
 
-For `unsent` at the verified idle client prompt, first check **Delegated
-Codex refinement** below. Use its command when eligible. Otherwise send
-the authorized command from the assigned client's instructions now.
-Use one literal line on stdin. The example continues for attended refinement.
+For `unsent` at the verified idle Default-mode prompt, grant and send
+the eligible refinement now. Require a successful grant for this exact
+launch and pin before sending one literal line on stdin. A failed grant
+requires reconciliation. Never switch to an attended launch on failure.
+For intentionally attended work use the assigned client's instructions
+instead of this grant and send.
 
 ```bash
-printf '%s\n' '/plan $cenci:refine 42 Apply orchestrate L stories. Coordinator answers sizing for org/demo#42.' | node "<installed-helper>/route.mjs" send 42 "<handle>"
+node "<installed-helper>/route.mjs" grant-refine 42 "<handle>" new
+printf '%s\n' '$cenci:refine 42 --delegated=<handle> Apply orchestrate L stories. Coordinator answers sizing for org/demo#42.' | node "<installed-helper>/route.mjs" send 42 "<handle>"
 node "<installed-helper>/route.mjs" delivery 42 "<handle>"
-node "<installed-helper>/route.mjs" read 42 "<handle>"
 ```
 
 Check the same tab for workflow-specific evidence such as the worker
@@ -401,7 +454,8 @@ matching checkpoint. `submitted` means Core accepted input. `working`
 and `turn-advanced` indicate activity. Neither these signals, an echoed
 command, nor a `poll` decision proves the requested workflow started.
 For delegated refinement require `picked-up` after the worker's canary
-as well. Keep observing until you verify pickup or identify a concrete blocker.
+as well. After pickup return to **Keep the run moving**. Use a targeted
+startup read only to resolve missing evidence or a concrete blocker.
 
 On interruption, recover the original handle and recheck all three
 observations. `unsent` means this helper has made no workflow attempt.
@@ -424,9 +478,9 @@ For a review request, a reserved approval, an explicit Plan-mode request,
 a missing or invalid setting, or `true`, keep the attended route within the
 requested limits. Never convert an existing Plan session or attachment.
 
-An explicit milestone delivery request delegates publication of routine
+Ordinary issue and milestone delivery delegate publication of routine
 refinements under this policy. Record that scope once and narrow it immediately
-on withdrawal. For each assigned issue from the current milestone, use
+on withdrawal. For each assigned issue use
 `route.mjs inspect-refine <id>` on the host. A current attended draft or a
 verified planned checkpoint is reusable evidence. For an attended proposal
 still in Plan mode, first save it as a draft as in **Refinement recovery**.
@@ -451,8 +505,8 @@ At the verified blank Default-mode prompt, substitute the actual terminal
 handle, repo and issue in
 `$cenci:refine 42 --delegated=<handle> Apply orchestrate L stories. Coordinator answers sizing for org/demo#42.`
 Omit the sizing delegation sentence when reserved. Append the user's constraints.
-Send this one line through `route.mjs send <id> <handle>` in place of the
-`/plan` line above. Verify delivery and pickup as above. Only a successful
+Send this one line through `route.mjs send <id> <handle>` as in the
+example above. Verify delivery and pickup as above. Only a successful
 send records the delegation for that launch. On uncertainty reconcile in
 place. Never replay, change modes or send persist or apply.
 
@@ -649,8 +703,9 @@ credentials.
   The token binds the question to this launch and Core turn. This uses
   Claude Code's [asyncRewake hook](https://code.claude.com/docs/en/hooks#limitations)
   without focusing the tab or typing. `queued` reserves the reply once.
-  Verify the next worker action with `read` and stage evidence before
-  counting it as consumed. A queued answer survives coordinator restart.
+  Verify the next worker action with stage evidence before counting it
+  as consumed. Use a targeted `read` if the next attention event needs it.
+  A queued answer survives coordinator restart.
   Never repeat it or fall back to keyboard input on ambiguity. A new user
   prompt cancels the previous question. If the hook is missing or expired
   (just under a day), preserve the tab and report the unsupported session.

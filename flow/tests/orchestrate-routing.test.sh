@@ -195,6 +195,23 @@ esac""")
                 if watcher.poll() is None:
                     watcher.terminate()
 
+    def test_persisted_refinement_is_offered_to_the_coordinator_before_human_apply(self):
+        plan = self.persist(self.refine('header', 'refine', '1601'))
+        config = self.root / '.cenci/config.json'
+        original = self.ck('get')
+        for value in (False, True, None, 'false', 0):
+            with self.subTest(value=value):
+                config.write_text(json.dumps(dict(refinement=dict(confirmBeforeApply=value))))
+                expected = 'delegate-refine' if value is False else 'await-human-apply'
+                self.assertEqual(json.loads(self.run_route('poll', '1601'))[0]['action'], expected)
+                self.assertEqual(self.ck('get'), original)
+                self.run_route('open', '1601', 'implement', 'standard', ok=False)
+        config.write_text('{"refinement":{"confirmBeforeApply":false}}')
+        self.assertEqual(json.loads(self.run_route('wait-apply', '1601'))[0]['action'], 'delegate-refine')
+        plan.write_text(plan.read_text() + 'changed')
+        self.assertEqual(json.loads(self.run_route('poll', '1601'))[0]['action'], 'hold')
+        self.assertFalse((self.root / 'calls').exists())
+
     def test_refine_only_has_no_implementation_route(self):
         self.bind('70', 'refine-only', 'claude', 'codex')
         (self.root / 'issue').write_text('{"number":70,"state":"OPEN","labels":[{"name":"Refined"}]}')
