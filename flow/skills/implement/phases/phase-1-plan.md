@@ -332,7 +332,7 @@ Every hard stop after the `Working` claim across the four escalating sections be
 | HS-R8 | `## Resume From Draft` step 3 | `cenci pipeline label <id> --transition input-needed` fails | Yes |
 | HS-R9 | `## Resume From Draft` step 4 | the `### Decisions` body edit fails after one retry | Yes |
 | HS-R10 | `## Resume From Draft` step 5 | planner delegation (subagent error) fails | Yes |
-| HS-R11 | `## Resume From Draft` step 6 | candidate-plan assembly, the mechanical tail-slice copy of the draft's `## Ticket Details` (and any `## Project Context` after it) (a missing draft `## Ticket Details`, an awk non-zero exit, an empty slice, or a `cmp` mismatch against a fresh draft re-extraction), or its three-heading validation fails | Yes |
+| HS-R11 | `## Resume From Draft` step 6 | candidate-plan assembly (including rendering planner Open Questions), the mechanical tail-slice copy of the draft's `## Ticket Details` (and any `## Project Context` after it) (a missing draft `## Ticket Details`, an awk non-zero exit, an empty slice, or a `cmp` mismatch against a fresh draft re-extraction), or its three-heading validation fails | Yes |
 | HS-R12 | `## Resume From Draft` step 6 | post-replace verification (destination `status: planned` / candidate-path-gone check) fails after the atomic `mv` | Yes |
 | HS-P0 | `## Pane Stop Question` step 0 | `openssl rand -hex 16` mint/validate fails | Round 1: no draft to restore; sizing escalation uses Sizing escalation failure cleanup, an unrelated escalation stays a bare-`Working` stop. A later round: Yes |
 | HS-P1 | `## Pane Stop Question` step 1 | round-1 draft assembly / four-heading + `## Open Questions` check fails, or a later round's persist-nonce-and-clear-`escalationCommentId` write/verify fails | A later round: Yes. A round-1 assembly failure leaves no valid draft, so the routine cannot complete; sizing escalation uses Sizing escalation failure cleanup |
@@ -1244,7 +1244,7 @@ ticket. Never leave two files claiming the same ticket.
 in step 1, read the body of the final planner return's single unfenced `### Open Questions`
 section directly under `## Implementation Plan`. Pass that body verbatim on
 standard input to
-`node "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/render-open-questions.mjs"`
+`jq -Rrse -f "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/render-open-questions.jq"`
 (Codex uses `${PLUGIN_ROOT}`). Pass the JSON as data, using a quoted heredoc
 with a delimiter absent from the input or a session-scoped input file. On
 success, use stdout verbatim in place of that entire section in the
@@ -1256,7 +1256,7 @@ draft's top-level `## Open Questions`.
 
 A missing or duplicate section or a renderer failure is a planner format
 error. Report it before writing the plan or candidate, running eligibility,
-or authorizing the plan. On draft finalization use **Restore Awaiting-Input
+or authorizing the plan. On draft finalization this is an HS-R11 failure. Use **Restore Awaiting-Input
 State** and preserve the draft. On a fresh or stale ticket plan use
 **Release the stopped implementation issue**. The Trivial Fast Path has no
 planner return and skips this step.
