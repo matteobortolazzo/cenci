@@ -7,9 +7,14 @@ Read this file only when Phase 2 starts.
 Stop without mutation if this invocation is `planOnly`, even if a saved plan is
 present. The planner must not run Phase 2 for the next client.
 
-Phase 2 runs when either of these holds:
+Phase 2 runs in one of four cases.
 
-- (a) the skill was **invoked** with a `.plans/<filename>.md` argument — `hasPlanFile` set to true either during mode detection itself (ticketless-mode filename, no numeric prefix) or during Pre-flight Check's Plan Verification step (ticket-mode filename, numeric prefix — mode detection only extracts the ticket ID and defers to `cenci pipeline plan-check`; see `SKILL.md`), or
+- (a) a fresh session loaded a saved plan and set `hasPlanFile = true`.
+  Standalone runs use mode detection for a ticketless `.plans/<filename>.md`
+  or Plan Verification for a ticket. For a coordinated Claude resume, require
+  the numeric ticket ID with `--orchestrated=<sha256>` and verify that
+  Plan Verification's authorized digest matches both the invocation and the
+  file read. Keep the stale-plan premise check.
 - (b) the Trivial Fast Path in Phase 1 wrote a plan file this session (Trivial-Ticket Triage set `trivial = true`, and Phase 1's `## Trivial Fast Path` set `hasPlanFile = true`), or
 - (c) the Lean Approval Path in Phase 1 wrote a plan file this session (`planning.autonomy: "lean"`, no escalations, and Phase 1's `## Lean Approval Path` set `hasPlanFile = true` after an unheld binding `decision`), or
 - (d) Phase 1's `## Pane Stop Question` finalized a `lean-resumed` or `lean-decided` plan this session and set `hasPlanFile = true`, which a binding `decision: held` never does (`stopQuestions` resolved to `pane` and the stop question was answered in the pane; never under `planOnly`, where that section ends through Plan-only handoff and `hasPlanFile` stays unset).
@@ -18,10 +23,12 @@ In all four cases a plan file exists on disk and `hasPlanFile` is true — that 
 
 Verify:
 
-1. Either the invocation used a `.plans/<filename>.md` path (plan file mode from mode detection), or the Trivial Fast Path ran this session, or the Lean Approval Path ran this session, or `## Pane Stop Question` finalized a pane-answered plan this session.
+1. Either the saved plan passed case (a), or the Trivial Fast Path ran this session, or the Lean Approval Path ran this session, or `## Pane Stop Question` finalized a pane-answered plan this session.
 2. The plan file exists and was read.
 
-If either check fails, stop and tell the user to run `/cenci:implement .plans/<filename>` in a fresh session.
+If either check fails, stop. For a coordinated launch, return the failure to
+the coordinator without suggesting a standalone launch. Otherwise tell the
+user to run `/cenci:implement .plans/<filename>` in a fresh session.
 
 **Coordinated Claude launch replaces step 3 below**, including no-op transitions
 on every resume. For an existing plan keep the invocation digest. For a new

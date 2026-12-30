@@ -809,14 +809,18 @@ Entry: `SKILL.md`'s Plan Verification `awaiting-input` branch's **Answered** sub
 
 ## New Plan
 
+For a verified Claude `--orchestrated=new` worker, use **Coordinated planning
+handoff** at stop 2. It replaces the standalone launch and replan instructions
+below. Stop 1 still waits for an answer.
+
 If `hasPlanFile` is false (and the Trivial Fast Path above did not apply), analyze the codebase, ask clarifying questions, produce a plan, persist it, present it, and stop. In lean mode with no escalations, `## Route Planner Output` below routes to `## Lean Approval Path` instead of this section; in lean mode with an escalation, it routes to `## Unattended Escalation Path` above instead.
 
 Mandatory stops:
 
 1. If the planner has clarifying questions, ask them with `AskUserQuestion` and end the turn. In an unattended session, take `## Unattended Gate Stop` in `SKILL.md` (gate `planning-question`) instead of asking (interactive or ticketless only; lean ticket mode keeps its escalation routes).
-2. Once the planner has no remaining questions, persist the plan and stop, presenting the full plan together with the `next_actions` from the `cenci pipeline plan <id>` call that `## Persist the Plan`'s `Mark the ticket Planned` step makes before its label call (see `## Pipeline: Plan Stage`) in the final message. There is **no plan-approval prompt**: answering the clarifying questions is the user's input to planning, and this session records no approval of any kind. The saved plan is `held` (`cenci pipeline plan <id> --authorization held --hold-reason <code> [...]`, front matter `approval: pending-human` and `holdReason: <code>[,<code>...]`, the codes being the session value `holdReasons` that `## Route Planner Output` or `## Lean Approval Path` set) until a human reviews it and either runs `cenci dispatch approve <id>` or launches the plan-file run attended — which is what releases it and advances the pipeline state past `waiting_for_plan_approval` (see `phase-2-worktree.md`'s Gate Check). Implementation resumes by invoking `/cenci:implement .plans/<filename>` in a fresh session. When `holdReasons` is still empty after the re-evaluation in `## Persist the Plan` (**Empty `holdReasons` on a held plan (#2030).**), the plan is still saved `held`, with no `holdReason` key, no `Held for review:` line and no reason flags.
+2. Once the planner has no remaining questions, persist the plan and stop, presenting the full plan together with the `next_actions` from the `cenci pipeline plan <id>` call that `## Persist the Plan`'s `Mark the ticket Planned` step makes before its label call (see `## Pipeline: Plan Stage`) in the final message. There is **no plan-approval prompt**: answering the clarifying questions is the user's input to planning, and this session records no approval of any kind. The saved plan is `held` (`cenci pipeline plan <id> --authorization held --hold-reason <code> [...]`, front matter `approval: pending-human` and `holdReason: <code>[,<code>...]`, the codes being the session value `holdReasons` that `## Route Planner Output` or `## Lean Approval Path` set) until a human reviews it and either runs `cenci dispatch approve <id>` or launches the plan-file run attended — which is what releases it and advances the pipeline state past `waiting_for_plan_approval` (see `phase-2-worktree.md`'s Gate Check). Standalone implementation resumes by invoking `/cenci:implement .plans/<filename>` in a fresh session. When `holdReasons` is still empty after the re-evaluation in `## Persist the Plan` (**Empty `holdReasons` on a held plan (#2030).**), the plan is still saved `held`, with no `holdReason` key, no `Held for review:` line and no reason flags.
 
-Never begin Phase 2 in a session that created a new plan — not in the same turn, and not in a later turn. Phases 2–9 require invocation with a plan-file argument, except the Trivial Fast Path (see `## Trivial Fast Path` above). The Lean Approval Path is the other exception (see `## Lean Approval Path` above): a lean-mode plan with no escalations and an unheld binding `decision` also continues into Phase 2 in the same session. The pane-answered lean plan is the third exception (see `## Pane Stop Question`): its stop question was answered in this session's own pane, and the same session finalizes through `## Resume From Draft`'s machinery as `lean-resumed` or `lean-decided` and continues into Phase 2 (under `planOnly` it takes **Plan-only handoff** instead). A resumed or pane-answered plan that the verdict held (`## Resume From Draft`'s **Approval backstops on resume**) is not an exception to "never begin Phase 2 in a session that created a new plan": it is saved `held`, ends at its own stop report or status summary and never enters Phase 2.
+Never begin Phase 2 in a session that created a new plan — not in the same turn, and not in a later turn. For a coordinated resume, the fresh session takes the ticket ID and `--orchestrated=<sha256>` through **Plan Verification**. The standalone plan-file instructions do not apply to a bound worker. The Trivial Fast Path can continue in place (see `## Trivial Fast Path` above). The Lean Approval Path is the other exception (see `## Lean Approval Path` above): a lean-mode plan with no escalations and an unheld binding `decision` also continues into Phase 2 in the same session. The pane-answered lean plan is the third exception (see `## Pane Stop Question`): its stop question was answered in this session's own pane, and the same session finalizes through `## Resume From Draft`'s machinery as `lean-resumed` or `lean-decided` and continues into Phase 2 (under `planOnly` it takes **Plan-only handoff** instead). A resumed or pane-answered plan that the verdict held (`## Resume From Draft`'s **Approval backstops on resume**) is not an exception to "never begin Phase 2 in a session that created a new plan": it is saved `held`, ends at its own stop report or status summary and never enters Phase 2.
 
 ## Resolve Planning Autonomy
 
@@ -1381,6 +1385,10 @@ Go decides plan eligibility (#1762): the session runs no sensitive-path, open-qu
 
 **Coordinated first publication.** Publication pins the final bytes, so settle the front matter first: copy the private `<run-dir>/plan.md` to `.plans/.<id>-<slug>.candidate.md`, pre-evaluate that copy, remove it, write the front matter into the private file, then publish. Stop if the candidate path already exists, naming it as a stale copy to inspect and delete before a rerun. Remove the copy on every exit. Because the `--new-plan-sha256` pin forbids a second call, a held pre-evaluation here makes the single pinned call `cenci pipeline plan <id> --authorization held --hold-reason <code> --new-plan-sha256 <sha256>`, one `--hold-reason` per `reasons[].code` and no match flags, and takes the **Held outcome**; this takes precedence over step 5's same-kind rule. A failed pre-evaluation makes the same pinned call with `inconclusive`. After a pinned autonomous call, the pin takes precedence over the **Binding result**'s `held` call: where that call would be due, make no second call, stop for rediscovery, and report that the hold was NOT recorded and the record may still be `<kind>`.
 
+For a verified `--orchestrated=new` worker ending at the **Held outcome**,
+use **Coordinated planning handoff** after the label and artifact steps.
+Report the hold to the coordinator and omit the attended launch suggestion.
+
 ### Mark the ticket `Planned` (ticket mode only)
 
 After the plan file is written, signal on the board that a plan is now waiting to be picked up, and record the plan path as a tracked artifact. **Ticket mode only** — skip this entirely in ticketless mode (there is no ticket to label; the artifact call below is also skipped since it's keyed by ticket ID).
@@ -1465,7 +1473,9 @@ cenci pipeline artifact <id> --plan .plans/<filename>
 
 After the plan file is written and (in ticket mode) any optional comment, the `cenci pipeline plan` call, the label transition, and artifact recording above are done, the **only remaining actions** are those `cenci pipeline`/`gh` calls plus the final message below — no other tool calls, and never read `phases/phase-2-worktree.md` or any later phase file in this session. The session that created a plan always ends here; implementation runs in a fresh session. (This "always ends here" rule is what `## New Plan` follows; the **Trivial Fast Path** and the **Lean Approval Path** above both reuse this section's front-matter/write/comment/label/artifact machinery but do not stop — see the Trivial Fast Path's step 8 and the Lean Approval Path's step 9.)
 
-For a draft handoff, adapt the next-session instructions below. Use the
+For a verified `--orchestrated=new` worker, apply **Coordinated planning
+handoff** below to the final message, including for a draft handoff.
+For a standalone draft handoff, adapt the next-session instructions below. Use the
 numeric ticket ID and repeat `--draft-handoff` after any required coordinator
 token on both pickup and replan. Preserve the approval procedure for the
 saved plan. Never reuse a fresh-planning token to approve a saved plan.
@@ -1502,3 +1512,29 @@ For a ticketless plan, the SessionStart hook will also surface the filename in l
 ```
 
 When the plan carries at least one `decided:` entry (ticket mode), add one line to this final message naming the decision-comment outcome (posted, or the failure note), so a failed non-blocking post is never silent. When the plan carries at least one adopted entry (ticket mode), add one more line naming the write-back outcome (written, or the failure note), so a failed non-blocking write-back is never silent either.
+
+### Coordinated planning handoff
+
+Only a Claude worker with verified pickup and assignment for `--orchestrated=new`
+uses this ending. At **New Plan** stop 2 or the **Held outcome**, verify the
+final plan was published, the pinned binding succeeded and the `Planned`
+transition was confirmed. Finish artifact reporting. A saved `held` plan can
+wait for human review outside this tab. Releasing the tab grants no approval.
+
+Apply **Recovery and release** in `orchestrate/references/coordinate.md`.
+Omit the marker for an `awaiting-input` draft, an unresolved question or
+active gate, failed or uncertain handoff, unsaved work, scheduled wakeup,
+background task, human takeover or same-session continuation into Phase 2.
+These restrictions always win. On failure report the blocker to the coordinator.
+
+Keep the full plan, save notice, hold reasons, pipeline results and any
+decision-comment or write-back outcomes. Preserve `--draft-handoff` when
+requested. Replace the standalone directions from “Review the plan above”
+onward with these two lines, without the fence, after all other output.
+The marker must be alone on the last line of the response, outside the saved
+plan and ticket comments.
+
+```text
+Planning complete. The coordinator will check plan authorization.
+CENCI-RELEASE
+```

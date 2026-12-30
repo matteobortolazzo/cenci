@@ -73,8 +73,30 @@ class Approval(unittest.TestCase):
         self.assertIn("before any mutation", before_resume)
         self.assertIn("never fall back", before_resume)
 
+    def test_only_a_completed_coordinated_planner_yields_its_tab(self):
+        phase = "implement/phases/phase-1-plan.md"
+        new = prose(phase, "New Plan")
+        self.assertIn("**Coordinated planning handoff**", new)
+        self.assertIn("--orchestrated=<sha256>", new)
+        self.assertNotIn("Phases 2–9 require invocation with a plan-file argument", new)
+        held = prose(phase, "Eligibility Verdict").split("**Held outcome.**")[1]
+        self.assertIn("**Coordinated planning handoff**", held)
+        stop = prose(phase, "Coordinated planning handoff")
+        for rule in ("--orchestrated=new", "Recovery and release", "held", "awaiting-input",
+                     "same-session", "last line", "no approval"):
+            self.assertIn(rule, stop)
+        self.assertNotIn("CENCI-RELEASE", prose(phase, "Plan-only handoff"))
+        guide = prose("orchestrate/references/coordinate.md", "Recovery and release")
+        self.assertIn("Coordinated planning handoff", guide)
+        self.assertIn("plan-check <id> --require-authorized", guide)
+
     def test_both_transitions_consume_the_pin_even_on_resume(self):
         gate = prose("implement/phases/phase-2-worktree.md", "Gate Check")
+        saved = gate.split("- (a)", 1)[1].split("- (b)", 1)[0]
+        self.assertIn("--orchestrated=<sha256>", saved)
+        self.assertIn("Plan Verification", saved)
+        verify = gate.split("Verify:", 1)[1].split("2. The plan file", 1)[0]
+        self.assertIn("case (a)", verify)
         for stage in ("plan", "execute"):
             self.assertIn(f"cenci pipeline {stage} <id> --use-authorization <sha256>", gate)
         self.assertIn("including no-op transitions", gate)
