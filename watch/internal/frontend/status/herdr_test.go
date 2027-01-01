@@ -508,6 +508,27 @@ func TestHerdrWidgetOwnedRunWhenTheViewExpired(t *testing.T) {
 	}
 }
 
+func TestHerdrWidgetFinishedRunWithoutCoreView(t *testing.T) {
+	closed := ownedRow("done", "turn complete")
+	closed.HerdrFinished = true
+	snap := &watch.StateSnapshot{
+		Windows: []watch.WindowState{closed}, Summary: watch.StatusSummary{Total: 1, Done: 1},
+	}
+	if out := Format(snap, testConfig()); out.Alt != "none" || len(out.OwnedRuns) != 0 {
+		t.Fatalf("finished run alone kept the widget visible: %+v", out)
+	}
+
+	failed := ownedRow("failed", "failed")
+	failed.HerdrTerminal, failed.HerdrFinished = "t4", true
+	local := watch.WindowState{WindowName: "local", Status: "done"}
+	snap.Windows = append(snap.Windows, failed, local)
+	snap.Summary = watch.StatusSummary{Total: 3, Done: 2, Failed: 1}
+	out := Format(snap, testConfig())
+	if out.Text != "✗ 1  ✓ 1" || len(out.OwnedRuns) != 1 || out.OwnedRuns[0].Terminal != "t4" {
+		t.Errorf("want the failure and local completion only, got %+v", out)
+	}
+}
+
 func TestHerdrWidgetOwnedRunWithoutACoreRow(t *testing.T) {
 	paneless := ownedRow("done", "turn complete")
 	paneless.HerdrTerminal = ""

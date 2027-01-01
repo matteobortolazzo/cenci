@@ -7605,7 +7605,7 @@ the daemon is down.
 |-----|---------|
 | `daemon` | `running` and, when known, `pid` |
 | `sessions_error` | Present only when the snapshot could not be read: `daemon not reachable` or `error reading snapshot` (fixed text, so it names no path). `session_count` is then `0` and the lists are empty |
-| `session_count` | The count [widget JSON](#herdr-in-widget-json) uses: each fresh terminal once, without alerts, helpers or stale Core rows |
+| `session_count` | Each session and fresh terminal once, including retained outcomes for finished runs. Excludes alerts, helpers and stale Core rows |
 | `sessions` | Sessions that are neither owned runs nor paired with a Core terminal: `session`, `window_index`, `name`, `agent`, `status` |
 | `alerts` | Alert rows, with the same fields |
 | `owned_runs` | Every owned run in the snapshot, paired or not, with the fields listed under [Herdr in widget JSON](#herdr-in-widget-json). Empty during a Core outage (see below) |
@@ -7784,8 +7784,13 @@ owned run sets it to `escalated`, which counts as attention like `need-input`.
 The raw socket keeps its operational `windows` and `summary` separate from
 `herdr`.
 
-The top-level `owned_runs` array lists every owned Herdr run in the snapshot,
-and is omitted when there is none. During a Core outage the daemon drops owned
+Once Core reports a terminal as `finished`, the widget drops its `done` run
+from the counts, tooltip and `owned_runs`. A completed turn stays visible
+while the terminal is open. Lost terminals, failures and interruptions keep
+their usual behavior. Use `cenci status` to see retained outcomes.
+
+The top-level `owned_runs` array lists the owned Herdr runs shown in the widget
+and is omitted when there are none. During a Core outage the daemon drops owned
 rows once its view is stale, so the array is omitted then too; only
 `herdr.stale` signals it. Each entry has `terminal` (omitted
 when unknown), `name`, `agent`, `status`, `owned` (`herdr`), `owned_status`,

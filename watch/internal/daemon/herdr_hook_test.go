@@ -16,6 +16,50 @@ import (
 
 const hookScope = "1234567890abcdef1234567890abcdef"
 
+func TestHerdrWidgetDropsDoneRunsOnlyWhenTheirTerminalFinishes(t *testing.T) {
+	w := newOwnedWorld(t)
+	first := w.launch(42, refinerun.WorkflowRefine)
+	second := w.launch(43, refinerun.WorkflowImplement)
+	w.observe()
+	w.report(first.address, program("done"))
+	w.report(second.address, program("done"))
+	w.entry(second).run.WorkflowComplete = true
+
+	path := shortSocketPath(t)
+	srv, err := ipc.NewServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go srv.Accept(t.Context())
+	w.d.ipc = srv
+	check := func(text string, count int) {
+		t.Helper()
+		w.d.broadcast()
+		snap := awaitSnapshot(t, path, text, func(s *watch.StateSnapshot) bool {
+			return s.Herdr != nil && s.Herdr.Total == count
+		})
+		out := status.Format(snap, status.Config{SymbolDone: "✓"})
+		if out.Text != text || out.SessionCount == nil || *out.SessionCount != count || len(out.OwnedRuns) != count {
+			t.Fatalf("want %q and %d sessions, got %+v", text, count, out)
+		}
+		if count < 2 && strings.Contains(out.Tooltip, first.key.TerminalName()) {
+			t.Errorf("closed tab in tooltip: %q", out.Tooltip)
+		}
+		if count == 0 && out.Class == "done" {
+			t.Error("closed tabs still set the widget color")
+		}
+		if snap.Summary.Done != 2 || len(status.ForDisplay(snap).OwnedRuns()) != 2 {
+			t.Error("both outcomes must remain available to status")
+		}
+	}
+	check("Herdr 2", 2)
+	w.report(first.address, func(t *herdr.ObservedTerminal) { t.State = "finished" })
+	check("Herdr 1", 1)
+	w.report(second.address, func(t *herdr.ObservedTerminal) { t.State = "finished" })
+	check("Herdr 0", 0)
+}
+
 func TestHerdrTruncatedHelperDoesNotDoubleCountHook(t *testing.T) {
 	v := twoCores()
 	delete(v.Machines, "box")
