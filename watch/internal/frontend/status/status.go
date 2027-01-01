@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -274,11 +275,28 @@ func Run(cfg Config) error {
 // Format converts a state snapshot into Waybar output. The babysit count is read
 // only for a module that is shown, and only here, after a snapshot exists.
 func Format(snap *ipc.StateSnapshot, cfg Config) output {
-	out := formatSnapshot(snap, cfg)
+	out := formatSnapshot(widgetSnapshot(snap), cfg)
 	if out.Alt != "none" && cfg.BabysitNeedsInput != nil {
 		out.BabysitNeedsInput = cfg.BabysitNeedsInput()
 	}
 	return out
+}
+
+// widgetSnapshot keeps completed turns visible until Core finishes the terminal.
+// Keep failures and interruptions visible, and leave the full history for status.
+func widgetSnapshot(snap *ipc.StateSnapshot) *ipc.StateSnapshot {
+	finished := func(w watch.WindowState) bool {
+		return w.IsOwnedRun() && w.HerdrFinished && w.Status == "done"
+	}
+	if !slices.ContainsFunc(snap.Windows, finished) {
+		return snap
+	}
+	view := *snap
+	view.Windows = slices.DeleteFunc(slices.Clone(snap.Windows), finished)
+	removed := len(snap.Windows) - len(view.Windows)
+	view.Summary.Done -= removed
+	view.Summary.Total -= removed
+	return &view
 }
 
 func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {

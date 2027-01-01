@@ -712,7 +712,8 @@ func (e *ownedEntry) rowStatus(status ownedStatus) string {
 func (d *Daemon) ownedWindow(e *ownedEntry, status ownedStatus) watch.WindowState {
 	w := watch.WindowState{
 		WindowName: e.run.TerminalName, Status: e.rowStatus(status), Agent: e.agent, HerdrTerminal: e.run.Address,
-		Owned: watch.OwnedHerdr, OwnedStatus: status.String(), Workflow: e.run.Workflow, RepoKey: herdr.RepoKey(e.run.Repository),
+		HerdrFinished: e.finished,
+		Owned:         watch.OwnedHerdr, OwnedStatus: status.String(), Workflow: e.run.Workflow, RepoKey: herdr.RepoKey(e.run.Repository),
 	}
 	if sess := d.ownedSession(e); sess != nil {
 		w.TaskName = sess.TaskName

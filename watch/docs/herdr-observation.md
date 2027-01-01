@@ -400,6 +400,11 @@ snapshot in place. The real-Core test recovered a dropped event in about one
 second, because a later event exposed the gap. The heartbeat wait comes from
 the code and was not observed.
 
+**Widget counts.** The daemon marks a retained owned row with `herdr_finished`
+when Core reports its terminal as `finished`. Only the widget omits `done`
+rows with that marker. A lost terminal, a truncated view or an older daemon
+without the marker cannot establish that the tab closed.
+
 **After a proven exit.** A finished terminal that Core still lists keeps the
 daemon's row, so status still shows how the run ended, but it no longer holds
 its worktree. The row stops holding once the store proves that same terminal's

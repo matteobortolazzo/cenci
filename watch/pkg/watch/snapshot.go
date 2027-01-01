@@ -114,6 +114,9 @@ type WindowState struct {
 	// HerdrTerminal is a local, paneless hook's optional display hint. It
 	// cannot establish ownership, select a machine or authorize an action.
 	HerdrTerminal string `json:"herdr_terminal,omitempty"`
+	// HerdrFinished marks an owned terminal Core explicitly reports as finished.
+	// A lost terminal or one missing from the display view is not enough.
+	HerdrFinished bool `json:"herdr_finished,omitempty"`
 	// Socket is the tmux server socket the window lives on. Empty means the
 	// default server, which is also what a snapshot from an older daemon (one
 	// that predates this field) means.
