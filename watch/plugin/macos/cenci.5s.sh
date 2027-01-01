@@ -122,7 +122,6 @@ function run() {
   var herdr = data.herdr
   if (herdr && !Array.isArray(herdr.machines)) herdr = {stale: true, machines: []}
   var coreOffline = !herdr || herdr.stale !== false
-  var cls = data['class'] || 'none'
   var alt = data['alt'] || 'none'
   if (!herdr && alt === 'none') return ''
 
@@ -315,8 +314,7 @@ function run() {
     if (attention) text += ' !'
     if (localText) text += ' · Local ' + localText
   }
-  var color = styleFor(cls)[1]
-  var lines = [(text || 'agents') + ' |' + (color ? ' color=' + color : '') + ' emojize=false', '---']
+  var lines = [(text || 'agents') + ' | color=white emojize=false', '---']
   if (herdr) {
     lines.push(coreOffline ? 'Herdr · Core offline' : 'Herdr')
     var updated = new Date(typeof herdr.refreshed_at === 'string' ? herdr.refreshed_at : '')

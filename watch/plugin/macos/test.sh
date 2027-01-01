@@ -189,7 +189,7 @@ cat > "$TMP/need-input.json" <<'JSON'
 {"text":"▶ 1  ! 1","tooltip":"work:1 - build (running)\nwork:2 - deploy (need-input)","class":"need-input","alt":"active"}
 JSON
 out="$(run_plugin "$TMP/need-input.json" 0)"
-check "menu bar uses the count without a second symbol" "$out" "▶ 1  ! 1 | color=red"
+check "menu bar uses the count without a second symbol" "$out" "▶ 1  ! 1 | color=white"
 check "need-input row is red/alert"      "$out" "work:2 - deploy | sfimage=exclamationmark.triangle.fill sfcolor=red"
 check "running row is blue/play"         "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 
@@ -209,7 +209,7 @@ cat > "$TMP/mix.json" <<'JSON'
 {"text":"▶ 1  ✓ 1","tooltip":"work:1 - build (running)\nsolo (done)","class":"running","alt":"active"}
 JSON
 out="$(run_plugin "$TMP/mix.json" 0)"
-check "menu bar line tinted by highest class (running)" "$out" "▶ 1  ✓ 1 | color=blue"
+check "menu bar text stays white while running" "$out" "▶ 1  ✓ 1 | color=white"
 check "running row is blue/play"                        "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 check "done paneless row is green/check"                "$out" "solo · Turn complete | sfimage=checkmark.circle.fill sfcolor=green"
 cat > "$TMP/owned.json" <<'JSON'
@@ -384,7 +384,7 @@ cat > "$TMP/fleet.json" <<'JSON'
 }
 JSON
 out="$(run_plugin "$TMP/fleet.json" 0)"
-check "shared counts, order, local activity and headroom" "$out" "✗ 1  ! 1  ✓ 1  ○ 1 · Local ▶ 1  claude 73% | color=red"
+check "shared counts, order, local activity and headroom" "$out" "✗ 1  ! 1  ✓ 1  ○ 1 · Local ▶ 1  claude 73% | color=white"
 check "Herdr last refresh" "$out" "Updated 2026-12-14 08:11:12 UTC"
 check_order "machines needing attention come first" "$out" "box · 2/3 need attention" "This Mac · 0/1 need attention"
 check_order "failed before working" "$out" "--Failed · box/t5" "--Working · box/t3 · codex · 開発"
@@ -537,7 +537,7 @@ cat > "$TMP/enriched.json" <<'JSON'
 ]}}
 JSON
 out="$(run_plugin "$TMP/enriched.json" 0)"
-check "custom symbols and planner priority survive live input" "$out" "RUN 1  ASK 2 · Local ? 1 | color=yellow"
+check "custom symbols and planner count survive live input" "$out" "RUN 1  ASK 2 · Local ? 1 | color=white"
 check "planner source remains visible" "$out" "Alert · Ticket #42 | sfimage=questionmark.circle.fill sfcolor=yellow"
 check "local machine count includes local signal" "$out" "This Mac · 2/3 need attention"
 check "stronger local signal distinguished from Core's view" "$out" "--Unknown · Local input needed · t3"
@@ -598,12 +598,12 @@ cat > "$TMP/legacy.json" <<'JSON'
 {"alt":"active","class":"escalated","text":"ASK 1  Herdr 2 INPUT 1","local_text":"ASK 1","local_tooltip":"Alert · Ticket #42 (escalated)","herdr":{"stale":false,"total":2,"attention":1,"machines":[]}}
 JSON
 out="$(run_plugin "$TMP/legacy.json" 0)"
-check "legacy aggregate with custom symbols preserved" "$out" "ASK 1  Herdr 2 INPUT 1 | color=yellow"
+check "legacy aggregate with custom symbols preserved" "$out" "ASK 1  Herdr 2 INPUT 1 | color=white"
 cat > "$TMP/custom-local.json" <<'JSON'
 {"alt":"active","text":"ASK 1","class":"escalated","tooltip":"Alert · Ticket #42 (escalated)"}
 JSON
 out="$(run_plugin "$TMP/custom-local.json" 0)"
-check "local-only custom symbol preserved" "$out" "ASK 1 | color=yellow"
+check "local-only custom symbol preserved" "$out" "ASK 1 | color=white"
 
 # Replay the same Go widget outputs as the Linux widgets through the real
 # shell entry point. Use only system tools on macOS and the Node shim elsewhere.
@@ -617,16 +617,17 @@ for example in mixed peers local blocked offline empty alerts partial; do
   fi
   out="$(run_plugin "$TMP/shared.json" 0)" || exit 1
   case "$example" in
-    mixed|peers) want='▶ 4  ✓ 1 | color=blue'; detail='--Turn complete' ;;
-    local)   want='▶ 4  ✓ 1 · Local ! 1 | color=red'; detail='approval (claude) | sfimage=exclamationmark.triangle.fill' ;;
-    blocked) want='▶ 3  ! 1  ✓ 1 | color=red'; detail='--Blocked' ;;
-    offline) want='Herdr offline |'; detail='Core offline' ;;
-    empty)   want='Herdr 0 |'; detail='No Herdr agents' ;;
-    alerts)  want='✗ 1 · Local ? 1 | color=red'; detail='--Failed' ;;
-    partial) want='Herdr partial ! | color=red'; detail='Partial list · 1 need attention' ;;
+    mixed|peers) want='▶ 4  ✓ 1'; detail='--Turn complete' ;;
+    local)   want='▶ 4  ✓ 1 · Local ! 1'; detail='approval (claude) | sfimage=exclamationmark.triangle.fill' ;;
+    blocked) want='▶ 3  ! 1  ✓ 1'; detail='--Blocked' ;;
+    offline) want='Herdr offline'; detail='Core offline' ;;
+    empty)   want='Herdr 0'; detail='No Herdr agents' ;;
+    alerts)  want='✗ 1 · Local ? 1'; detail='--Failed' ;;
+    partial) want='Herdr partial !'; detail='Partial list · 1 need attention' ;;
   esac
   headline="${out%%$'\n'*}"
-  check "$example shared headline" "$headline" "$want"
+  check "$example shared headline" "$headline" "$want | color=white emojize=false"
+  check_not "$example uses the system font" "$headline" "font="
   check_not "$example needs no duplicate icon" "$headline" "sfimage="
   check "$example details" "$out" "$detail"
   if [ "$example" = peers ]; then

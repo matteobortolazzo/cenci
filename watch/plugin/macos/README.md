@@ -147,7 +147,8 @@ effect immediately. The `PluginDirectory` default itself is left untouched.
 
 ## Read the Herdr menu
 
-The menu bar uses the same `text` and `class` as the Linux widgets.
+The menu bar shows the same counts as the Linux widgets in white text
+using the system font. Status colors appear in the dropdown.
 `▶ 4  ✓ 1` means four terminals are working and one finished its turn.
 Two offline peers leave that line unchanged. Open the menu to see their
 names and the last refresh. Each fresh terminal counts once, even with
@@ -195,7 +196,6 @@ command lines and paths.
 - With older widget JSON or no Herdr view, the item **hides** when `alt=none`
   (no live sessions and no dispatch loop) or the daemon is down. With a
   dispatch loop and zero sessions, `alt=dispatch-only` keeps the item visible.
-- Menu bar line shows the counts (`text`), tinted by the highest-priority status.
 - The dropdown lists one row per session (`session:index - name`, or `name` for
   paneless sessions), each colored by *its own* status — so a `need-input` row is
   red with an alert symbol even when other sessions are just running.
