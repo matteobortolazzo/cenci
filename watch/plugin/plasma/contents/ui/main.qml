@@ -3,8 +3,8 @@
 // Live Claude Code / Codex session counts in the Plasma panel. Read-only
 // frontend over the same Waybar JSON contract consumed by the waybar, noctalia,
 // dms, and macOS widgets — no daemon or Go changes. Polls `cenci widget-json`
-// on a timer, parses the single JSON line, and maps the `class` field to an icon
-// + color. Empty stdout, non-zero exit, or `alt: "none"` → hide from the panel
+// on a timer, parses the single JSON line, and maps `class` to a label or icon
+// color. Empty stdout, non-zero exit, or `alt: "none"` → hide from the panel
 // (`alt`, not `class`, is the hide/show contract — `class` stays "none" for the
 // zero-sessions-but-dispatch-enabled case, `alt: "dispatch-only"`).
 
@@ -24,6 +24,7 @@ PlasmoidItem {
     property string cssClass: "none"
     property string cssAlt: "none"
     property bool hasOutput: false
+    property bool hasHerdr: false
     property var headroom: ({})
 
     readonly property int pollIntervalMs: {
@@ -140,6 +141,7 @@ PlasmoidItem {
             try {
                 const j = JSON.parse(out)
                 root.statusText = j.text || ""
+                root.hasHerdr = Boolean(j.herdr)
                 root.tooltipText = j.tooltip || ""
                 root.reportedSessionCount = Number.isInteger(j.session_count) && j.session_count >= 0 ? j.session_count : -1
                 root.cssClass = j["class"] || "none"
@@ -173,6 +175,7 @@ PlasmoidItem {
             spacing: Kirigami.Units.smallSpacing
 
             Kirigami.Icon {
+                visible: !root.hasHerdr
                 anchors.verticalCenter: parent.verticalCenter
                 source: root.iconForClass(root.cssClass)
                 color: root.colorForClass(root.cssClass)
@@ -183,6 +186,7 @@ PlasmoidItem {
             PlasmaComponents.Label {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.statusText
+                color: root.hasHerdr ? root.colorForClass(root.cssClass) : Kirigami.Theme.textColor
             }
         }
     }
@@ -230,11 +234,12 @@ PlasmoidItem {
                     PlasmaComponents.Label {
                         Layout.fillWidth: true
                         text: body
-                        elide: Text.ElideRight
+                        wrapMode: root.hasHerdr ? Text.Wrap : Text.NoWrap
+                        elide: root.hasHerdr ? Text.ElideNone : Text.ElideRight
                     }
 
                     PlasmaComponents.Label {
-                        text: st
+                        text: root.hasHerdr && st === "none" ? "" : st
                         color: root.colorForClass(st)
                         font: Kirigami.Theme.smallFont
                     }

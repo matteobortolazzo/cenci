@@ -73,8 +73,7 @@ change takes effect immediately.
 
 - Polls every `pollIntervalMs` (default 2000 ms).
 - Hides from the panel when cenci reports `alt: "none"` or the daemon is down.
-- Compact panel view shows a status icon + the count string (`▶ 2  ! 1`). The
-  icon color reflects the highest-priority status:
+- The panel colors the Herdr counts or local status icon by priority.
   `failed` (negative) > `escalated` (neutral) > `need-input` (negative) >
   `running` (highlight) > `done` (positive) > `stopped` (neutral) >
   `idle` (disabled).
@@ -87,8 +86,10 @@ change takes effect immediately.
 - With Herdr enabled, look for a local terminal like `t3` or a remote one
   like `box/t3`. The header counts each fresh terminal once, alongside local
   sessions that Watch could not match to a Herdr terminal. Helpers and stale
-  rows remain visible without increasing the count. A `?` flags stale or
-  truncated data.
+  rows remain visible without increasing the count.
+- `▶ 4  ✓ 1 · Local ! 1` means four working, one completed turn and a separate
+  local input request. Offline peers appear in the expanded view. `? 1` means
+  one planner question. See the [bar legend](../../README.md#herdr-in-widget-json).
 - The expanded view also shows a **Budget headroom** section (hidden when the
   status JSON carries no `headroom` data) with one `<agent> <pct>%` row per
   agent. Row color reflects the remaining budget: >25% positive (normal),

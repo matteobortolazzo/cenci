@@ -18,6 +18,7 @@ Item {
   property string cssClass: "none"
   property string cssAlt: "none"
   property bool hasOutput: false
+  property bool hasHerdr: false
   property var headroom: ({})
 
   Timer {
@@ -48,6 +49,7 @@ Item {
         try {
           const j = JSON.parse(out)
           root.text = j.text || ""
+          root.hasHerdr = Boolean(j.herdr)
           root.tooltip = j.tooltip || ""
           root.cssClass = j["class"] || "none"
           root.cssAlt = j["alt"] || "none"

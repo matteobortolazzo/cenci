@@ -74,13 +74,16 @@ effect immediately.
 
 - Polls every `pollIntervalMs` (default 2000 ms).
 - The pill hides when cenci reports `alt: "none"` or the daemon is down.
-- The icon and color reflect the highest-priority status, from `failed`,
+- The pill color reflects the highest-priority status, from `failed`,
   `escalated` and `need-input` through `running`, `done`, `stopped` and `idle`.
 - Click the pill for window names and individual status badges. With Herdr
   enabled, look for a local terminal like `t3` or a remote one like `box/t3`.
   The header counts each fresh terminal once, alongside local sessions that
   Watch could not match to a Herdr terminal. Helpers and stale rows remain
-  visible without increasing the count. A `?` flags stale or truncated data.
+  visible without increasing the count.
+- With Herdr, `▶ 4  ✓ 1 · Local ! 1` means four working, one completed turn
+  and a separate local input request. Offline peers appear in the popout.
+  `? 1` means one planner question. See the [bar legend](../../README.md#herdr-in-widget-json).
 - When fleet dispatch is enabled, the pill stays visible even with zero
   sessions and shows `⟳`. The popout includes a `dispatch: on (...)` line.
 - Right-click is unused (open plugin settings via Settings → Plugins → Cenci).

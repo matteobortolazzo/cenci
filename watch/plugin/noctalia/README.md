@@ -2,7 +2,8 @@
 
 > A [cenci-watch](../../README.md) status surface for noctalia-shell.
 
-Live counts of Claude Code and Codex tmux sessions in your noctalia bar. Polls `cenci waybar` and renders the snapshot.
+Live counts of Herdr terminals and local Watch sessions in your noctalia bar.
+The widget polls `cenci waybar` and renders the snapshot.
 
 ## Requirements
 
@@ -65,9 +66,13 @@ effect immediately.
 ## Behavior
 
 - Polls every `pollIntervalMs` (default 2000ms).
-- Hides when cenci reports no sessions (or daemon is down).
-- Icon and color reflect the highest-priority status: `need-input` (red) > `escalated` (secondary) > `running` (primary) > `done` > `stopped` > `idle`.
-- Hover tooltip lists each window: `session:index - name (status)`.
+- Hides when cenci reports `alt: "none"` or the daemon is down.
+- The Herdr counts or local status icon use the highest-priority color.
+  `failed` (red) > `escalated` (secondary) > `need-input` (red) > `running`
+  (primary) > `done` > `stopped` > `idle`.
+- `▶ 4  ✓ 1 · Local ! 1` means four working, one completed turn and a separate
+  local input request. Hover for session details and offline peers. `? 1` means
+  one planner question. See the [bar legend](../../README.md#herdr-in-widget-json).
 - Per-agent budget headroom (when reported) renders as a small percent badge next to the status text, colored by threshold: >25% normal (primary), 10-25% warning (tertiary), <10% critical (error). No badge is shown when headroom data is absent.
 - When the daemon's fleet dispatch loop is enabled, a compact `⟳` glyph and a `dispatch: on (...)` tooltip line appear. The widget no longer hides when there are zero live sessions but the loop is enabled (`alt: "dispatch-only"`) — only a true `alt: "none"` (no sessions and dispatch disabled/absent) hides it.
 - Right-click → widget settings.

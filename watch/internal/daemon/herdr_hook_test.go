@@ -53,9 +53,9 @@ func TestHerdrWidgetDropsDoneRunsOnlyWhenTheirTerminalFinishes(t *testing.T) {
 			t.Error("both outcomes must remain available to status")
 		}
 	}
-	check("Herdr 2", 2)
+	check("✓ 2", 2)
 	w.report(first.address, func(t *herdr.ObservedTerminal) { t.State = "finished" })
-	check("Herdr 1", 1)
+	check("✓ 1", 1)
 	w.report(second.address, func(t *herdr.ObservedTerminal) { t.State = "finished" })
 	check("Herdr 0", 0)
 }
@@ -91,7 +91,7 @@ func TestHerdrTruncatedHelperDoesNotDoubleCountHook(t *testing.T) {
 	srv.Broadcast(s)
 	got := awaitSnapshot(t, path, "truncated Core", func(s *watch.StateSnapshot) bool { return s.Herdr != nil })
 	out := status.Format(got, status.Config{SymbolNeedInput: "!"})
-	if !got.Herdr.Truncated || out.SessionCount == nil || *out.SessionCount != 1 || out.Text != "Herdr 1 ! 1 ?" {
+	if !got.Herdr.Truncated || out.SessionCount == nil || *out.SessionCount != 1 || out.Text != "Herdr partial !" {
 		t.Fatalf("expected one terminal needing attention, got %q with %d unmatched windows", out.Text, len(status.ForDisplay(got).Windows))
 	}
 }

@@ -47,7 +47,7 @@ func TestHerdrRemoteOnlyStatusAndWidgets(t *testing.T) {
 		if r.code != 0 || json.Unmarshal([]byte(r.stdout), &got) != nil {
 			t.Fatalf("%s: expected widget JSON for a remote-only snapshot, got %+v", sub, r)
 		}
-		if got.Alt != "active" || got.Class != "need-input" || got.Text != "Herdr 1 ! 1 ?" ||
+		if got.Alt != "active" || got.Class != "need-input" || got.Text != "! 1" ||
 			got.LocalText == nil || *got.LocalText != "" || got.LocalTooltip == nil || *got.LocalTooltip != "" {
 			t.Errorf("%s: wrong indicators: %s", sub, r.stdout)
 		}
@@ -58,9 +58,11 @@ func TestHerdrRemoteOnlyStatusAndWidgets(t *testing.T) {
 			t.Errorf("%s: missing per-machine state: %+v", sub, got.Herdr)
 		}
 		lines := strings.Split(got.Tooltip, "\n")
-		if len(lines) != 3 || !strings.Contains(lines[0], "box/t3") || !strings.HasSuffix(lines[0], "(running)") ||
-			!strings.Contains(lines[1], "helper") || !strings.HasSuffix(lines[1], "(need-input)") ||
-			!strings.Contains(lines[2], "lab/t3") || !strings.Contains(lines[2], "login") || !strings.HasSuffix(lines[2], "(unknown)") {
+		if len(lines) != 6 || !strings.Contains(lines[0], refreshed) || !strings.Contains(lines[1], "1 needing attention") ||
+			!strings.Contains(lines[2], "box/t3") || !strings.HasSuffix(lines[2], "(running)") ||
+			!strings.Contains(lines[3], "helper") || !strings.HasSuffix(lines[3], "(need-input)") ||
+			!strings.Contains(lines[4], "lab") || !strings.Contains(lines[4], "login") ||
+			!strings.Contains(lines[5], "lab/t3") || !strings.Contains(lines[5], "login") || !strings.HasSuffix(lines[5], "(unknown)") {
 			t.Errorf("%s: bad Linux widget rows: %q", sub, got.Tooltip)
 		}
 	}

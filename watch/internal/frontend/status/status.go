@@ -318,39 +318,17 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 		return out
 	}
 
-	// Build text: counts for non-zero statuses. Failed leads — it is the
-	// loudest and highest-priority state; Escalated (#826) is next, ahead of
-	// need-input/running.
 	display := ForDisplay(snap)
 	sum := display.summary
-	var parts []string
-	if sum.Failed > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolFailed, sum.Failed))
-	}
-	if sum.Escalated > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolEscalated, sum.Escalated))
-	}
-	if sum.Running > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolRunning, sum.Running))
-	}
-	if sum.NeedInput > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolNeedInput, sum.NeedInput))
-	}
-	if sum.Done > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolDone, sum.Done))
-	}
-	if sum.Stopped > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolStopped, sum.Stopped))
-	}
-	if sum.Idle > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolIdle, sum.Idle))
-	}
-	text := strings.Join(parts, "  ")
 
 	// List real sessions first, then identify each non-session alert.
 	var lines []string
+	unknown := 0
 	for _, w := range display.Windows {
 		lines = append(lines, FormatSessionLine(w, escapePango))
+		if display.Herdr != nil && countedStatus(w) == "unknown" {
+			unknown++
+		}
 	}
 	for _, w := range display.Alerts {
 		lines = append(lines, "Alert · "+FormatAlertLine(w, escapePango))
@@ -361,7 +339,7 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	class := highestClass(sum)
 
 	out := output{
-		Text:    text,
+		Text:    cfg.counts(sum, unknown),
 		Tooltip: tooltip,
 		Class:   class,
 		Alt:     "active",
@@ -397,6 +375,26 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	}
 
 	return out
+}
+
+// counts keeps the same symbol order for Core and local sessions. Color
+// priority is independent of the order in which the counts are displayed.
+func (cfg Config) counts(sum watch.StatusSummary, unknown int) string {
+	var parts []string
+	add := func(symbol string, n int) {
+		if n > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", symbol, n))
+		}
+	}
+	add(cfg.SymbolFailed, sum.Failed)
+	add(cfg.SymbolEscalated, sum.Escalated)
+	add(cfg.SymbolRunning, sum.Running)
+	add(cfg.SymbolNeedInput, sum.NeedInput)
+	add(cfg.SymbolDone, sum.Done)
+	add(cfg.SymbolStopped, sum.Stopped)
+	add(cfg.SymbolIdle, sum.Idle)
+	add("unknown", unknown)
+	return strings.Join(parts, "  ")
 }
 
 // appendDispatch appends the dispatch glyph/tooltip line to an in-progress

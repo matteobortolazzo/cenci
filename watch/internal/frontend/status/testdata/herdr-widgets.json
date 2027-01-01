@@ -1,0 +1,193 @@
+{
+  "mixed": {
+    "text": "▶ 4  ✓ 1",
+    "tooltip": "Herdr · refreshed 2026-12-24T11:00:00Z\nHerdr local · 3 total, 0 needing attention\nHerdr t1 - build (codex) (running)\nHerdr t1 - review (codex) helper (running)\nHerdr t2 - build (codex) (running)\nHerdr t3 - build (codex) (running)\nHerdr box · 2 total, 0 needing attention\nHerdr box/t1 - build (codex) (running)\nHerdr box/t2 - build (codex) · turn complete (done)",
+    "class": "running",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 5,
+      "attention": 0,
+      "machines": [
+        { "name": "local", "local": true, "state": "connected", "stale": false, "total": 3, "attention": 0, "agents": [
+            {"id":"t1-build","terminal":"t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t1-review","terminal":"t1","agent":"codex","name":"review","status":"working","helper":true,"stale":false},
+            {"id":"t2-build","terminal":"t2","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t3-build","terminal":"t3","agent":"codex","name":"build","status":"working","helper":false,"stale":false}
+        ]},
+        { "name": "box", "local": false, "state": "connected", "stale": false, "total": 2, "attention": 0, "agents": [
+            {"id":"box-t1-build","terminal":"box/t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"box-t2-build","terminal":"box/t2","agent":"codex","name":"build","status":"done","helper":false,"stale":false}
+        ]}
+      ]
+    },
+    "local_text": "",
+    "local_tooltip": "",
+    "session_count": 5
+  },
+  "peers": {
+    "text": "▶ 4  ✓ 1",
+    "tooltip": "Herdr · refreshed 2026-12-24T11:00:00Z\nHerdr local · 3 total, 0 needing attention\nHerdr t1 - build (codex) (running)\nHerdr t1 - review (codex) helper (running)\nHerdr t2 - build (codex) (running)\nHerdr t3 - build (codex) (running)\nHerdr box · 2 total, 0 needing attention\nHerdr box/t1 - build (codex) (running)\nHerdr box/t2 - build (codex) · turn complete (done)\nHerdr lab · stale, unreachable (unknown)\nHerdr desk · stale, unreachable (unknown)",
+    "class": "running",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 5,
+      "attention": 0,
+      "machines": [
+        { "name": "local", "local": true, "state": "connected", "stale": false, "total": 3, "attention": 0, "agents": [
+            {"id":"t1-build","terminal":"t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t1-review","terminal":"t1","agent":"codex","name":"review","status":"working","helper":true,"stale":false},
+            {"id":"t2-build","terminal":"t2","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t3-build","terminal":"t3","agent":"codex","name":"build","status":"working","helper":false,"stale":false}
+        ]},
+        { "name": "box", "local": false, "state": "connected", "stale": false, "total": 2, "attention": 0, "agents": [
+            {"id":"box-t1-build","terminal":"box/t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"box-t2-build","terminal":"box/t2","agent":"codex","name":"build","status":"done","helper":false,"stale":false}
+        ]},
+        { "name": "lab", "local": false, "state": "unreachable", "stale": true, "total": 0, "attention": 0, "agents": []
+        },
+        { "name": "desk", "local": false, "state": "unreachable", "stale": true, "total": 0, "attention": 0, "agents": []
+        }
+      ]
+    },
+    "local_text": "",
+    "local_tooltip": "",
+    "session_count": 5
+  },
+  "local": {
+    "text": "▶ 4  ✓ 1 · Local ! 1",
+    "tooltip": "work:2 - approval (claude) (need-input)\nHerdr · refreshed 2026-12-24T11:00:00Z\nHerdr local · 3 total, 0 needing attention\nHerdr t1 - build (codex) (running)\nHerdr t1 - review (codex) helper (running)\nHerdr t2 - build (codex) (running)\nHerdr t3 - build (codex) (running)\nHerdr box · 2 total, 0 needing attention\nHerdr box/t1 - build (codex) (running)\nHerdr box/t2 - build (codex) · turn complete (done)\nHerdr lab · stale, unreachable (unknown)\nHerdr desk · stale, unreachable (unknown)",
+    "class": "need-input",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 5,
+      "attention": 0,
+      "machines": [
+        { "name": "local", "local": true, "state": "connected", "stale": false, "total": 3, "attention": 0, "agents": [
+            {"id":"t1-build","terminal":"t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t1-review","terminal":"t1","agent":"codex","name":"review","status":"working","helper":true,"stale":false},
+            {"id":"t2-build","terminal":"t2","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t3-build","terminal":"t3","agent":"codex","name":"build","status":"working","helper":false,"stale":false}
+        ]},
+        { "name": "box", "local": false, "state": "connected", "stale": false, "total": 2, "attention": 0, "agents": [
+            {"id":"box-t1-build","terminal":"box/t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"box-t2-build","terminal":"box/t2","agent":"codex","name":"build","status":"done","helper":false,"stale":false}
+        ]},
+        { "name": "lab", "local": false, "state": "unreachable", "stale": true, "total": 0, "attention": 0, "agents": []
+        },
+        { "name": "desk", "local": false, "state": "unreachable", "stale": true, "total": 0, "attention": 0, "agents": []
+        }
+      ]
+    },
+    "local_text": "! 1",
+    "local_tooltip": "work:2 - approval (claude) (need-input)",
+    "session_count": 6
+  },
+  "blocked": {
+    "text": "▶ 3  ! 1  ✓ 1",
+    "tooltip": "Herdr · refreshed 2026-12-24T11:00:00Z\nHerdr local · 3 total, 1 needing attention\nHerdr t1 - build (codex) (running)\nHerdr t1 - review (codex) helper (need-input)\nHerdr t2 - build (codex) (running)\nHerdr t3 - build (codex) (running)\nHerdr box · 2 total, 0 needing attention\nHerdr box/t1 - build (codex) (running)\nHerdr box/t2 - build (codex) · turn complete (done)",
+    "class": "need-input",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 5,
+      "attention": 1,
+      "machines": [
+        { "name": "local", "local": true, "state": "connected", "stale": false, "total": 3, "attention": 1, "agents": [
+            {"id":"t1-build","terminal":"t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t1-review","terminal":"t1","agent":"codex","name":"review","status":"blocked","helper":true,"stale":false},
+            {"id":"t2-build","terminal":"t2","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t3-build","terminal":"t3","agent":"codex","name":"build","status":"working","helper":false,"stale":false}
+        ]},
+        { "name": "box", "local": false, "state": "connected", "stale": false, "total": 2, "attention": 0, "agents": [
+            {"id":"box-t1-build","terminal":"box/t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"box-t2-build","terminal":"box/t2","agent":"codex","name":"build","status":"done","helper":false,"stale":false}
+        ]}
+      ]
+    },
+    "local_text": "",
+    "local_tooltip": "",
+    "session_count": 5
+  },
+  "offline": {
+    "text": "Herdr offline",
+    "tooltip": "Herdr · stale, refreshed 2026-12-24T11:00:00Z",
+    "class": "none",
+    "alt": "active",
+    "herdr": {
+      "stale": true,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 0,
+      "attention": 0,
+      "machines": []
+    },
+    "local_text": "",
+    "local_tooltip": "",
+    "session_count": 0
+  },
+  "empty": {
+    "text": "Herdr 0",
+    "tooltip": "Herdr · refreshed 2026-12-24T11:00:00Z\nHerdr · no agents",
+    "class": "none",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 0,
+      "attention": 0,
+      "machines": []
+    },
+    "local_text": "",
+    "local_tooltip": "",
+    "session_count": 0
+  },
+  "alerts": {
+    "text": "✗ 1 · Local ? 1",
+    "tooltip": "Alert · Ticket #42 (escalated)\nHerdr · refreshed 2026-12-24T11:00:00Z\nHerdr local · 1 total, 1 needing attention\nHerdr t1 - build (codex) (running)\nHerdr t1 - review (codex) helper (need-input)\nHerdr t1 - lint (codex) helper (failed)",
+    "class": "failed",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "total": 1,
+      "attention": 1,
+      "machines": [
+        { "name": "local", "local": true, "state": "connected", "stale": false, "total": 1, "attention": 1, "agents": [
+            {"id":"t1-build","terminal":"t1","agent":"codex","name":"build","status":"working","helper":false,"stale":false},
+            {"id":"t1-review","terminal":"t1","agent":"codex","name":"review","status":"blocked","helper":true,"stale":false},
+            {"id":"t1-lint","terminal":"t1","agent":"codex","name":"lint","status":"failed","helper":true,"stale":false}
+        ]}
+      ]
+    },
+    "local_text": "? 1",
+    "local_tooltip": "Alert · Ticket #42 (escalated)",
+    "session_count": 1
+  },
+  "partial": {
+    "text": "Herdr partial !",
+    "tooltip": "Herdr · refreshed 2026-12-24T11:00:00Z\nHerdr · truncated, 1 needing attention\nHerdr local · 2 total, 1 needing attention\nHerdr t1 - build (codex) · turn complete (done)",
+    "class": "need-input",
+    "alt": "active",
+    "herdr": {
+      "stale": false,
+      "refreshed_at": "2026-12-24T11:00:00Z",
+      "truncated": true,
+      "total": 2,
+      "attention": 1,
+      "machines": [
+        { "name": "local", "local": true, "state": "connected", "stale": false, "total": 2, "attention": 1, "agents": [
+            {"id":"t1-build","terminal":"t1","agent":"codex","name":"build","status":"done","helper":false,"stale":false}
+        ]}
+      ]
+    },
+    "local_text": "",
+    "local_tooltip": "",
+    "session_count": 2
+  }
+}

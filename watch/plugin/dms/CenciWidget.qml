@@ -18,6 +18,7 @@ PluginComponent {
     property string cssClass: "none"
     property string cssAlt: "none"
     property bool hasOutput: false
+    property bool hasHerdr: false
 
     readonly property var tooltipLines: tooltipText.length > 0 ? tooltipText.split("\n").filter(function (l) { return l.length > 0 }) : []
     // Herdr can add helper rows and stale notices. Older snapshots omit the count.
@@ -85,6 +86,7 @@ PluginComponent {
                 try {
                     const j = JSON.parse(out)
                     root.statusText = j.text || ""
+                    root.hasHerdr = Boolean(j.herdr)
                     root.tooltipText = j.tooltip || ""
                     root.reportedSessionCount = Number.isInteger(j.session_count) && j.session_count >= 0 ? j.session_count : -1
                     root.cssClass = j["class"] || "none"
@@ -109,6 +111,7 @@ PluginComponent {
             spacing: Theme.spacingXS
 
             DankIcon {
+                visible: !root.hasHerdr
                 anchors.verticalCenter: parent.verticalCenter
                 name: root.iconForClass(root.cssClass)
                 size: Theme.iconSize - 6
@@ -120,7 +123,7 @@ PluginComponent {
                 text: root.statusText
                 font.pixelSize: Theme.fontSizeSmall
                 font.weight: Font.Medium
-                color: Theme.surfaceText
+                color: root.hasHerdr ? root.colorForClass(root.cssClass) : Theme.surfaceText
             }
         }
     }
@@ -130,6 +133,7 @@ PluginComponent {
             spacing: 1
 
             DankIcon {
+                visible: !root.hasHerdr
                 anchors.horizontalCenter: parent.horizontalCenter
                 name: root.iconForClass(root.cssClass)
                 size: Theme.iconSize - 6
@@ -141,7 +145,7 @@ PluginComponent {
                 text: root.statusText
                 font.pixelSize: Theme.fontSizeSmall
                 font.weight: Font.Medium
-                color: Theme.surfaceText
+                color: root.hasHerdr ? root.colorForClass(root.cssClass) : Theme.surfaceText
             }
         }
     }
@@ -202,13 +206,14 @@ PluginComponent {
                                 font.pixelSize: Theme.fontSizeSmall
                                 color: Theme.surfaceText
                                 width: rowLayout.width - Theme.iconSize - statusBadge.width - Theme.spacingS * 3
-                                elide: Text.ElideRight
+                                wrapMode: root.hasHerdr ? Text.Wrap : Text.NoWrap
+                                elide: root.hasHerdr ? Text.ElideNone : Text.ElideRight
                             }
 
                             StyledText {
                                 id: statusBadge
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: status
+                                text: root.hasHerdr && status === "none" ? "" : status
                                 font.pixelSize: Theme.fontSizeSmall
                                 font.weight: Font.Medium
                                 color: root.colorForClass(status)
