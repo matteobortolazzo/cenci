@@ -3,6 +3,7 @@ package status
 import (
 	"encoding/json"
 	"maps"
+	"os"
 	"strings"
 	"testing"
 
@@ -16,6 +17,132 @@ func herdrSnapshot(state string) *watch.StateSnapshot {
 			Terminal: "t3", ID: "a1", Agent: "codex", Name: "18-implement", Status: state,
 		}},
 	}}}}
+}
+
+// The desktop suites replay these exact widget payloads. Feed each sanitized
+// Core view back through the formatter with its original local windows.
+func TestHerdrDesktopWidgets(t *testing.T) {
+	data, err := os.ReadFile("testdata/herdr-widgets.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var widgets map[string]output
+	if err := json.Unmarshal(data, &widgets); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"mixed", "peers", "local", "blocked", "offline", "empty", "alerts", "partial"} {
+		want := widgets[name]
+		snap := &watch.StateSnapshot{Herdr: want.Herdr}
+		switch name {
+		case "local":
+			snap.Windows = []watch.WindowState{{Session: "work", WindowIndex: "2", WindowName: "approval", Agent: "claude", Status: "need-input"}}
+			snap.Summary = watch.StatusSummary{Total: 1, NeedInput: 1}
+		case "alerts":
+			snap.Windows = []watch.WindowState{{WindowName: "42-implement", Status: "escalated"}}
+			snap.Summary = watch.StatusSummary{Total: 1, Escalated: 1}
+		}
+		expected, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := json.Marshal(Format(snap, testConfig())); err != nil || string(got) != string(expected) {
+			t.Errorf("%s: widget does not match fixture: %s (%v)", name, got, err)
+		}
+	}
+}
+
+func TestHerdrWidgetRecoveryAndSymbols(t *testing.T) {
+	cfg := testConfig()
+	cfg.SymbolIdle, cfg.SymbolEscalated, cfg.SymbolNeedInput = "quiet", "plan", "ask"
+	snap := herdrSnapshot("idle")
+	m := &snap.Herdr.Machines[0]
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b2", Terminal: "t4", Status: "unknown"})
+	m.Total, snap.Herdr.Total = 2, 2
+	snap.Herdr.Machines = append(snap.Herdr.Machines, watch.HerdrMachine{Name: "lab", State: "needs_update"}, watch.HerdrMachine{Name: "box", State: "connecting"})
+	snap.Windows = []watch.WindowState{{WindowName: "42-implement", Status: "escalated"}, {Agent: "claude", Status: "need-input"}}
+	snap.Summary = watch.StatusSummary{Total: 2, Escalated: 1, NeedInput: 1}
+	for _, stale := range []bool{false, true, false} {
+		snap.Herdr.Stale = stale
+		got := Format(snap, cfg)
+		text, count := "quiet 1  unknown 1", 3
+		if stale {
+			text, count = "Herdr offline", 1
+		}
+		if got.Text != text+" · Local plan 1  ask 1" || got.Class != "escalated" || *got.SessionCount != count ||
+			!strings.Contains(got.Tooltip, "needs update") || !strings.Contains(got.Tooltip, "connecting") {
+			t.Errorf("stale %v: wrong summary or lost peers: %+v", stale, got)
+		}
+	}
+}
+
+func TestHerdrWidgetPartialDoesNotClaimCompletion(t *testing.T) {
+	snap := herdrSnapshot("done")
+	snap.Herdr.Truncated, snap.Herdr.Total = true, 10
+	got := Format(snap, testConfig())
+	if got.Text != "Herdr partial" || got.Class == "done" || *got.SessionCount != 10 {
+		t.Errorf("partial list looks complete: %+v", got)
+	}
+}
+
+func TestHerdrWidgetTerminalPriority(t *testing.T) {
+	cfg := testConfig()
+	cfg.SymbolFailed = "fail"
+	snap := ownedSnapshot("working", ownedRow("escalated", "escalated"))
+	m := &snap.Herdr.Machines[0]
+	m.Attention, snap.Herdr.Attention = 1, 1
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b2", Terminal: "t3", Name: "review", Status: "blocked", Helper: true})
+	if out := Format(snap, cfg); out.Text != "? 1" || out.Class != "escalated" {
+		t.Errorf("helper overshadowed owned escalation: %+v", out)
+	}
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b3", Terminal: "t3", Name: "lint", Status: "failed", Helper: true})
+	if out := Format(snap, cfg); out.Text != "fail 1" || out.Class != "failed" || !strings.Contains(out.Tooltip, "lint") {
+		t.Errorf("need one terminal failure and identifiable helper: %+v", out)
+	}
+	snap.Herdr.Truncated = true
+	if out := Format(snap, cfg); out.Text != "Herdr partial fail" || out.Class != "failed" {
+		t.Errorf("lost failure on partial snapshot: %+v", out)
+	}
+}
+
+func TestHerdrWidgetHelpersWithoutRoot(t *testing.T) {
+	snap := herdrSnapshot("working")
+	m := &snap.Herdr.Machines[0]
+	m.Agents[0].Helper = true
+	check := func(text, class string, count int) {
+		t.Helper()
+		out := Format(snap, testConfig())
+		if out.Text != text || out.Class != class || *out.SessionCount != count {
+			t.Errorf("want %q, class %q, %d sessions; got %+v", text, class, count, out)
+		}
+	}
+	check("Herdr 0", "none", 0)
+	m.Attention, snap.Herdr.Attention = 1, 1
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b2", Terminal: "t3", Name: "review", Status: "blocked", Helper: true})
+	check("! 1", "need-input", 1)
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b3", Terminal: "t3", Name: "lint", Status: "failed", Helper: true})
+	check("✗ 1", "failed", 1)
+	m.Stale = true
+	check("Herdr 0", "none", 0)
+}
+
+func TestHerdrWidgetExplainsOwnedAlerts(t *testing.T) {
+	snap := ownedSnapshot("failed", ownedRow("running", "working"))
+	m := &snap.Herdr.Machines[0]
+	m.Attention, snap.Herdr.Attention = 1, 1
+	out := Format(snap, testConfig())
+	if out.Text != "✗ 1" || out.Class != "failed" || !strings.Contains(out.Tooltip, "Core failed") {
+		t.Errorf("missing reason for failure on owned terminal: %+v", out)
+	}
+
+	// Older partial views can retain a quiet root while omitting its helper.
+	// The same terminal may have a local escalation.
+	snap.Herdr.Truncated = true
+	m.Agents[0].Status = "working"
+	snap.Windows[0] = ownedRow("escalated", "escalated")
+	out = Format(snap, testConfig())
+	if out.Class != "escalated" || !strings.Contains(out.Text, "? 1") || !strings.Contains(out.Tooltip, "1 total, 1 needing attention") {
+		t.Errorf("lost escalation or doubled its terminal: %+v", out)
+	}
 }
 
 func TestHerdrWidgetLifecycle(t *testing.T) {
@@ -62,6 +189,9 @@ func TestHerdrWidgetSessionCountAndBoardPrivacy(t *testing.T) {
 	snap.Headroom = map[string]float64{"codex": .25}
 	got := Format(snap, testConfig())
 	fields := marshalOutput(t, got)
+	if got.Text != "▶ 1  codex 25%  ⟳" {
+		t.Errorf("dispatch and headroom alone became a local session: %q", got.Text)
+	}
 	if strings.Contains(string(fields["herdr"]), "repo_key") || strings.Contains(string(fields["herdr"]), repo) {
 		t.Errorf("board-only repo key reached widget: %s", fields["herdr"])
 	}
@@ -159,12 +289,12 @@ func TestHerdrWidgetLocalSignalPrecedence(t *testing.T) {
 		}
 		got := Format(snap, testConfig())
 		root := got.Herdr.Machines[0].Agents[0]
-		line, _, _ := strings.Cut(got.Tooltip, "\n")
+		line := linesContaining(got.Tooltip, "18-implement")[0]
 		if root.Status != tt.core || root.LocalStatus != tt.local || !strings.HasSuffix(line, "("+tt.class+")") {
 			t.Errorf("%+v: wrong Core or local signal in %+v and %q", tt, root, line)
 		}
 		if got.Class != tt.class || strings.Contains(got.Tooltip, "hidden") ||
-			(tt.helperBlocked && got.Text != "Herdr 1 ! 1") {
+			(tt.helperBlocked && got.Text != "! 1") {
 			t.Errorf("%+v: wrong priority or duplicate count: %+v", tt, got)
 		}
 	}
@@ -197,7 +327,7 @@ func TestHerdrWidgetSharedHookHintIsAmbiguous(t *testing.T) {
 	}
 	snap.Summary = watch.StatusSummary{Total: 2, Running: 1, NeedInput: 1}
 	got := Format(snap, testConfig())
-	if !strings.Contains(got.Tooltip, "first") || !strings.Contains(got.Tooltip, "second") || !strings.Contains(got.Tooltip, "18-implement") {
+	if got.Text != "▶ 1 · Local ▶ 1  ! 1" || !strings.Contains(got.Tooltip, "first") || !strings.Contains(got.Tooltip, "second") || !strings.Contains(got.Tooltip, "18-implement") {
 		t.Errorf("a shared client process may have reported one terminal for two distinct sessions: %+v", got)
 	}
 }
@@ -206,7 +336,7 @@ func TestHerdrWidgetStaleAndTruncated(t *testing.T) {
 	snap := herdrSnapshot("done")
 	snap.Herdr.Stale, snap.Herdr.Truncated = true, true
 	got := Format(snap, testConfig())
-	if got.Class == "done" || !strings.Contains(got.Text, "?") || !strings.Contains(got.Tooltip, "stale") ||
+	if got.Class == "done" || got.Text != "Herdr offline" || !strings.Contains(got.Tooltip, "stale") ||
 		!strings.Contains(got.Tooltip, "truncated") || !strings.Contains(got.Tooltip, "(unknown)") ||
 		strings.Contains(got.Tooltip, "(done)") || strings.Contains(string(marshalOutput(t, got)["herdr"]), `"done"`) {
 		t.Errorf("stale state looks current: %+v", got)
@@ -306,11 +436,11 @@ func TestHerdrWidgetOwnedTerminalIsOneRow(t *testing.T) {
 		t.Errorf("session_count = %s, want 1", got)
 	}
 	want := "Herdr t3 - " + ownedName + " (claude) · owned implement, waiting for input (need-input)"
-	if out.Tooltip != want {
+	if out.Tooltip != "Herdr local · 1 total, 1 needing attention\n"+want {
 		t.Errorf("tooltip = %q, want the one owned row %q", out.Tooltip, want)
 	}
-	if out.Class != "need-input" || out.Text != "Herdr 1 ! 1" {
-		t.Errorf("class = %q, text = %q, want need-input and %q", out.Class, out.Text, "Herdr 1 ! 1")
+	if out.Class != "need-input" || out.Text != "! 1" {
+		t.Errorf("class = %q, text = %q, want need-input and %q", out.Class, out.Text, "! 1")
 	}
 	if string(fields["local_text"]) != `""` || string(fields["local_tooltip"]) != `""` {
 		t.Errorf("a paired run is not a local row: %s / %s", fields["local_text"], fields["local_tooltip"])
@@ -342,15 +472,19 @@ func TestHerdrWidgetOwnedStatusDrivesTheRow(t *testing.T) {
 		{"idle", "done", "turn complete", "done", false},
 		{"idle", "done", "workflow complete", "done", false},
 		{"done", "failed", "failed", "failed", false},
-		{"done", "escalated", "escalated", "escalated", true},
+		{"done", "escalated", "escalated", "escalated", false},
 		{"working", "stopped", "interrupted", "stopped", false},
 		// A run that may still be at its prompt still counts as interrupted.
 		{"idle", "unknown", "interrupted", "stopped", false},
 		{"working", "unknown", "unknown", "none", false},
+		{"working", "queued", "unknown", "none", false},
 	} {
 		out := Format(ownedSnapshot(tt.core, ownedRow(tt.status, tt.owned)), testConfig())
+		if out.Text == "" {
+			t.Errorf("owned status %q left the bar blank", tt.status)
+		}
 		want := "Herdr t3 - " + ownedName + " (claude) · owned implement, " + tt.owned + " (" + tt.status + ")"
-		if out.Tooltip != want {
+		if got := linesContaining(out.Tooltip, ownedName); len(got) != 1 || got[0] != want {
 			t.Errorf("%s over Core %s: tooltip = %q, want %q", tt.owned, tt.core, out.Tooltip, want)
 		}
 		if out.Class != tt.class || strings.Contains(out.Text, "! 1") != tt.attention {
@@ -369,7 +503,7 @@ func TestHerdrWidgetOwnedStatusDrivesTheRow(t *testing.T) {
 func TestHerdrWidgetOwnedEscalationOverACoreDoneTurn(t *testing.T) {
 	out := Format(ownedSnapshot("done", ownedRow("escalated", "escalated")), testConfig())
 	root := out.Herdr.Machines[0].Agents[0]
-	if root.LocalStatus != "escalated" || root.Status != "done" {
+	if out.Text != "? 1" || root.LocalStatus != "escalated" || root.Status != "done" {
 		t.Errorf("root = %+v, want Core done with local_status escalated", root)
 	}
 	if got := AdditionalAttention(out.Herdr.Machines[0]); got != 1 {
@@ -413,7 +547,7 @@ func TestHerdrWidgetOwnedTerminalKeepsItsHelperRows(t *testing.T) {
 
 	want := "Herdr t3 - " + ownedName + " (claude) · owned implement, working (running)\n" +
 		"Herdr t3 - review (codex) helper (running)"
-	if out.Tooltip != want {
+	if out.Tooltip != "Herdr local · 1 total, 0 needing attention\n"+want {
 		t.Errorf("tooltip = %q, want %q", out.Tooltip, want)
 	}
 	if got := string(marshalOutput(t, out)["session_count"]); got != "1" {
@@ -657,7 +791,7 @@ func TestHerdrWidgetRejectsUntrustedFields(t *testing.T) {
 	a.Name = "/private/forged <b> & | bash=forged\x1b[2J"
 	got := Format(snap, testConfig())
 	data, _ := json.Marshal(got)
-	if strings.Contains(string(data), "forged") || strings.ContainsAny(got.Tooltip, "<>|&\n\x1b\u009b\u202e") ||
+	if strings.Contains(string(data), "forged") || strings.ContainsAny(got.Tooltip, "<>|&\x1b\u009b\u202e") || strings.Count(got.Tooltip, "\n") != 1 ||
 		!strings.Contains(got.Tooltip, "(unknown)") {
 		t.Errorf("untrusted metadata reached a renderer: %s", data)
 	}

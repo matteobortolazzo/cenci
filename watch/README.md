@@ -239,6 +239,7 @@ attention for its terminal once. A quiet, recognized client appears as
 `unknown`. Plain shells and finished programs are omitted. An offline
 machine can keep stale locators, excluded from current counts. A `done`
 report describes one turn. It never authorizes close, cleanup or dispatch.
+See the [desktop bar legend](#herdr-in-widget-json) for examples.
 The [observation guide](docs/herdr-observation.md) covers recovery and limits.
 A [tracked launch on Herdr Core](#tracked-launches-on-herdr-core) also gets its
 own status, with no agent hook. See its
@@ -7759,17 +7760,40 @@ cenci widget-json
 | `-symbol-dispatch` | `⟳` | Symbol for the fleet dispatch loop indicator (idle/enabled state) |
 | `-symbol-dispatch-running` | `⚙` | Symbol for a fleet dispatch pass actively running |
 
-Widget tooltips mark these rows with `Alert ·`. When alerts are present,
+Widget tooltips mark operational alerts with `Alert ·`. When alerts are present,
 `session_count` excludes them and can be zero. The failure and escalation
 symbols still show how many items need attention.
 
 #### Herdr in widget JSON
 
+Waybar, Noctalia, DMS, GNOME Shell, KDE Plasma and SwiftBar display the same
+`text`. Each fresh agent terminal contributes once. A blocked or failed helper
+raises its terminal's state, with failure taking precedence. Open the menu or
+tooltip for the responsible terminal or helper, machine attention totals,
+connection states and the last refresh when available.
+
+| Default headline | Meaning |
+|---|---|
+| `▶ 4  ✓ 1` | Four working, one completed turn. Two offline peers would leave this unchanged. Their names and stale status appear in details. |
+| `▶ 3  ! 1  ✓ 1` | One terminal needs input, three are working and one finished a turn. |
+| `▶ 4  ✓ 1 · Local ! 1` | A separate local Watch session needs input. |
+| `✗ 1 · Local ? 1` | One terminal failed and a local planner question awaits an answer on the board. Only a genuine escalation uses `? N`. |
+| `Herdr 0` | Core is connected with no agents. |
+| `Herdr offline` | The Core view is stale. Local activity stays visible. |
+| `Herdr partial !` | The snapshot is incomplete and needs attention. Check details for the known totals. |
+
+An `unknown 1` count means one fresh terminal lacks a usable state. A stale
+terminal can still appear in details but contributes nothing to current counts.
+An unreachable peer, a reconnect in progress or a required login or update
+appears beside the machine name in details.
+
 When Core is available, `herdr` adds `refreshed_at`, `stale`, `total`,
 `attention` and a `machines` array. Each machine carries its alias, local
 flag, connection state, counts and `agents`. Each agent has an opaque ID,
 full terminal address, client, safe name, status, helper flag and freshness.
-Very large views set `truncated`. Counts still describe the full view.
+Very large views set `truncated`. Core's total and attention counts still
+describe the full view. The bar uses `Herdr partial` when the retained rows
+cannot establish the full breakdown by state.
 If a helper alert would be cut off, its terminal's retained root shows
 the strongest missing alert (`failed` before `blocked`). A visible helper
 with that alert keeps the root's original status intact. A hook whose
@@ -7800,8 +7824,8 @@ there are no other runs. [`cenci status --json`](#json-output-cenci-status---jso
 carries that flag.
 
 An owned run paired with a fresh Core terminal on this computer replaces that
-terminal's Core row in `text` and `tooltip`, and its status drives `class`
-and the counts. `herdr` keeps the full Core view. Helper rows and other
+terminal's Core row in `text` and `tooltip`. A higher-priority Core failure or
+input request can still raise its state. `herdr` keeps the full Core view. Helper rows and other
 sessions on the terminal stay visible. Remote terminals are never paired.
 When the terminal is lost, or the view has expired, the run gets its own
 local row and the terminal's stale Core rows leave `text` and `tooltip`.
@@ -7811,10 +7835,9 @@ the stale view, it drops the row.
 As with hooks, a truncated view that cuts off an owned terminal's row can
 count that terminal twice.
 
-The macOS menu builds its Herdr rows from `herdr`, so a paired run keeps the
-Core wording there, and the menu ignores `local_status: escalated`. A lost or
-expired run appears twice in that menu: as the stale Core row and as its line
-under **Local Watch**.
+The macOS menu groups rows by machine and displays `local_status: escalated`
+as a planner question. A lost or expired run can appear as a stale Core row
+and as its separate entry under **Local Watch**.
 
 #### Waybar config
 
@@ -7826,7 +7849,8 @@ under **Local Watch**.
 }
 ```
 
-Then add `"custom/cenci"` to your bar's modules.
+Then add `"custom/cenci"` to your bar's modules. Leave the default format to
+show the [shared headline](#herdr-in-widget-json) and hover for details.
 
 #### Waybar styling
 
@@ -7845,6 +7869,7 @@ genuine dispatch failure).
     color: #f9e2af;
 }
 
+#custom-cenci.failed,
 #custom-cenci.need-input {
     color: #f38ba8;
 }
@@ -7924,14 +7949,10 @@ independently available regardless of the max-one-icon rule above — that rule 
 governs which single glyph the default Waybar `text`/`tooltip` rendering picks. Any
 consumer (GNOME/Plasma/DMS/noctalia widgets) that wants to render both states
 independently (e.g. a spinning icon plus a separate enabled indicator) can do so
-from the raw fields directly. `class` is unaffected (session-status
-priority is unchanged; it stays `"none"` when there are zero live sessions,
-dispatch-enabled or not), but `alt` becomes `"dispatch-only"` instead of `"none"`
-when there are zero live sessions and the loop is enabled — **`alt`, not `class`, is
-what determines whether the module is hidden** (`cenci widget-json`'s exit code
-follows `alt == "none"`), so the indicator still appears even with no active
-sessions. Every non-waybar frontend (noctalia/DMS/GNOME/Plasma/macOS) reads this
-same `alt` field to decide visibility.
+from the raw fields directly. Dispatch leaves `class` unchanged. The widget
+stays visible with `alt: "dispatch-only"` when only the loop is enabled.
+A Herdr view, even an empty or offline one, keeps `alt: "active"`. All six
+bars use `alt` to decide visibility, via the exit code for Waybar.
 
 Since `alt` isn't a stylable CSS class in Waybar (only `class` is — Waybar exposes
 `alt` as the `{alt}` text substitution for `format-alt`, not as a `#custom-cenci.<alt>`
@@ -7952,23 +7973,21 @@ off `format-alt` / `{alt}` instead of CSS — e.g. `"format-alt": "{alt}"` with
 
 macOS users get the same status surface via a [SwiftBar](https://swiftbar.app)
 plugin that consumes the identical `cenci widget-json` JSON — no daemon changes. It
-shows the counts in the menu bar (loud red on `need-input`) and a per-session
-dropdown, and hides when no sessions are live. See
+shows the shared counts and a grouped dropdown. See
 [`plugin/macos/README.md`](plugin/macos/README.md) for install and settings.
 
 #### GNOME Shell (Ubuntu)
 
 Ubuntu's default desktop gets the same status surface via a GNOME Shell 45+
-extension that polls `cenci widget-json` and adds a top-bar indicator — an icon +
-counts colored by the highest-priority status, with a click-through menu listing
-each session. It hides when no sessions are live. See
+extension that polls `cenci widget-json` and adds a top-bar indicator with a
+click-through menu listing each session. See
 [`plugin/gnome/README.md`](plugin/gnome/README.md) for install and settings.
 
 #### KDE Plasma (Kubuntu)
 
 KDE Plasma 6 users get a native panel widget that consumes the identical
-`cenci widget-json` JSON — a compact icon + counts with an expandable per-session
-list, hidden from the panel when no sessions are live. See
+`cenci widget-json` JSON and shows compact counts with an expandable per-session
+list. See
 [`plugin/plasma/README.md`](plugin/plasma/README.md) for install and settings.
 
 #### Remote host over SSH

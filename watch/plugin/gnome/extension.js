@@ -4,7 +4,7 @@
 // frontend over the same Waybar JSON contract consumed by the waybar, noctalia,
 // dms, and macOS widgets — it makes no daemon or Go changes. It polls
 // `cenci widget-json` on a timer, parses the single JSON line, and maps the
-// `class` field to an icon + color. Empty stdout, a non-zero exit, or
+// `class` field to the label or local icon color. Empty stdout, a non-zero exit, or
 // `alt: "none"` all mean "hide the indicator" — `alt` (not `class`) is the
 // module's hide/show contract, since `class` stays "none" for the
 // zero-sessions-but-dispatch-enabled case (see `alt: "dispatch-only"`).
@@ -111,7 +111,7 @@ class CenciIndicator extends PanelMenu.Button {
         }
         const lines = (j.tooltip || '').split('\n').filter(l => l.length > 0);
         const headroom = j.headroom || {};
-        this._render(j.text || '', lines, cls, headroom);
+        this._render(j.text || '', lines, cls, headroom, Boolean(j.herdr));
     }
 
     // setEmpty hides the indicator (no live sessions / daemon down).
@@ -120,15 +120,17 @@ class CenciIndicator extends PanelMenu.Button {
         this.menu.close();
     }
 
-    _render(text, lines, cls, headroom) {
+    _render(text, lines, cls, headroom, hasHerdr) {
+        this._icon.visible = !hasHerdr;
         this._icon.icon_name = iconForClass(cls);
         this._icon.style_class = styleClassForClass(cls);
+        this._label.style_class = hasHerdr ? `cenci-${cls}` : '';
         this._label.text = text;
-        this._rebuildMenu(lines, headroom);
+        this._rebuildMenu(lines, headroom, hasHerdr);
         this.visible = true;
     }
 
-    _rebuildMenu(lines, headroom) {
+    _rebuildMenu(lines, headroom, hasHerdr) {
         this.menu.removeAll();
         if (lines.length === 0) {
             const item = new PopupMenu.PopupMenuItem('No active sessions', {reactive: false});
@@ -155,7 +157,8 @@ class CenciIndicator extends PanelMenu.Button {
             if (headroomLine !== '' && line === headroomLine)
                 continue;
             const status = statusOf(line);
-            const body = line.replace(/\s*\([a-z-]+\)\s*$/, '');
+            // A fallback icon alone cannot communicate an unknown terminal state.
+            const body = hasHerdr ? line : line.replace(/\s*\([a-z-]+\)\s*$/, '');
             const item = new PopupMenu.PopupImageMenuItem(
                 body, iconForClass(status), {reactive: false});
             item._icon.add_style_class_name(`cenci-${status}`);

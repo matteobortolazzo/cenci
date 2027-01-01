@@ -147,25 +147,33 @@ effect immediately. The `PluginDirectory` default itself is left untouched.
 
 ## Read the Herdr menu
 
-`H 2/4 · ▶ 1` means two of four Herdr terminals need attention. The
-remaining count is the local Watch summary. A terminal with a blocked or
-failed helper counts once, even when another agent on that terminal also
-needs help. A local Watch input request on a matching terminal also counts
-once. Avoid adding the Herdr and local figures together.
+The menu bar uses the same `text` and `class` as the Linux widgets.
+`▶ 4  ✓ 1` means four terminals are working and one finished its turn.
+Two offline peers leave that line unchanged. Open the menu to see their
+names and the last refresh. Each fresh terminal counts once, even with
+multiple helpers. A failure (`✗`) takes priority over a blocked helper
+or an input request (`!`).
+
+`▶ 4  ✓ 1 · Local ! 1` adds an unmatched local session waiting for input.
+An escalation such as `Local ? 1` means the planner has a question.
+Find the ticket under **Local Watch**. A request paired to an existing
+terminal appears under that terminal’s machine.
 
 - Open the menu to see the last refresh in UTC. Machines needing attention
   come first. Open a machine to see blocked and failed agents first,
   followed by its other agents. Helpers carry a `(helper)` tag.
 - **This Mac** shows bare addresses such as `t3`. Each remote row includes
-  its full locator, such as `box/t3`. `Done` is a program status for the
-  current turn. It says nothing about a ticket's completion or merge.
+  its full locator, such as `box/t3`. **Turn complete** says nothing about
+  a ticket's completion or merge.
   `Unknown` means Core has no usable status. A matching local input request
   appears as `Local input needed`. When Core is idle or unknown, Watch can
-  add `Locally running`, `Locally done` or `Locally stopped` beside it.
-- A trailing `?` flags an incomplete view. Look for an offline, connecting,
-  login or update message on each machine, or **Partial list** for a
-  truncated snapshot. Counts cover only fresh terminals. Offline machine
-  headings omit counts, and the menu shows `H ?` while Core is offline.
+  add `Locally running`, `Local turn complete` or `Locally stopped` beside it.
+  A paired owned run can show both its own progress and Core's report.
+- Each machine shows its attention count and total, or a connection,
+  login, update or stale message. **Herdr partial** flags a truncated
+  snapshot. The **Partial list** row shows known attention totals.
+  **Herdr offline** means Watch lost Core. **Herdr 0** means Core is
+  connected with no fresh agent terminals.
   Retained agents show **Unknown (stale)** until Watch receives fresh data.
   Fix login or connection problems in Desktop. The menu recovers on refresh.
 - With [Herdr Desktop's focus command](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md#agentfocus)
@@ -191,16 +199,14 @@ command lines and paths.
 - The dropdown lists one row per session (`session:index - name`, or `name` for
   paneless sessions), each colored by *its own* status — so a `need-input` row is
   red with an alert symbol even when other sessions are just running.
-- Icon + color map (colors mirror `colorForClass` in the QML widgets; icons use SF
-  Symbols, so they diverge from the QML widgets' icon sets where SF Symbols has no
-  equivalent glyph — e.g. no literal robot icon, hence `brain.head.profile.fill` for
-  `running` instead of noctalia's `robot` / dms's `smart_toy`):
+- The menu bar uses the configured count symbols. Dropdown rows use SF Symbols.
 
   | class | SF Symbol | color |
   |---|---|---|
-  | `need-input`, `failed` | `exclamationmark.triangle.fill` | red |
+  | `failed` | `xmark.circle.fill` | red |
   | `escalated` | `questionmark.circle.fill` | yellow |
-  | `running` | `brain.head.profile.fill` | blue |
+  | `need-input` | `exclamationmark.triangle.fill` | red |
+  | `running` | `play.fill` | blue |
   | `done` | `checkmark.circle.fill` | green |
   | `stopped` | `pause.circle.fill` | orange |
   | `idle` | (no icon) | — |

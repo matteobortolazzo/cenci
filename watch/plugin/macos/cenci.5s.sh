@@ -134,25 +134,19 @@ function run() {
       .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ')
       .replace(/^\s*--/, '—')
   }
-  var text = plain(herdr ? data.local_text : data.text)
+  var text = plain(data.text)
+  var localText = plain(data.local_text)
   var tooltip = herdr ? data.local_tooltip : data.tooltip
   if (typeof tooltip !== 'string') tooltip = ''
   var headroom = data.headroom || {}
 
-  // class -> [SF Symbol, color]. Colors mirror colorForClass in the QML widgets;
-  // icons use SF Symbols, which has no literal robot glyph, so `running` uses
-  // brain.head.profile.fill instead of the QML widgets' robot/smart_toy. A null
-  // symbol means no attention treatment (idle / unknown). need-input is the
-  // loudest treatment — that's the attention layer's whole job. `escalated`
-  // (#826) is a planner-escalated ticket blocked on a human answering on the
-  // board: attention-worthy, but a question rather than an alert, so it gets
-  // its own symbol/color instead of need-input's red triangle.
+  // The headline already has symbols. Only dropdown rows need SF Symbols.
   function styleFor(c) {
     switch (c) {
       case 'need-input': return ['exclamationmark.triangle.fill', 'red']
-      case 'failed':     return ['exclamationmark.triangle.fill', 'red']
+      case 'failed':     return ['xmark.circle.fill', 'red']
       case 'escalated':  return ['questionmark.circle.fill', 'yellow']
-      case 'running':    return ['brain.head.profile.fill', 'blue']
+      case 'running':    return ['play.fill', 'blue']
       case 'done':       return ['checkmark.circle.fill', 'green']
       case 'stopped':    return ['pause.circle.fill', 'orange']
       default:           return [null, null] // idle / none — hidden icon
@@ -221,6 +215,14 @@ function run() {
     return Number.isSafeInteger(n) && n >= 0 ? n : 0
   }
 
+  // Only an unambiguous owned run can explain a local root's state.
+  // It never supplies a focus target or a count.
+  var owned = Object.create(null)
+  if (Array.isArray(data.owned_runs)) data.owned_runs.forEach(function (run) {
+    if (!run || run.owned !== 'herdr' || typeof run.terminal !== 'string') return
+    owned[run.terminal] = run.terminal in owned ? null : run
+  })
+
   function machineGroup(m) {
     var alerts = [], other = []
     var coreInput = {}, localInput = {}
@@ -237,23 +239,31 @@ function run() {
         case 'failed':  desc = 'Failed';  style = 'failed'; break
         case 'working': desc = 'Working'; style = 'running'; break
         case 'idle':    desc = 'Idle'; break
-        case 'done':    desc = 'Done'; style = 'done'; break
+        case 'done':    desc = 'Turn complete'; style = 'done'; break
       }
       var urgent = status === 'blocked' || status === 'failed'
       if (urgent && locator) coreInput[locator] = true
       if (stale) {
         degraded = true
         desc += ' (stale)'
-      } else if (m.local === true && !a.helper && locator && !urgent) {
-        if (a.local_status === 'need-input') {
-          desc += ' · Local input needed'
-          style = 'need-input'
+      } else if (m.local === true && !a.helper && locator) {
+        var local = a.local_status
+        var run = owned[locator]
+        if (local === 'failed' || local === 'escalated' || (local === 'need-input' && !urgent)) {
+          desc += local === 'failed' ? ' · Local failure' :
+            local === 'escalated' ? ' · Planner question' : ' · Local input needed'
+          if (style !== 'failed') style = local
           urgent = true
           localInput[locator] = true
+        } else if (!urgent && run && typeof run.owned_status === 'string' &&
+                   /^(working|turn complete|workflow complete|interrupted|unknown)$/.test(run.owned_status)) {
+          var uncertain = run.owned_status === 'interrupted' && run.status === 'unknown'
+          desc = 'Owned ' + run.owned_status + (uncertain ? ' (unknown)' : '') + ' · Core ' + desc
+          style = run.owned_status === 'interrupted' ? 'stopped' : run.status
         } else if ((status === 'idle' || status === 'unknown') &&
-                   (a.local_status === 'running' || a.local_status === 'done' || a.local_status === 'stopped')) {
-          desc += ' · Locally ' + a.local_status
-          style = a.local_status
+                   (local === 'running' || local === 'done' || local === 'stopped')) {
+          desc += local === 'done' ? ' · Local turn complete' : ' · Locally ' + local
+          style = local
         }
       }
       var app = label(a.agent) || 'agent'
@@ -273,7 +283,7 @@ function run() {
     var extra = Object.keys(localInput).filter(function (t) { return !coreInput[t] }).length
     // Older partial responses can hide an alerting helper on the same
     // terminal as a local hook. Attention counts distinct terminals.
-    if (herdr.truncated) extra = Math.min(extra, Math.max(0, count(m.total) - count(m.attention)))
+    extra = Math.min(extra, Math.max(0, count(m.total) - count(m.attention)))
     var attention = live(m) ? count(m.attention) + extra : 0
     var summary = attention + '/' + count(m.total) + ' need attention'
     if (!live(m)) {
@@ -281,6 +291,7 @@ function run() {
       // can include helpers and can be truncated, so show no last-seen count.
       summary = 'Offline'
       switch (m.state) {
+        case 'connected':    summary = 'Stale'; break
         case 'needs_login':  summary = 'Login required'; break
         case 'needs_update': summary = 'Update required'; break
         case 'connecting':   summary = 'Connecting'; break
@@ -294,35 +305,30 @@ function run() {
     }
   }
 
-  var lines = []
+  var groups = herdr ? herdr.machines.filter(Boolean).map(machineGroup) : []
+  var attention = coreOffline ? 0 : count(herdr.attention)
+  groups.forEach(function (g) { attention += g.extra })
+  // Keep the shared headline intact, except when absent or contradicted
+  // by a Core outage. Never infer state counts from a bounded agent list.
+  if (herdr && (!text || (coreOffline && text.indexOf('Herdr offline') !== 0))) {
+    text = coreOffline ? 'Herdr offline' : herdr.truncated ? 'Herdr partial' : 'Herdr ' + count(herdr.total)
+    if (attention) text += ' !'
+    if (localText) text += ' · Local ' + localText
+  }
+  var color = styleFor(cls)[1]
+  var lines = [(text || 'agents') + ' |' + (color ? ' color=' + color : '') + ' emojize=false', '---']
   if (herdr) {
-    var groups = herdr.machines.filter(Boolean).map(machineGroup)
-    var attention = count(herdr.attention)
-    var total = count(herdr.total)
-    var degraded = coreOffline || herdr.truncated
-    groups.forEach(function (g) {
-      attention += g.extra
-      if (g.degraded) degraded = true
-    })
-    var compact = coreOffline ? 'H ?' : 'H ' + attention + '/' + total
-    if (degraded && !coreOffline) compact += ' ?'
-    if (text) compact += ' · ' + text
-    if (!coreOffline && attention) cls = 'need-input'
-    else if (coreOffline && !text) cls = 'stopped'
-    lines.push(compact + ' |' + paramsFor(cls), '---')
     lines.push(coreOffline ? 'Herdr · Core offline' : 'Herdr')
     var updated = new Date(typeof herdr.refreshed_at === 'string' ? herdr.refreshed_at : '')
     lines.push(isNaN(updated.getTime()) ? 'Last refresh unknown' :
       'Updated ' + updated.toISOString().slice(0, 19).replace('T', ' ') + ' UTC')
-    if (herdr.truncated) lines.push('Partial list')
-    if (!total && !degraded) lines.push('No Herdr agents')
+    if (herdr.truncated) lines.push('Partial list' + (attention ? ' · ' + attention + ' need attention' : ''))
+    else if (!herdr.total && !coreOffline && !groups.some(function (g) { return g.degraded })) lines.push('No Herdr agents')
     groups.sort(function (a, b) { return Number(b.urgent) - Number(a.urgent) })
     groups.forEach(function (g) { g.rows.forEach(function (row) { lines.push(row) }) })
-    if (text || tooltip || Object.keys(headroom).length || (data.dispatch && data.dispatch.enabled)) {
+    if (localText || tooltip || Object.keys(headroom).length || (data.dispatch && data.dispatch.enabled)) {
       lines.push('---', 'Local Watch')
     }
-  } else {
-    lines.push((text || 'agents') + ' |' + paramsFor(cls), '---')
   }
 
   // Agent keys with budget headroom data, sorted for deterministic order
@@ -388,7 +394,8 @@ function run() {
     if (dispatchLine !== '' && line === dispatchLine) return
     var m = line.match(/\(([a-z-]+)\)\s*$/)
     var status = m ? m[1] : 'none'
-    var body = m ? line.replace(/\s*\([a-z-]+\)\s*$/, '') : line
+    var body = m && status !== 'unknown' ? line.replace(/\s*\([a-z-]+\)\s*$/, '') : line
+    if (status === 'done' && !/· owned [^,]+, (turn|workflow) complete$/.test(body)) body += ' · Turn complete'
     lines.push(plain(body) + ' |' + paramsFor(status))
   })
 

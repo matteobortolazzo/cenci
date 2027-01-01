@@ -136,7 +136,7 @@ func matchHerdr(snap *watch.StateSnapshot) Display {
 		// A wrapper's initial idle may be the only report from an older client.
 		// Keep stronger hook signals visible, separately from Core's words.
 		switch w.Status {
-		case "escalated":
+		case "failed", "escalated":
 			a.LocalStatus = w.Status
 		case "need-input":
 			if a.Status != "blocked" && a.Status != "failed" {
@@ -253,7 +253,7 @@ func cleanView(v watch.HerdrView) *watch.HerdrView {
 	return &v
 }
 
-// AdditionalAttention counts local hook waits and owned escalations on terminals
+// AdditionalAttention counts local failures, waits and escalations on terminals
 // where neither the root nor a helper already contributes to Core's own
 // attention count.
 func AdditionalAttention(m watch.HerdrMachine) int {
@@ -268,11 +268,14 @@ func AdditionalAttention(m watch.HerdrMachine) int {
 	}
 	n := 0
 	for _, a := range m.Agents {
-		if (a.LocalStatus == "need-input" || a.LocalStatus == "escalated") && !covered[a.Terminal] {
+		if (a.LocalStatus == "need-input" || a.LocalStatus == "escalated" || a.LocalStatus == "failed") && !covered[a.Terminal] {
 			n++
+			covered[a.Terminal] = true
 		}
 	}
-	return n
+	// Older partial views may hide a blocked helper behind a quiet root.
+	// The same terminal cannot need attention twice.
+	return min(n, max(0, m.Total-m.Attention))
 }
 
 func widgetStatus(a watch.HerdrAgent) string {
@@ -301,8 +304,9 @@ func HerdrLine(m watch.HerdrMachine, a watch.HerdrAgent) string {
 		line += staleNote(m.State)
 	case a.LocalStatus != "":
 		line += " · Core " + a.Status + ", local hook"
-	case a.Status == "done":
-		line += " · turn"
+	}
+	if widgetStatus(a) == "done" {
+		line += " · turn complete"
 	}
 	return line + " (" + widgetStatus(a) + ")"
 }
@@ -325,6 +329,10 @@ func (d Display) Shows(m watch.HerdrMachine, a watch.HerdrAgent) bool {
 // HerdrLine.
 func (d Display) Line(m watch.HerdrMachine, a watch.HerdrAgent) string {
 	if w, ok := d.pairedRun(m, a); ok {
+		if state := withCoreAlert(countedStatus(w), a.Status); state != countedStatus(w) {
+			w.OwnedStatus += ", Core " + a.Status
+			w.Status = state
+		}
 		return FormatSessionLine(w, Identity)
 	}
 	return HerdrLine(m, a)
@@ -335,57 +343,128 @@ func (d Display) pairedRun(m watch.HerdrMachine, a watch.HerdrAgent) (watch.Wind
 	return w, ok && m.Local && !a.Helper && w.IsOwnedRun()
 }
 
+func withCoreAlert(state, core string) string {
+	if core == "failed" {
+		return "failed"
+	}
+	if core == "blocked" && state != "failed" && state != "escalated" {
+		return "need-input"
+	}
+	return state
+}
+
+// Each fresh root supplies its terminal's state. An alert can raise that
+// state even on an owned run or a terminal with only helper reports.
+func (d Display) terminalStates(m watch.HerdrMachine) map[string]string {
+	states := make(map[string]string)
+	for _, a := range m.Agents {
+		if a.Stale || a.Helper {
+			continue
+		}
+		state := widgetStatus(a)
+		if w, ok := d.pairedRun(m, a); ok {
+			state = countedStatus(w)
+		}
+		states[a.Terminal] = state
+	}
+	for _, a := range m.Agents {
+		if a.Stale || !d.Shows(m, a) || (a.Status != "blocked" && a.Status != "failed") {
+			continue
+		}
+		states[a.Terminal] = withCoreAlert(states[a.Terminal], a.Status)
+	}
+	return states
+}
+
 func (d Display) appendHerdr(out *output, cfg Config) {
 	v := d.Herdr
-	count := d.SessionCount()
-	out.SessionCount = &count
 	localText, localTooltip := out.Text, out.Tooltip
 	out.Herdr, out.LocalText, out.LocalTooltip = v, &localText, &localTooltip
-
-	var rows []string
-	degraded := v.Stale || v.Truncated
-	attention := v.Attention
+	var core watch.StatusSummary
+	unknown := 0
 	for _, m := range v.Machines {
-		attention += AdditionalAttention(m)
-		degraded = degraded || m.Stale
-		shown := 0
-		for _, a := range m.Agents {
-			if !d.Shows(m, a) {
-				continue
+		for _, state := range d.terminalStates(m) {
+			core.Total++
+			if !countStatus(&core, state) {
+				unknown++
 			}
-			shown++
-			rows = append(rows, d.Line(m, a))
-			degraded = degraded || a.Stale
-			if w, ok := d.pairedRun(m, a); ok {
-				countStatus(&d.summary, countedStatus(w))
-			} else if !a.Helper || a.Status == "blocked" || a.Status == "failed" {
-				countStatus(&d.summary, widgetStatus(a))
+			if !v.Truncated || state != "done" {
+				countStatus(&d.summary, state)
 			}
-		}
-		if shown == 0 && m.Stale {
-			rows = append(rows, "Herdr "+m.Name+staleNote(m.State)+" (unknown)")
 		}
 	}
-	if len(rows) == 0 && v.Stale {
-		rows = append(rows, "Herdr · stale (unknown)")
+	out.Class = highestClass(d.summary)
+	count := len(d.Windows) + core.Total
+	switch {
+	case v.Stale:
+		out.Text = "Herdr offline"
+	case v.Truncated:
+		// The wire preserves full totals but no per-state breakdown. A
+		// hidden alert raises priority without adding a fictitious session.
+		count = d.SessionCount()
+		out.Text = "Herdr partial"
+		switch {
+		case core.Failed > 0:
+			out.Text += " " + cfg.SymbolFailed
+		case core.Escalated > 0:
+			out.Text += fmt.Sprintf(" %s %d+", cfg.SymbolEscalated, core.Escalated)
+		case core.NeedInput > 0 || v.Attention > 0:
+			out.Text += " " + cfg.SymbolNeedInput
+			if out.Class != "failed" && out.Class != "escalated" {
+				out.Class = "need-input"
+			}
+		}
+	case core.Total == 0:
+		out.Text = "Herdr 0"
+	default:
+		out.Text = cfg.counts(core, unknown)
+	}
+	out.SessionCount = &count
+	if localText != "" {
+		if len(d.Windows)+len(d.Alerts) > 0 {
+			out.Text += " · Local " + localText
+		} else {
+			out.Text += "  " + localText // only headroom or dispatch
+		}
+	}
+	out.Tooltip = strings.Trim(localTooltip+"\n"+escapePango(d.herdrDetails()), "\n")
+}
+
+func (d Display) herdrDetails() string {
+	v := d.Herdr
+	var rows []string
+	var freshness []string
+	if v.Stale {
+		freshness = append(freshness, "stale")
+	}
+	if v.RefreshedAt != "" {
+		freshness = append(freshness, "refreshed "+v.RefreshedAt)
+	}
+	if len(freshness) > 0 {
+		rows = append(rows, "Herdr · "+strings.Join(freshness, ", "))
 	}
 	if v.Truncated {
-		rows = append(rows, "Herdr · truncated (unknown)")
-	}
-	if len(rows) == 0 && len(d.replaced) == 0 {
+		attention := v.Attention
+		for _, m := range v.Machines {
+			attention += AdditionalAttention(m)
+		}
+		rows = append(rows, fmt.Sprintf("Herdr · truncated, %d needing attention", attention))
+	} else if !v.Stale && len(v.Machines) == 0 {
 		rows = append(rows, "Herdr · no agents")
 	}
-	text := fmt.Sprintf("Herdr %d", v.Total)
-	if attention > 0 {
-		text += fmt.Sprintf(" %s %d", cfg.SymbolNeedInput, attention)
-		d.summary.NeedInput++ // Truncation can hide the row that needs attention.
+	for _, m := range v.Machines {
+		if m.Stale {
+			rows = append(rows, "Herdr "+m.Name+staleNote(m.State)+" (unknown)")
+		} else {
+			rows = append(rows, fmt.Sprintf("Herdr %s · %d total, %d needing attention", m.Name, m.Total, m.Attention+AdditionalAttention(m)))
+		}
+		for _, a := range m.Agents {
+			if d.Shows(m, a) {
+				rows = append(rows, d.Line(m, a))
+			}
+		}
 	}
-	if degraded {
-		text += " ?"
-	}
-	out.Text = strings.TrimSpace(localText + "  " + text)
-	out.Tooltip = strings.Trim(localTooltip+"\n"+escapePango(strings.Join(rows, "\n")), "\n")
-	out.Class = highestClass(d.summary)
+	return strings.Join(rows, "\n")
 }
 
 // countedStatus is the status a row is counted under. An interrupted owned run
@@ -398,8 +477,8 @@ func countedStatus(w watch.WindowState) string {
 	return w.Status
 }
 
-// Only the display copy feeds the widget's color and local counts.
-func countStatus(s *watch.StatusSummary, status string) {
+// countStatus reports whether the display has a counter for this state.
+func countStatus(s *watch.StatusSummary, status string) bool {
 	switch status {
 	case "running":
 		s.Running++
@@ -415,5 +494,8 @@ func countStatus(s *watch.StatusSummary, status string) {
 		s.Idle++
 	case "stopped":
 		s.Stopped++
+	default:
+		return false
 	}
+	return true
 }

@@ -179,7 +179,7 @@ STUB
   chmod +x "$TMP/system-bash-stub"
   out="$(CENCI_BIN="$TMP/system-bash-stub" /bin/bash "$PLUGIN" 2>/dev/null)"
   check "plugin renders rows when run by system bash (/bin/bash)" \
-    "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+    "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 else
   echo "skip - /bin/bash not present (system-bash compatibility case)"
 fi
@@ -189,9 +189,9 @@ cat > "$TMP/need-input.json" <<'JSON'
 {"text":"▶ 1  ! 1","tooltip":"work:1 - build (running)\nwork:2 - deploy (need-input)","class":"need-input","alt":"active"}
 JSON
 out="$(run_plugin "$TMP/need-input.json" 0)"
-check "menu bar line loud on need-input" "$out" "sfimage=exclamationmark.triangle.fill sfcolor=red"
+check "menu bar uses the count without a second symbol" "$out" "▶ 1  ! 1 | color=red"
 check "need-input row is red/alert"      "$out" "work:2 - deploy | sfimage=exclamationmark.triangle.fill sfcolor=red"
-check "running row is blue/brain"         "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+check "running row is blue/play"         "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 
 # --- Case 2a: daemon down / no output -> hidden ---------------------------
 out="$(run_plugin "" 1)"
@@ -209,9 +209,44 @@ cat > "$TMP/mix.json" <<'JSON'
 {"text":"▶ 1  ✓ 1","tooltip":"work:1 - build (running)\nsolo (done)","class":"running","alt":"active"}
 JSON
 out="$(run_plugin "$TMP/mix.json" 0)"
-check "menu bar line tinted by highest class (running)" "$out" "▶ 1  ✓ 1 | sfimage=brain.head.profile.fill sfcolor=blue"
-check "running row is blue/brain"                        "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
-check "done paneless row is green/check"                "$out" "solo | sfimage=checkmark.circle.fill sfcolor=green"
+check "menu bar line tinted by highest class (running)" "$out" "▶ 1  ✓ 1 | color=blue"
+check "running row is blue/play"                        "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
+check "done paneless row is green/check"                "$out" "solo · Turn complete | sfimage=checkmark.circle.fill sfcolor=green"
+cat > "$TMP/owned.json" <<'JSON'
+{"text":"✓ 1","tooltip":"Herdr t3 - task (codex) · owned implement, turn complete (done)","class":"done","alt":"active"}
+JSON
+out="$(run_plugin "$TMP/owned.json" 0)"
+check "owned turn is labeled once" "$out" "owned implement, turn complete | sfimage=checkmark.circle.fill"
+cat > "$TMP/owned-unknown.json" <<'JSON'
+{"alt":"active","class":"stopped","text":"Herdr 0 · Local ⏸ 1","local_tooltip":"Herdr t3 - task (codex) · owned implement, interrupted (unknown)","herdr":{"stale":false,"total":0,"attention":0,"machines":[]}}
+JSON
+out="$(run_plugin "$TMP/owned-unknown.json" 0)"
+check "interrupted local run keeps its unknown status" "$out" "owned implement, interrupted (unknown) |"
+cat > "$TMP/owned-fleet.json" <<'JSON'
+{"alt":"active","class":"running","text":"▶ 1  ✓ 1","owned_runs":[
+  {"owned":"herdr","terminal":"t3","status":"done","owned_status":"turn complete"}
+],"herdr":{"stale":false,"total":2,"attention":0,"machines":[
+  {"name":"local","local":true,"state":"connected","stale":false,"total":1,"attention":0,"agents":[
+    {"terminal":"t3","status":"working","stale":false},
+    {"terminal":"t3","status":"working","helper":true,"stale":false}
+  ]},
+  {"name":"box","local":false,"state":"connected","stale":false,"total":1,"attention":0,"agents":[
+    {"terminal":"box/t3","status":"working","stale":false}
+  ]}
+]}}
+JSON
+out="$(run_plugin "$TMP/owned-fleet.json" 0)"
+check "owned status explains turn even if Core differs" "$out" "--Owned turn complete · Core Working · t3"
+check_count "owned status applies only to the local root" "$out" "--Owned" 1
+sed 's/"status":"done","owned_status":"turn complete"/"status":"unknown","owned_status":"interrupted"/' "$TMP/owned-fleet.json" > "$TMP/interrupted.json"
+out="$(run_plugin "$TMP/interrupted.json" 0)"
+check "paired interrupted run keeps its unknown status" "$out" "--Owned interrupted (unknown) · Core Working · t3"
+sed '/"owned":"herdr"/i\
+  {"owned":"herdr","terminal":"t3","status":"unknown","owned_status":"unknown"},
+' "$TMP/owned-fleet.json" > "$TMP/ambiguous-owned.json"
+out="$(run_plugin "$TMP/ambiguous-owned.json" 0)"
+check "ambiguous owned address keeps the original row" "$out" "--Working · t3"
+check_not "no guessed ownership" "$out" "--Owned"
 
 # --- Case 4: budget headroom present, multiple agents, mixed thresholds ---
 #
@@ -229,7 +264,7 @@ check "critical-band headroom row (<10%) is red"    "$out" "gpt 5% | sfcolor=red
 check_order "headroom rows sorted by agent name (claude before codex)" "$out" "claude 73% | sfcolor=green" "codex 15% | sfcolor=orange"
 check_order "headroom rows sorted by agent name (codex before gpt)"    "$out" "codex 15% | sfcolor=orange" "gpt 5% | sfcolor=red"
 check "session status row still colored by its own status, unaffected by headroom" \
-  "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+  "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 # The title intentionally includes these counts. Check the dropdown only.
 check_not "headroom summary tooltip line not rendered as a garbled session row" \
   "$(printf '%s\n' "$out" | sed '1d')" "claude 73%  codex 15%  gpt 5% |"
@@ -244,7 +279,7 @@ cat > "$TMP/no-headroom.json" <<'JSON'
 {"text":"▶ 1","tooltip":"work:1 - build (running)","class":"running","alt":"active"}
 JSON
 out="$(run_plugin "$TMP/no-headroom.json" 0)"
-check "session row still renders normally when headroom is absent" "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+check "session row still renders normally when headroom is absent" "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 check_not "no headroom percentage text when field is absent" "$out" "%"
 
 # --- Case 6: non-matching, non-headroom tooltip line -> 'none' fallback ---
@@ -261,7 +296,7 @@ out="$(run_plugin "$TMP/garbled-line.json" 0)"
 check "non-matching, non-headroom line still renders via 'none' fallback (not silently dropped)" \
   "$out" "garbled line with no status suffix |"
 check "session row still renders normally alongside the garbled line" \
-  "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+  "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 
 # --- Case 7: dispatch enabled, no runs yet, zero sessions ------------------
 #
@@ -293,7 +328,7 @@ out="$(run_plugin "$TMP/dispatch-success.json" 0)"
 check_count "dispatch success summary row rendered exactly once (no JS/Go drift duplicate)" "$out" "dispatch: on (5m) — last run" 1
 check "dispatch success dropdown row shows the counts" "$out" "2 dispatched / 3 skipped"
 check "session row still renders normally alongside the dispatch row" \
-  "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+  "$out" "work:1 - build | sfimage=play.fill sfcolor=blue"
 
 # --- Case 9: dispatch enabled, last run failed -----------------------------
 cat > "$TMP/dispatch-error.json" <<'JSON'
@@ -332,7 +367,7 @@ check_not "empty interval never renders empty parens" "$out" "dispatch: on ()"
 # its terminal one attention count without increasing the agent total.
 cat > "$TMP/fleet.json" <<'JSON'
 {
-  "alt":"active","class":"running","text":"combined text","tooltip":"combined tooltip",
+  "alt":"active","class":"failed","text":"✗ 1  ! 1  ✓ 1  ○ 1 · Local ▶ 1  claude 73%","tooltip":"combined tooltip",
   "local_text":"▶ 1","local_tooltip":"work:1 - local-task (running)\nclaude 73%",
   "headroom":{"claude":0.73},
   "herdr":{"refreshed_at":"2026-12-14T08:11:12Z","stale":false,"total":4,"attention":2,"machines":[
@@ -349,13 +384,13 @@ cat > "$TMP/fleet.json" <<'JSON'
 }
 JSON
 out="$(run_plugin "$TMP/fleet.json" 0)"
-check "attention count takes priority, preserving local counts" "$out" "H 2/4 · ▶ 1 | sfimage=exclamationmark.triangle.fill sfcolor=red"
+check "shared counts, order, local activity and headroom" "$out" "✗ 1  ! 1  ✓ 1  ○ 1 · Local ▶ 1  claude 73% | color=red"
 check "Herdr last refresh" "$out" "Updated 2026-12-14 08:11:12 UTC"
 check_order "machines needing attention come first" "$out" "box · 2/3 need attention" "This Mac · 0/1 need attention"
 check_order "failed before working" "$out" "--Failed · box/t5" "--Working · box/t3 · codex · 開発"
 check_order "blocked helpers before idle" "$out" "--Blocked · box/t3 · codex (helper)" "--Idle · box/t4"
-check_order "local header before its row" "$out" "This Mac" "--Done · t3 · claude · 42-refine"
-check_order "local Watch details separate" "$out" "Local Watch" "work:1 - local-task | sfimage=brain.head.profile.fill sfcolor=blue"
+check_order "local header before its row" "$out" "This Mac" "--Turn complete · t3 · claude · 42-refine"
+check_order "local Watch details separate" "$out" "Local Watch" "work:1 - local-task | sfimage=play.fill sfcolor=blue"
 check_count "local budget once" "$out" "claude 73% | sfcolor=green" 1
 check_not "no repeated aggregate text or tooltip" "$out" "combined"
 check_not "locator only without Desktop executable" "$out" "bash="
@@ -404,16 +439,18 @@ cat > "$TMP/remote.json" <<'JSON'
   ]},
   {"name":"cloud","state":"needs_login","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
   {"name":"lab","state":"connecting","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
+  {"name":"desk","state":"unknown","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
   {"name":"server","state":"needs_update","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
   {"name":"east","state":"connected","local":false,"total":1,"attention":0,"stale":false,"agents":[{"terminal":"east/t5","agent":"codex","status":"unknown","stale":false}]}
 ]}}
 JSON
 out="$(run_plugin "$TMP/remote.json" 0)"
-check "degraded menu counts fresh terminals only" "$out" "H 0/1 ?"
+check "no exact counts invented for a partial legacy payload" "$out" "Herdr partial |"
 check "remote offline" "$out" "box · Offline"
 check_not "a stale machine's zero live count cannot describe retained records" "$out" "last seen"
 check "machine login" "$out" "cloud · Login required"
 check "machine reconnect" "$out" "lab · Connecting"
+check "unknown machine state without rows" "$out" "desk · Unknown"
 check "machine update" "$out" "server · Update required"
 check "partial results explicit" "$out" "Partial list"
 check_count "offline retains both stale root and helper" "$out" "--Unknown (stale) · box/t3" 2
@@ -425,7 +462,7 @@ run_plugin "$TMP/remote.json" 0 focus 22222222222222222222222222222222 >/dev/nul
 sed 's/"stale":false,"total":[0-9],"attention":[0-9]/"stale":true,"total":0,"attention":0/g' "$TMP/fleet.json" > "$TMP/offline.json"
 out="$(run_plugin "$TMP/offline.json" 0)"
 check "Core outage overrides a cached connected state" "$out" "Herdr · Core offline"
-check "no misleading zero denominator during Core outage" "$out" "H ? · ▶ 1"
+check "no misleading zero denominator during Core outage" "$out" "Herdr offline · Local ▶ 1"
 check "cached done status is stale when Core goes offline" "$out" "--Unknown (stale) · t3"
 check_not "no focus while Core is offline" "$out" "bash="
 run_plugin "$TMP/offline.json" 0 focus 22222222222222222222222222222222 >/dev/null
@@ -442,12 +479,12 @@ cat > "$TMP/broken-fleet.json" <<'JSON'
 {"alt":"active","text":"mixed","tooltip":"private/path","local_text":"▶ 1","local_tooltip":"task (running)","herdr":{"machines":null}}
 JSON
 out="$(run_plugin "$TMP/broken-fleet.json" 0)"
-check "malformed fleet is visible, keeping local data" "$out" "H ? · ▶ 1"
+check "malformed fleet is visible, keeping local data" "$out" "Herdr offline · Local ▶ 1"
 check_not "no raw fallback on malformed fleet" "$out" "private/path"
 
 # --- Case 15: untrusted display data and large snapshots ------------------
 cat > "$TMP/hostile.json" <<'JSON'
-{"alt":"active","text":"injected","tooltip":"/private/path","local_text":"A | bash=bad\nX","local_tooltip":"local | href=bad (running)",
+{"alt":"active","text":"--A | bash=bad\nX","tooltip":"/private/path","local_text":"A | bash=bad\nX","local_tooltip":"local | href=bad (running)",
  "herdr":{"total":1,"attention":0,"stale":false,"refreshed_at":"not a date | shell=bad","machines":[
    {"name":"bad|\n---\r\u001b\u009b\u2028\u2029\u202e","local":false,"state":"connected","stale":false,"total":1,"attention":0,"agents":[
      {"id":"22222222222222222222222222222222","terminal":"box/t3","agent":"codex | bash=bad","name":"/private/path","status":"done\n---\n|shell=bad","stale":false},
@@ -457,6 +494,7 @@ cat > "$TMP/hostile.json" <<'JSON'
  ]}}
 JSON
 out="$(run_plugin "$TMP/hostile.json" 0)"
+check "safe text in shared headline" "$out" "—A ¦ bash=bad X |"
 check "hostile status degrades visibly" "$out" "--Unknown"
 check_not "invalid address or identity has no action" "$out" "bash=\"$PLUGIN\""
 check_empty "no injected SwiftBar actions, control characters, secrets or output" \
@@ -489,7 +527,7 @@ check_not "extreme labels are bounded" "$out" "000000000000000000000000000000000
 
 # --- Case 16: local hook enrichment without duplicate terminal counts -----
 cat > "$TMP/enriched.json" <<'JSON'
-{"alt":"active","herdr":{"total":3,"attention":1,"stale":false,"refreshed_at":"2026-12-14T08:11:12Z","machines":[
+{"alt":"active","class":"escalated","text":"RUN 1  ASK 2 · Local ? 1","local_text":"? 1","local_tooltip":"Alert · Ticket #42 (escalated)","herdr":{"total":3,"attention":1,"stale":false,"refreshed_at":"2026-12-14T08:11:12Z","machines":[
   {"name":"local","local":true,"state":"connected","stale":false,"total":3,"attention":1,"agents":[
     {"terminal":"t3","agent":"claude","status":"unknown","local_status":"need-input","stale":false},
     {"terminal":"t4","agent":"codex","status":"idle","local_status":"running","stale":false},
@@ -499,7 +537,8 @@ cat > "$TMP/enriched.json" <<'JSON'
 ]}}
 JSON
 out="$(run_plugin "$TMP/enriched.json" 0)"
-check "local attention counts each terminal once" "$out" "H 2/3 | sfimage=exclamationmark.triangle.fill"
+check "custom symbols and planner priority survive live input" "$out" "RUN 1  ASK 2 · Local ? 1 | color=yellow"
+check "planner source remains visible" "$out" "Alert · Ticket #42 | sfimage=questionmark.circle.fill sfcolor=yellow"
 check "local machine count includes local signal" "$out" "This Mac · 2/3 need attention"
 check "stronger local signal distinguished from Core's view" "$out" "--Unknown · Local input needed · t3"
 check "local running message keeps Core status" "$out" "--Idle · Locally running · t4"
@@ -517,11 +556,11 @@ cat > "$TMP/local-status.json" <<'JSON'
 ]}}
 JSON
 out="$(run_plugin "$TMP/local-status.json" 0)"
-check "local completion supplements idle Core" "$out" "--Idle · Locally done · t1 · codex | sfimage=checkmark.circle.fill sfcolor=green"
+check "local completion supplements idle Core" "$out" "--Idle · Local turn complete · t1 · codex | sfimage=checkmark.circle.fill sfcolor=green"
 check "local stop supplements unknown Core" "$out" "--Unknown · Locally stopped · t2 · claude | sfimage=pause.circle.fill sfcolor=orange"
 check "blocked status retains priority over local completion" "$out" "--Blocked · t3 · claude | sfimage=exclamationmark.triangle.fill sfcolor=red"
-check "failed status retains priority over local stop" "$out" "--Failed · t4 · codex | sfimage=exclamationmark.triangle.fill sfcolor=red"
-check_count "local completion never overrides working" "$out" "Locally done" 1
+check "failed status retains priority over local stop" "$out" "--Failed · t4 · codex | sfimage=xmark.circle.fill sfcolor=red"
+check_count "local completion never overrides working" "$out" "Local turn complete" 1
 check_count "local stop never overrides done or enriches a helper" "$out" "Locally stopped" 1
 
 # An older, partial widget response may omit the helper responsible for
@@ -534,13 +573,67 @@ cat > "$TMP/partial-helper.json" <<'JSON'
 ]}}
 JSON
 out="$(run_plugin "$TMP/partial-helper.json" 0)"
-check "partial helper alert and hook count once" "$out" "H 1/1 ?"
+check "visible alert in a partial legacy snapshot" "$out" "Herdr partial ! |"
 check "partial machine attention stays within total" "$out" "This Mac · 1/1 need attention"
 check "local alert remains visible" "$out" "--Working · Local input needed · t3"
 sed 's/"working","local_status":"need-input"/"failed"/' "$TMP/partial-helper.json" > "$TMP/folded-helper.json"
 out="$(run_plugin "$TMP/folded-helper.json" 0)"
 check "retained root shows the omitted helper alert" "$out" "--Failed · t3 · claude"
-check "retained alert and full counts agree" "$out" "H 1/1 ?"
+check "retained alert and full counts agree" "$out" "Herdr partial ! |"
+
+cat > "$TMP/paired.json" <<'JSON'
+{"alt":"active","class":"escalated","text":"? 1","herdr":{"total":1,"attention":0,"stale":false,"machines":[
+  {"name":"local","local":true,"state":"connected","stale":false,"total":1,"attention":0,"agents":[
+    {"terminal":"t3","agent":"claude","status":"working","local_status":"escalated","stale":false}
+  ]},
+  {"name":"box","state":"connected","local":false,"total":0,"attention":0,"stale":true,"agents":[]}
+]}}
+JSON
+out="$(run_plugin "$TMP/paired.json" 0)"
+check "paired planner request visible" "$out" "--Working · Planner question · t3"
+check "paired request counts once in local group" "$out" "This Mac · 1/1 need attention"
+check "stale peer with no rows" "$out" "box · Stale"
+check_not "no Local Watch header for a paired request" "$out" "Local Watch"
+cat > "$TMP/legacy.json" <<'JSON'
+{"alt":"active","class":"escalated","text":"ASK 1  Herdr 2 INPUT 1","local_text":"ASK 1","local_tooltip":"Alert · Ticket #42 (escalated)","herdr":{"stale":false,"total":2,"attention":1,"machines":[]}}
+JSON
+out="$(run_plugin "$TMP/legacy.json" 0)"
+check "legacy aggregate with custom symbols preserved" "$out" "ASK 1  Herdr 2 INPUT 1 | color=yellow"
+cat > "$TMP/custom-local.json" <<'JSON'
+{"alt":"active","text":"ASK 1","class":"escalated","tooltip":"Alert · Ticket #42 (escalated)"}
+JSON
+out="$(run_plugin "$TMP/custom-local.json" 0)"
+check "local-only custom symbol preserved" "$out" "ASK 1 | color=yellow"
+
+# Replay the same Go widget outputs as the Linux widgets through the real
+# shell entry point. Use only system tools on macOS and the Node shim elsewhere.
+widgets="$DIR/../../internal/frontend/status/testdata/herdr-widgets.json"
+for example in mixed peers local blocked offline empty alerts partial; do
+  if [ -x /usr/bin/osascript ]; then
+    /usr/bin/plutil -extract "$example" json -o - "$widgets" > "$TMP/shared.json" || exit 1
+  else
+    node -e 'console.log(JSON.stringify(require(process.argv[1])[process.argv[2]]))' \
+      "$widgets" "$example" > "$TMP/shared.json" || exit 1
+  fi
+  out="$(run_plugin "$TMP/shared.json" 0)" || exit 1
+  case "$example" in
+    mixed|peers) want='▶ 4  ✓ 1 | color=blue'; detail='--Turn complete' ;;
+    local)   want='▶ 4  ✓ 1 · Local ! 1 | color=red'; detail='approval (claude) | sfimage=exclamationmark.triangle.fill' ;;
+    blocked) want='▶ 3  ! 1  ✓ 1 | color=red'; detail='--Blocked' ;;
+    offline) want='Herdr offline |'; detail='Core offline' ;;
+    empty)   want='Herdr 0 |'; detail='No Herdr agents' ;;
+    alerts)  want='✗ 1 · Local ? 1 | color=red'; detail='--Failed' ;;
+    partial) want='Herdr partial ! | color=red'; detail='Partial list · 1 need attention' ;;
+  esac
+  headline="${out%%$'\n'*}"
+  check "$example shared headline" "$headline" "$want"
+  check_not "$example needs no duplicate icon" "$headline" "sfimage="
+  check "$example details" "$out" "$detail"
+  if [ "$example" = peers ]; then
+    check "first disconnected peer" "$out" "lab · Offline"
+    check "second disconnected peer" "$out" "desk · Offline"
+  fi
+done
 
 # --- Case 17: GUI PATH, install, upgrade, ownership and uninstall -----------
 cp "$TMP/stub" "$HOME/.local/bin/cenci" || exit 1

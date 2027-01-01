@@ -2,8 +2,7 @@
 #
 # Dependency-free drift test for the GNOME Shell extension.
 #
-# The extension can't be exercised headlessly (it needs a running GNOME Shell),
-# so this asserts the one thing that silently rots: every `class` the Go
+# In addition to headless fixture replay when Node is available, every `class` the Go
 # formatter can emit must be handled by extension.js. If someone adds a status
 # to internal/frontend/status/status.go, this fails until the widget maps it.
 
@@ -73,6 +72,12 @@ for c in $headroom_classes; do
         fail=1
     fi
 done
+
+if command -v node >/dev/null 2>&1; then
+    node "$DIR/../../internal/frontend/status/testdata/linux-bars.mjs" || fail=1
+else
+    echo "SKIP - Node unavailable for Linux desktop fixture replay"
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then

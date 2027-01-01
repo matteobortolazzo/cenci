@@ -26,6 +26,7 @@ Item {
   readonly property string cssClass: pluginApi?.mainInstance?.cssClass || "none"
   readonly property string text: pluginApi?.mainInstance?.text || ""
   readonly property bool isVisible: pluginApi?.mainInstance?.hasOutput || false
+  readonly property bool hasHerdr: pluginApi?.mainInstance?.hasHerdr || false
   readonly property var headroom: pluginApi?.mainInstance?.headroom || ({})
   readonly property var sortedHeadroomKeys: Object.keys(headroom).sort()
 
@@ -109,6 +110,7 @@ Item {
         columnSpacing: Style.marginS
 
         NIcon {
+          visible: !root.hasHerdr
           Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
           icon: root.iconForClass(root.cssClass)
           color: root.hovered ? Color.mOnHover : root.colorForClass(root.cssClass)
@@ -121,7 +123,7 @@ Item {
           NText {
             Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
             text: root.text
-            color: root.hovered ? Color.mOnHover : Color.mOnSurface
+            color: root.hovered ? Color.mOnHover : root.hasHerdr ? root.colorForClass(root.cssClass) : Color.mOnSurface
             pointSize: root.barFontSize
           }
 

@@ -77,12 +77,13 @@ takes effect immediately — no Shell reload needed.
 ## Behavior
 
 - Polls every `poll-interval-ms` (default 2000 ms).
-- Hides the indicator when cenci reports `alt: "none"` (no sessions and the
-  fleet dispatch loop is disabled/absent), or the daemon is down (non-zero exit).
-- Panel shows a status icon + the count string (`▶ 2  ! 1`). The icon color
-  reflects the highest-priority status:
-  `failed`/`need-input` (red) > `escalated` (yellow) > `running` (blue) >
+- Hides the indicator when cenci reports `alt: "none"` or the daemon is down.
+- The panel colors the Herdr counts or local status icon by priority.
+  `failed` (red) > `escalated` (yellow) > `need-input` (red) > `running` (blue) >
   `done` (green) > `stopped` (orange) > `idle` (grey).
+- `▶ 4  ✓ 1 · Local ! 1` means four working, one completed turn and a separate
+  local input request. Offline peers appear in the menu. `? 1` means one
+  planner question. See the [bar legend](../../README.md#herdr-in-widget-json).
 - Click the indicator to open a menu listing each session
   (`session:index - name`), with a per-session status icon colored independently.
 - When the daemon's fleet dispatch loop is enabled, a compact `⟳` glyph appears
@@ -110,5 +111,6 @@ takes effect immediately — no Shell reload needed.
 
 ## Test
 
-`./test.sh` — a drift check that fails if `cenci widget-json` gains a status
-class that `extension.js` doesn't map. It does not launch GNOME Shell.
+`./test.sh` checks the status classes against the Go formatter. With Node.js
+installed, it also replays the shared Waybar snapshots through the GNOME
+indicator and the Noctalia, DMS and Plasma bindings without launching a desktop.
