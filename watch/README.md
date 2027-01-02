@@ -1584,18 +1584,17 @@ spawn into a grouped session (non-zero exit, no window created). Pass an ungroup
 The built-in defaults for the client and the sandbox launch come from `internal/setupdefaults`; [`docs/configuration-defaults.md`](../docs/configuration-defaults.md) lists each control with its owner and default. `dispatch.repos[].session` is never back-filled by them.
 
 Every Codex workflow launches in Default mode, on both the host and in the
-sandbox: `cenci run <workflow> <target> --agent codex` sends the bare prompt
-`$cenci:<workflow> <target>` and never stages Plan mode. The planning workflows
-(`configure`, `refine`, `implement`, `address-review`, `refactor`, `maintain`)
-check the active collaboration mode themselves and, outside Plan mode, make no
-changes and ask you to type `/plan` and resend. Refine follows the same
-plan, persist and apply handoff as the others, and
-`refinement.confirmBeforeApply: true` still requests final review before it
-writes. Explicit Codex Plan mode remains read-only. An unattended Codex launch
-of a planning workflow therefore stops at that message instead of planning.
-The exception is babysit's `babysit-review` (the `address-review` skill's finite
-receipt branch, run through `codex exec` with `CENCI_ATTENDED=0` and a
-`--receipt-nonce` argument), which needs no Plan-mode turn.
+sandbox. `cenci run <workflow> <target> --agent codex` sends the bare prompt
+`$cenci:<workflow> <target>` and never stages Plan mode. Standalone ticket
+implementation and refinement run directly in verified Default mode.
+Implementation follows the repository planning policy, attended override
+and pipeline authorization. Refinement still honors
+`refinement.confirmBeforeApply: true`. Explicit Plan mode remains read-only
+and retains the persist and apply handoff. Other planning workflows
+can still ask you to type `/plan` and resend.
+Babysit's `babysit-review` (the `address-review` skill's finite receipt
+branch, run through `codex exec` with `CENCI_ATTENDED=0` and a
+`--receipt-nonce` argument) needs no Plan-mode turn.
 
 Built-in Go templates cover the Claude and Codex workflows below with zero config. An
 optional `config.json` (respecting `$XDG_CONFIG_HOME`, or `--config`) overrides the

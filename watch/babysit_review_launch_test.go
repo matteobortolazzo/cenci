@@ -255,7 +255,7 @@ func TestBabysitReviewMatrix_WorkerExits(t *testing.T) {
 
 				w.requireWindows(t, reviewWindow)
 				shellCommand := w.lastWindowCommand(t)
-				assertWindowCommandPinsUnattended(t, shellCommand)
+				assertWindowCommandPinsUnattended(t, shellCommand, cell.sandbox)
 				assertReviewWindowOptions(t, w)
 				launched := reviewState(t, w)
 				if !slices.Equal(launched.Pending, []string{"discussion:11"}) || !slices.Equal(launched.Launched, []string{"discussion:11"}) {
