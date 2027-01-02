@@ -96,8 +96,14 @@ add_skipped() { SKIPPED+=("skipped: $1 ($2)"); }
 kept_has() {
   # Consume all input, even on a hit, so pipefail cannot mistake SIGPIPE
   # for a failed scan.
-  printf '%s\n' "${KEPT[@]}" | grep -xF -e "$1" >/dev/null 2>&1 && return 0
-  [ "$?" -eq 1 ] || die "failed to scan the Markdown list"
+  # A failed reader can close the pipe early. Keep the producer status,
+  # but report only the classified failure, even with SIGPIPE ignored.
+  local statuses
+  printf '%s\n' "${KEPT[@]}" 2>/dev/null | grep -xF -e "$1" >/dev/null 2>&1
+  statuses=("${PIPESTATUS[@]}")
+  [ "${statuses[0]}" -eq 0 ] || die "failed to scan the Markdown list"
+  [ "${statuses[1]}" -eq 0 ] && return 0
+  [ "${statuses[1]}" -eq 1 ] || die "failed to scan the Markdown list"
   return 1
 }
 
@@ -221,7 +227,7 @@ enumerate() {
 
 print_sorted() {
   [ "$#" -gt 0 ] || return 0
-  printf '%s\n' "$@" | sort -u 2>/dev/null || die "failed to sort results"
+  printf '%s\n' "$@" 2>/dev/null | sort -u 2>/dev/null || die "failed to sort results"
 }
 
 # lesson_dir_of <repo-relative path> -- prints the docs/lessons/ or

@@ -451,6 +451,21 @@ exec \"${REAL_MKTEMP}\" \"\$@\""
 RUN_SHIM="${SHIM_FIND}" expect_usage_error "find failure in discover" discover "$N"
 RUN_SHIM="${SHIM_FIND}" expect_usage_error "find failure in mentions" mentions "$N" "${SENTINEL}"
 RUN_SHIM="${SHIM_GREP_ALWAYS}" expect_usage_error "grep failure after agents/index/owner lines in discover" discover "$N"
+# Exercise early reader exit with more input than a pipe can buffer, even
+# on shells inheriting ignored SIGPIPE from a launcher.
+SHIM_PIPE="${T}/shim-pipe"
+make_shim "${SHIM_PIPE}" find 'printf "./CLAUDE.md\000"
+i=0
+while [ "$i" -lt 256 ]; do
+  printf "./%02048d.md\000" "$i"
+  i=$((i + 1))
+done'
+make_shim "${SHIM_PIPE}" grep 'exit 2'
+(
+  trap '' PIPE
+  RUN_SHIM="${SHIM_PIPE}" expect_usage_error "early grep exit" discover "$N"
+  [[ "$RC" == 2 && -z "$OUT" && "$ERR_LINES" == 1 && "$ERR" == "doc-conventions.sh: failed to scan the Markdown list" ]]
+) || fail "early grep exit leaked another diagnostic"
 rm -f "${GREP_MARK}" || fail "could not reset the grep shim marker"
 RUN_SHIM="${SHIM_GREP_ONCE}" expect_usage_error "grep failure after a first match in mentions" mentions "$N" "${SENTINEL}"
 RUN_SHIM="${SHIM_SORT_LDIRS}" expect_usage_error "sort failure after agents/index/owner lines in discover" discover "$N"
