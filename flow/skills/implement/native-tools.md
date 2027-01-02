@@ -57,16 +57,26 @@ scratch cleanup on every branch.
 
 ## Bodies and artifacts
 
-Prefer stdin for decisions, escalations, parent feedback, plan comments,
-stop notices, body edits and PR creation. Use `--body-file -` or REST
-`-F body=@-` as appropriate with the exact body, including every banner
-and marker. Use native stdin when supported. With a shell-only interface
-use a quoted heredoc with a unique delimiter absent from the data, only
-where allowed and preserving the exact required final newline. Never
-interpolate issue text into shell syntax. Preserve title handling, readback,
-retry limits, IDs, anchors, secrecy, idempotency and label ordering.
-Keep a file when recovery needs its path or exact stdin is unavailable.
-Follow that step's failure path on staging failure.
+For decisions, escalations, parent feedback, plan comments, stop notices,
+body edits and PR creation, use `--body-file -` or REST `-F body=@-` only
+when the client supplies the exact bytes on a separate stdin channel and
+recovery does not need a file. Never embed bodies in shell commands or
+heredocs. A Markdown banner starting with `>` can trigger the redirect guard.
+
+With a shell-only interface, use the private directory below and native
+`apply_patch` on a verified absolute path. Check the exact file contents
+including banners, markers and final newline before sending. For example,
+the Decision Comment post uses this command with the actual directory:
+
+```bash
+gh api repos/<owner>/<repo>/issues/<id>/comments -F body=@"<run-dir>/decision.md" --jq .id
+```
+
+Use distinct files for different bodies. Keep the shared endpoint, title
+handling, readback, retry limits, IDs, anchors, secrecy, idempotency and
+label ordering. Apply each step's own failure path on staging or posting
+failure. A failed decision notice remains non-blocking and must be reported.
+An escalation still requires its verified anchor. Never retry a guard denial.
 
 For required files run `bash "${PLUGIN_ROOT}/skills/implement/scripts/run-artifact-dir.sh"`
 and verify exit zero and the private absolute directory as in shell rules

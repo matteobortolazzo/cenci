@@ -3,7 +3,7 @@
 set -eu
 python3 -I - "$0" <<'PY'
 from pathlib import Path
-import os, re, shutil, subprocess, sys, tempfile
+import json, os, re, shlex, shutil, subprocess, sys, tempfile
 
 flow = Path(sys.argv[1]).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
@@ -57,6 +57,28 @@ with tempfile.TemporaryDirectory() as tmp:
         return output
 
     assert b'agents: AGENTS.md' in run('doc-conventions.sh', 'discover', main)
+
+    # A decision banner starts with a Markdown blockquote. Passing it in
+    # shell source looks like a relative redirect to the live write guard.
+    def guard(command):
+        payload = dict(tool_name='Bash', cwd=str(main), tool_input=dict(command=command))
+        return subprocess.run(['sh', flow/'hooks/scripts/guard-main-worktree.sh'],
+                              cwd=main, env=env, input=json.dumps(payload),
+                              text=True, capture_output=True)
+
+    body = '> cenci decision\n\n1. Keep the existing API.\n'
+    prefix = 'gh api repos/owner/repo/issues/42/comments -F '
+    unsafe = guard(prefix + "body=@- --jq .id <<'END'\n" + body + "END")
+    assert unsafe.returncode == 2 and 'unverifiable/cwd' in unsafe.stderr, unsafe
+    directory = Path(invoke('implement/native-tools.md', 'run-artifact-dir.sh').decode().strip())
+    assert directory.is_absolute() and directory.is_dir() and directory.parent == root/'cenci'
+    file = directory/'decision.md'
+    file.write_text(body)
+    procedure = (flow/'skills/implement/native-tools.md').read_text()
+    example = next(line for line in procedure.splitlines() if line.startswith('gh api repos/'))
+    command = example.replace('<owner>/<repo>', 'owner/repo').replace('<id>', '42').replace('<run-dir>', str(directory))
+    assert shlex.split(command) == shlex.split(prefix) + ['body=@' + str(file), '--jq', '.id']
+    assert guard(command).returncode == 0
     run('bootstrap-worktree.sh')
     run('run-gate.sh')
     (work / 'guide.md').write_text('Use --new-option.\n')
