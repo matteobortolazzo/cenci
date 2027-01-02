@@ -332,7 +332,7 @@ var (
 	}
 	hostTopKeys = []string{
 		"dispatch", "automerge", "sandboxEnv", "defaultAgent", "agents", "sandbox", "planning", "remoteControl",
-		"gateCommand", "refinement",
+		"gateCommand", "refinement", "workflowAgents",
 	}
 	hostDispatchKeys = []string{
 		"model", "concurrencyCap", "loopEnabled", "planRefined", "agentLimits", "agentBudgetFloors", "defaultAgent",
@@ -907,6 +907,19 @@ func (r *resolver) resolve() Resolution {
 	r.checkRepoScope(repo)
 	r.checkHostScope(host)
 	e := r.enroll(host, hostOK)
+	if raw, ok := host["workflowAgents"]; ok {
+		var agents WorkflowAgents
+		if err := json.Unmarshal(raw, &agents); err != nil {
+			r.add(DiagMalformed, "workflowAgents", ScopeHost)
+		} else {
+			if e.plan == "" {
+				e.plan = agents["plan"]
+			}
+			if e.implement == "" {
+				e.implement = agents["implement"]
+			}
+		}
+	}
 
 	out := Resolution{
 		Enrolled:     e.count > 0,

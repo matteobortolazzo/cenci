@@ -270,7 +270,10 @@ func enrollments(path string) ([]enrollment, error) {
 	if err != nil {
 		return nil, err
 	}
-	var fleet struct{ Dispatch *json.RawMessage }
+	var fleet struct {
+		Dispatch       *json.RawMessage
+		WorkflowAgents setupdefaults.WorkflowAgents
+	}
 	if err := json.Unmarshal(data, &fleet); err != nil {
 		return nil, errors.New("the config file is not valid JSON for a fleet config object")
 	}
@@ -287,6 +290,9 @@ func enrollments(path string) ([]enrollment, error) {
 	var repos []enrollment
 	if err := json.Unmarshal(dispatch.Repos, &repos); err != nil {
 		return nil, errors.New("dispatch.repos is not an array of repository objects")
+	}
+	for i := range repos {
+		fleet.WorkflowAgents.ApplyStages(&repos[i].PlanAgent, &repos[i].ImplementAgent)
 	}
 	return slices.DeleteFunc(repos, func(r enrollment) bool { return strings.TrimSpace(r.Repo) == "" }), nil
 }

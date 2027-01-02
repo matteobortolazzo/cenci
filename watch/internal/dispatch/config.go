@@ -337,8 +337,9 @@ func LoadConfig(path string) (Config, error) {
 		return cfg, fmt.Errorf("reading config %s: %w", path, err)
 	}
 	var f struct {
-		Dispatch *dispatchFile    `json:"dispatch"`
-		Planning *json.RawMessage `json:"planning"`
+		Dispatch       *dispatchFile                `json:"dispatch"`
+		WorkflowAgents setupdefaults.WorkflowAgents `json:"workflowAgents"`
+		Planning       *json.RawMessage             `json:"planning"`
 	}
 	if err := json.Unmarshal(data, &f); err != nil {
 		return cfg, fmt.Errorf("parsing config %s: %w", path, err)
@@ -380,6 +381,7 @@ func LoadConfig(path string) (Config, error) {
 		// skipped by the caller, never run with a widened (unrestricted) repo.
 		for i := range f.Dispatch.Repos {
 			rc := &f.Dispatch.Repos[i]
+			f.WorkflowAgents.ApplyStages(&rc.PlanAgent, &rc.ImplementAgent)
 			filter, err := parseRepoFilter(rc.Filters)
 			if err != nil {
 				return cfg, fmt.Errorf("config %s: dispatch.repos[%d] (%s).filters%w", path, i, rc.Repo, err)

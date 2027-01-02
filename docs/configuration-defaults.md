@@ -315,6 +315,7 @@ field text.
 | `sandboxAzure.deniedRepositories` | `watch/internal/sandbox/launcher/azure.go` | none, so no repository is denied | advanced | None: hand-edited, never derived. The same list shape, and it wins over a grant: a listed repository is `denied`, and `cenci open` prints no note for it |
 | `sandbox` (host boolean) | `watch/internal/run/template.go` | unset, launches run in the sandbox | advanced | Duplicate of the run flag, see [Duplicate removals](#duplicate-removals) |
 | `defaultAgent` (host run config) | `watch/internal/run/template.go` | `claude` | advanced | One default source through #1809 |
+| `workflowAgents.{refine,plan,implement,babysit}` | `watch/internal/setupdefaults/workflow_agents.go` | absent, inherit existing selection | advanced | `cenci autonomy agents` sets host defaults. Explicit run flags and repository stage overrides take priority. Pass `inherit` to remove a key. |
 | `remoteControl.refine` | `watch/internal/run/template.go` | `false` | advanced | Duplicate of the run flag, assigned to #1677 |
 | `remoteControl.implement` | `watch/internal/run/template.go` | `false` | advanced | Duplicate of the run flag, assigned to #1677 |
 | `agents.<name>.command` | `watch/internal/run/template.go` | built-in per agent | advanced | None |
