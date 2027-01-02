@@ -362,6 +362,12 @@ Guard canary preflight (ticket and ticketless apply alike; ticketless mode skips
 **Pipeline lifecycle (ticket mode).**
 In ticket mode apply records this `cenci pipeline` lifecycle, in this order, each call at the step that names it below:
 1. `cenci pipeline prepare <id>`
+   After successful prepare, require SKILL.md **Ticket Ownership**, including
+   the draft reservation or normal publication check. Use the digest-verified
+   **Draft handoff** limit even when apply has no live flag. Then run
+   `cenci pipeline label <id> --transition working` to verify exclusive
+   ownership and claim only if unassigned. Stop on failure before plan
+   registration, approval or worktree mutation. Direct runs already did this.
 2. `cenci pipeline plan <id>` (a new-plan apply runs `cenci pipeline plan <id> --authorization held --hold-reason interactive`; a saved-plan apply passes no `--authorization` flag, so the recorded authorization is left unchanged)
 3. `cenci pipeline plan <id> --approve` (takes no `--authorization` kind: an attended apply releases a `held` plan and records `human`, an unattended one refuses a `held`, changed or unrecorded plan and the user is told to run `cenci dispatch approve <id>`)
 4. `cenci pipeline artifact <id> --plan <plan-path>` (the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result (the picked file after a `multiple` choice) on a saved-plan apply); either way the path must equal `resolved.planPath`
@@ -374,7 +380,7 @@ Every one of these calls stops the run on a non-empty `errors[]` and reports the
 A call that exits non-zero, or prints empty or unparseable output, stops the run the same way and reports its stderr; this covers the re-plan `cenci pipeline reset <id>` too.
 On a resume the monotonic `plan --approve` and `execute` calls run unchanged and return no-op `warnings[]`; show them in the status update and never treat them as failures.
 
-In normal apply mode `verify` has already proved the persisted plan: a new-plan apply uses the file the persist step wrote at `resolved.planPath` and apply never rewrites it, while a saved-plan apply registers `plan-check`'s file only when it equals `resolved.planPath` (the identity rule in the resume routing block). The three-heading check ran in the persist step, so apply neither writes the plan nor repeats that check. In ticket mode run `cenci pipeline prepare <id>`, `cenci pipeline plan <id>` (run `cenci pipeline plan <id> --authorization held --hold-reason interactive` on a new-plan apply; a saved-plan apply passes no `--authorization` flag), `cenci pipeline plan <id> --approve` and `cenci pipeline artifact <id> --plan <plan-path>` in that order, where `<plan-path>` is the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result (the picked file after a `multiple` choice) on a saved-plan apply.
+In normal apply mode `verify` has already proved the persisted plan: a new-plan apply uses the file the persist step wrote at `resolved.planPath` and apply never rewrites it, while a saved-plan apply registers `plan-check`'s file only when it equals `resolved.planPath` (the identity rule in the resume routing block). The three-heading check ran in the persist step, so apply neither writes the plan nor repeats that check. In ticket mode run `cenci pipeline prepare <id>`, Ticket Ownership (including `cenci pipeline label <id> --transition working`), `cenci pipeline plan <id>` (run `cenci pipeline plan <id> --authorization held --hold-reason interactive` on a new-plan apply; a saved-plan apply passes no `--authorization` flag), `cenci pipeline plan <id> --approve` and `cenci pipeline artifact <id> --plan <plan-path>` in that order, where `<plan-path>` is the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result (the picked file after a `multiple` choice) on a saved-plan apply.
 If a new-plan apply's `plan` call exits 2 because the installed `cenci` does not know `--hold-reason`, retry it once without that flag so the plan is still recorded `held`; that record reads `reason unrecorded`, and the status update names the refusal.
 Then advance the checkpoint before any worktree call, after running the **Goal lifecycle** create step (`<path>` is `verify`'s repo-relative `planPath`) and passing its outcome as `--goal`: `checkpoint.mjs advance` to `worktree` on a new-plan apply, or to `verify`'s `nextPhase` on an attach route, never `init` (the persist step already initialized it, and a compatible `init` returns the existing state unchanged), so a crash after this point resumes through the attach route.
 Then create the worktree: in ticket mode run `cenci pipeline worktree <id> --slug <slug>` (the `.worktrees/<id>-<slug>` naming), or `cenci pipeline worktree <id> --attach <worktreePath>` instead of `--slug` on an attach route, which applies only when `pipeline.worktreeRegistered` is true; ticketless mode creates it with git directly under `.worktrees/`.
@@ -514,6 +520,12 @@ current callers. This is bounded to new code — never a repo-wide duplication s
 Any consolidation made here is covered by the same Completed-Change Verification run as the rest of the
 phase — it runs once, after this check, never before it — and a reported near-duplicate is recorded for review
 visibility only, never tracked or turned into a Followup ticket.
+At review entry apply Phase 6 + 7's **Shared Context** via native-tools.md.
+Use one verified RUN_DIR throughout. Include committed branch changes,
+staged and unstaged edits and untracked files even on resumed reviews.
+Keep commands, scope and output paths explicit. A failed or truncated
+capture stops review. Give the acceptance role the shared table format.
+
 Then, before any code review, run the acceptance review: at its entry, in ticket mode, run `cenci pipeline review <id>`, then delegate the `acceptance-reviewer`
 role with the ticket body, its design record (the persisted plan) and the diff — never the
 diff alone — and persist its `## Acceptance Review` table; compute the verdict with
@@ -548,6 +560,17 @@ as one neutral line plus the file or area; never file contents, configuration va
 or raw command output, which takes precedence over carrying any finding verbatim. When the
 predicate is false every gate keeps asking through the client's available user-input mechanism.
 The setup failures stay stop-and-report.
+After acceptance passes, apply Phase 6 + 7 **Review Path Classification**,
+including mandatory full review cases. For each required code, security
+and silent-failure review use a separate native `critical-reviewer` with
+the corresponding scope, evidence and shared action rules. Respect
+reviewConcurrency and available slots. Include Documentation Routing and
+trigger specialist review where required. Keep every required review even
+when serialized. Use the runtime missing-role fallback only for missing
+roles, never for a model error. Use a bounded worker for the lessons
+collector when absent, with the installed lessons-collector instructions.
+Report fallbacks without creating a checkpoint on the direct route.
+
 Then run the configured reviews. A reviewer's finding is a claim, not evidence — per Anthropic's
 Opus 5.5 guidance for subagent fan-out, when a subagent reports back, check its evidence before you accept it:
 before delegating or applying any fix for a Must Fix, Critical, or High finding, read the cited

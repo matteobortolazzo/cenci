@@ -1025,6 +1025,10 @@ order_in "direct implementation checks before execution" "$direct_implement" \
   'guard-canary.sh' 'Plan Verification' 'Ticket Ownership' 'direct-implement.mjs" pin' \
   'unchanged unattended pin' 'pipeline plan <id> --approve' 'execute <id> --use-authorization' 'Then create the worktree'
 forbid_in "no fabricated apply checkpoint" "$direct_implement" 'checkpoint.mjs" init'
+order_in "apply claims only after prepare" "$implement_all" \
+  '**Pipeline lifecycle (ticket mode).**' 'pipeline prepare <id>' 'pipeline label <id> --transition working' 'pipeline plan <id> --approve'
+order_in "native review and handoff" "$implement_all" \
+  'Shared Context' 'delegate the `acceptance-reviewer`' 'Review Path Classification' 'critical-reviewer' 'After every normal arm outcome'
 order_in "plan-only routes before the ordinary Codex refusals" "$plan_only_gate" \
   'Evaluated before refusal 1' '`--plan-only`' '1. A planning request'
 order_in "plan-only checks mode, environment, guard and policy" "$plan_only_codex" \

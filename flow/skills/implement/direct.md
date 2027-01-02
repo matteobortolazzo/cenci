@@ -60,7 +60,9 @@ its exact absolute match. Check the saved plan with
 before and after reading, retaining that SHA-256. Apply Existing Plan and
 revalidate Size Acceptance and Orchestrated planning before proceeding.
 Use only read-only checks here. Defer prepare until after dependency
-checks, and Existing Plan's plan transition until after Ticket Ownership.
+checks. On both fresh and saved routes run `cenci pipeline prepare <id>`
+once after dependencies clear and before ownership. Defer Existing Plan's
+plan transition until after Ticket Ownership.
 Require successful inspect before any pickup, replacement or approval.
 A CENCI-HANDOFF marker requires the explicit checkpoint path, even if a
 previous persist was interrupted. Never recreate the header.
