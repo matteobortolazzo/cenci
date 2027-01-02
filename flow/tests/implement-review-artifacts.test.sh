@@ -240,10 +240,10 @@ assert_fence_line() {
   grep -qxF -- "$2" <<<"$1" || fail "$3: fence lacks exact line: $2"
 }
 
-SC_DIFF_LINE='git -C <worktree-path> diff > "$RUN_DIR/diff.patch"'
-SC_STAT_LINE='git -C <worktree-path> diff --stat > "$RUN_DIR/stat.txt"'
+SC_DIFF_LINE='git -C <worktree-path> diff --merge-base origin/main -- > "$RUN_DIR/diff.patch"'
+SC_STAT_LINE='git -C <worktree-path> diff --stat --merge-base origin/main -- > "$RUN_DIR/stat.txt"'
 SC_RESET_LINE='rm -f "$RUN_DIR/files.txt" "$RUN_DIR/files-tracked.txt" "$RUN_DIR/untracked.txt"'
-SC_TRACKED_LINE='git -C <worktree-path> diff --name-only origin/main > "$RUN_DIR/files-tracked.txt"'
+SC_TRACKED_LINE='git -C <worktree-path> diff --name-only --merge-base origin/main -- > "$RUN_DIR/files-tracked.txt"'
 SC_UNTRACKED_LINE='git -C <worktree-path> ls-files --others --exclude-standard > "$RUN_DIR/untracked.txt"'
 SC_COMBINE_LINE='sort -u "$RUN_DIR/files-tracked.txt" "$RUN_DIR/untracked.txt" > "$RUN_DIR/files.txt"'
 SC_EXIT_CHECK='Run each line above as its own command and check its exit status before reading its output.'
@@ -478,6 +478,37 @@ case_capture_tracked_and_untracked() {
   assert_file_exists "${RD}/stat.txt" "case_capture_tracked_and_untracked stat.txt still captured"
 }
 
+case_capture_resumed_review() {
+  make_fixture resumed-review || return
+  local main="${FIXTURE_ROOT}/resumed-review/main" patch stat
+  # Earlier work survived an interrupted implementation. Meanwhile the base
+  # advanced independently, so a direct comparison to its tip is misleading.
+  {
+    printf 'apiSecret example\n' > "${WT}/notes.md" \
+      && git -C "${WT}" add notes.md \
+      && git -C "${WT}" commit -q -m prior \
+      && printf 'staged\n' > "${WT}/staged.md" \
+      && git -C "${WT}" add staged.md \
+      && printf 'unstaged\n' >> "${WT}/flow/skills/existing.md" \
+      && printf 'upstream\n' > "${main}/upstream.md" \
+      && git -C "${main}" add upstream.md \
+      && git -C "${main}" commit -q -m upstream \
+      && git -C "${main}" push -q origin main
+  } || { fail "resumed-review setup failed"; return; }
+  run_documented_sequence "${SC_FENCE}" "${WT}" "${RD}" || return
+  assert_exit_zero "${SEQ_RC}" "resumed review capture"
+  patch="$(cat "${RD}/diff.patch")" || { fail "resumed review patch unavailable"; return; }
+  stat="$(cat "${RD}/stat.txt")" || { fail "resumed review stat unavailable"; return; }
+  assert_contains "${patch}" '+apiSecret example' "danger scan sees prior commit"
+  assert_contains "${patch}" '+staged' "review sees staged edits"
+  assert_contains "${patch}" '+unstaged' "review sees unstaged edits"
+  assert_not_contains "${patch}" 'upstream.md' "review excludes unrelated upstream edit"
+  assert_contains "${stat}" 'notes.md' "line count includes prior commit"
+  assert_contains "${stat}" 'staged.md' "line count includes staged edit"
+  assert_not_contains "${stat}" 'upstream.md' "line count excludes upstream edit"
+  assert_eq "$(cat "${RD}/files.txt")" $'flow/skills/existing.md\nnotes.md\nstaged.md' "review lists only branch edits"
+}
+
 case_capture_untracked_only() {
   make_fixture capture-untracked-only || return
   printf 'new\n' > "${WT}/flow/skills/only-new.md"
@@ -617,6 +648,7 @@ case_lite_small_untracked
 case_danger_scan_untracked
 case_rerun_wording
 case_capture_tracked_and_untracked
+case_capture_resumed_review
 case_capture_untracked_only
 case_capture_dedup
 case_capture_origin_main_missing

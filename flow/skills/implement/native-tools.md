@@ -94,6 +94,10 @@ sh "${PLUGIN_ROOT}/hooks/scripts/resolve-babysit-interval.sh" "<slug>"
 ```
 
 On every review or changed-files pass invalidate prior results in memory.
+For Phase 6 + 7 use Shared Context's `--merge-base origin/main` commands
+for the tracked list, patch and stat, including on every resumed review.
+Skip its removal commands even after a failure. Discard the whole pass
+and stop on a missing or ambiguous base.
 Capture tracked and untracked paths separately, checking each exit before
 combining. Preserve the untracked set for classification and include file
 contents in review. Rebuild the union and stat from this pass only. Stop
