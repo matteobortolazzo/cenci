@@ -100,6 +100,9 @@ createdAt and planCommitSha. Keep all required sections and restrictions.
 Take the digest of the final bytes before authorization and keep it through
 execution. Never edit them to improve a verdict.
 
+- For trivial tickets include Phase 1 step 3's file lists, Delegation
+  Preflight and sequential assessment before writing the plan. Preserve
+  these through the native in-memory assembly and digest check.
 - Trivial and eligible lean continuations proceed in this turn only where
   Phase 1 sets hasPlanFile. The binding CLI verdict controls. A held,
   inconclusive, missing or discrepant verdict never starts execution.
