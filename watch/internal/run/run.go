@@ -118,7 +118,7 @@ type Opts struct {
 	// numeric window-name prefix (babysit's ci-repair argument leads with the
 	// PR number for that reason, #1455).
 	Ticket  string
-	Agent   string // --agent; empty falls back to config defaultAgent then setupdefaults.DefaultAgent
+	Agent   string // --agent; empty uses workflowAgents then the default agent
 	Sandbox bool   // resolved --sandbox value; only honored when SandboxSet
 	// SandboxSet is whether --sandbox/--no-sandbox was passed (flag > config).
 	SandboxSet bool
@@ -355,8 +355,11 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		return err
 	}
 
-	// 1. Resolve agent: flag > config defaultAgent > setupdefaults.DefaultAgent.
+	// 1. Resolve agent: flag > workflow > host default > built-in default.
 	agent := strings.TrimSpace(opts.Agent)
+	if agent == "" {
+		agent = cfg.WorkflowAgents[opts.Workflow]
+	}
 	if agent == "" {
 		agent = cfg.DefaultAgent
 	}

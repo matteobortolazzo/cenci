@@ -111,7 +111,8 @@ type AgentConfig struct {
 // FileConfig is the on-disk config.json schema and the shape of the built-in
 // defaults. An optional file is merged over the built-ins.
 type FileConfig struct {
-	// DefaultAgent is used when neither --agent nor a built-in default applies.
+	WorkflowAgents setupdefaults.WorkflowAgents `json:"workflowAgents"`
+	// DefaultAgent is used when neither --agent nor a workflow selection applies.
 	DefaultAgent string `json:"defaultAgent"`
 	// Sandbox sets the default sandbox choice when --sandbox/--no-sandbox are
 	// not passed. Nil means the sandbox is on (#98); false is the explicit
@@ -498,6 +499,7 @@ func defaultConfigPath() string {
 // merge overlays over onto base: scalar fields override when set, agents and
 // their workflows are merged key-by-key (file entries add or override).
 func merge(base, over FileConfig) FileConfig {
+	base.WorkflowAgents = over.WorkflowAgents
 	if over.DefaultAgent != "" {
 		base.DefaultAgent = over.DefaultAgent
 	}

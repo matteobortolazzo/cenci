@@ -28,6 +28,7 @@ import (
 
 const autonomyUsage = `Usage: cenci autonomy setup [--mode off|pr-only|eligible-automerge] [--agent claude|codex] [--capacity N] [--yes] [--decline]
        Stage overrides: [--plan-agent claude|codex|inherit] [--implement-agent claude|codex|inherit]
+       cenci autonomy agents [--refine CLIENT] [--plan CLIENT] [--implement CLIENT] [--babysit CLIENT] (CLIENT: claude|codex|inherit)
        cenci autonomy status [--json]
        cenci autonomy core
 `
@@ -40,6 +41,28 @@ func runAutonomy(args []string) int {
 	switch args[0] {
 	case "--help", "-h":
 		fmt.Print(autonomyUsage)
+		return 0
+	case "agents":
+		if os.Getenv("CENCI_SANDBOX") == "1" {
+			return hostOnly(os.Stderr, "cenci autonomy agents --help", "workflow defaults unchanged")
+		}
+		fs := flag.NewFlagSet("agents", flag.ContinueOnError)
+		for _, name := range []string{"refine", "plan", "implement", "babysit"} {
+			fs.String(name, "", "global client: claude, codex or inherit")
+		}
+		if err := fs.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+			return 0
+		} else if err != nil || fs.NArg() != 0 || fs.NFlag() == 0 {
+			fmt.Fprint(os.Stderr, autonomyUsage)
+			return 2
+		}
+		changes := setupdefaults.WorkflowAgents{}
+		fs.Visit(func(f *flag.Flag) { changes[f.Name] = f.Value.String() })
+		if err := dispatch.SetWorkflowAgents(run.DefaultConfigPath(), changes); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("Updated global workflow agents.")
 		return 0
 	case "status":
 		return runAutonomyStatus(args[1:], os.Getenv("CENCI_SANDBOX") == "1")

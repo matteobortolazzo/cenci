@@ -96,6 +96,23 @@ cenci autonomy status
 cenci autonomy status --json
 ```
 
+Set defaults for all projects on this host, including LazyBoards actions that call `cenci run`:
+
+```bash
+cenci autonomy agents --refine codex --plan codex --implement claude --babysit claude
+```
+
+The command updates only the named keys in `workflowAgents` in the host config.
+Pass `inherit` for any key to remove it. Direct runs use `--agent`, then the
+workflow setting, then `defaultAgent`. Dispatch uses each repository's
+`planAgent` or `implementAgent` first, then the global `plan` or `implement`
+setting, then its usual client selection. Planning here means the separate
+dispatch planning stage. Interactive implementation stays with its selected client.
+The babysit setting covers `cenci run babysit`. The supervisor command still
+requires an explicit agent, which the implementation skill supplies.
+After installing a build that first supports these settings, restart an older
+daemon before using background dispatch. No dispatch or merge switch is changed.
+
 For an enrolled repo, change the clients without changing its mode, capacity, or fleet switches:
 
 ```bash
