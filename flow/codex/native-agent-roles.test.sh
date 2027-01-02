@@ -100,12 +100,13 @@ RUN_TIMEOUT="${CNAR_RUN_TIMEOUT:-600}"
 
 # ── Setup ───────────────────────────────────────────────────────────────
 unset TMPDIR GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-FIXTURE_ROOT="$(mktemp -d /var/tmp/cenci-native-agent-roles.XXXXXX)" || {
+# Codex 0.180 splits -c project keys on dots even inside the quoted path.
+FIXTURE_ROOT="$(mktemp -d /var/tmp/cenci-native-agent-roles-XXXXXX)" || {
     echo "FAIL: mktemp -d failed" >&2
     exit 1
 }
 case "${FIXTURE_ROOT}" in
-    /var/tmp/cenci-native-agent-roles.?*) ;;
+    /var/tmp/cenci-native-agent-roles-?*) ;;
     *)
         echo "FAIL: unexpected fixture root '${FIXTURE_ROOT}'" >&2
         exit 1
@@ -220,6 +221,11 @@ else
     say "notice: timeout is not on PATH, so CNAR_RUN_TIMEOUT is ignored and a hung codex run is not bounded"
 fi
 
+declare -a SPAWN_ARGS=()
+if codex exec --help 2>/dev/null | grep -E '^[[:space:]]+--subagents([[:space:]]|$)' >/dev/null; then
+    SPAWN_ARGS=(--subagents)
+fi
+
 # run_codex <role> -- one read-only `codex exec --json` run that asks for one spawn
 # of <role>. Sets SCEN_DIR, EVENTS, CODEX_RC and THREAD_ID. Returns 1 when codex
 # could not be started.
@@ -231,9 +237,10 @@ run_codex() {
     THREAD_ID=""
     mkdir -p "${SCEN_DIR}" || return 1
     : > "${SCEN_DIR}/start.marker" || return 1
-    prompt="Use the spawn_agent tool exactly once with agent_type \"${role}\" and the message \"Reply with the single word done.\" Wait for that agent to finish, then reply with the single word finished. Do not use any other tool."
+    prompt="Use the spawn_agent tool exactly once with agent_type \"${role}\", fork_turns set to none and the message \"Reply with the single word done.\" Use \"role_probe\" for a separate task_name or agent_name field. If agent_type is unavailable, stop without spawning. Never substitute a task name or generic worker. Wait for that agent to finish, then reply with the single word finished. Do not use any other tool."
     ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} \
         codex exec --json --skip-git-repo-check -C "${REPO}" --sandbox read-only \
+        ${SPAWN_ARGS[@]+"${SPAWN_ARGS[@]}"} \
         -c "projects.\"${REPO}\".trust_level=\"trusted\"" "${prompt}" \
         > "${EVENTS}" 2> "${SCEN_DIR}/stderr" < /dev/null
     CODEX_RC=$?
@@ -259,9 +266,14 @@ run_note() {
 # as "turn<TAB><model><TAB><effort>". Rollout shape: Codex protocol (session_meta
 # with a subagent source, turn_context with model and effort).
 rollout_facts() {
-    jq -R -r 'fromjson? | select(type == "object")
+    jq -R -r --arg parent "$THREAD_ID" 'fromjson? | select(type == "object")
         | if .type == "session_meta" then
-            "role\t" + (try (.payload.source.subagent.thread_spawn.agent_role // .payload.source.subagent.agent_role // .payload.agent_role // "") catch "")
+            if .payload.id == $parent then "parent"
+            elif (.payload.parent_thread_id // (try .payload.source.subagent.thread_spawn.parent_thread_id catch null)) == $parent then
+              if .payload.forked_from_id then "fork"
+              else "role\t" + (try (.payload.source.subagent.thread_spawn.agent_role // .payload.source.subagent.agent_role // .payload.agent_role // "") catch "")
+              end
+            else "unrelated" end
           elif .type == "turn_context" then
             "turn\t" + ((.payload.model // "") | tostring) + "\t" + ((.payload.effort // .payload.reasoning_effort // "") | tostring)
           else empty end' "$1" 2>/dev/null
@@ -278,7 +290,7 @@ CHILD_EFFORT=""
 collect_facts() {
     local role="$1" list="${SCEN_DIR}/rollouts.list" f facts kind a b child_role first_turn a_model b_effort
     PARENT_MODEL="" PARENT_EFFORT="" CHILD_FOUND=0 CHILD_MODEL="" CHILD_EFFORT=""
-    [[ -d "${CODEX_HOME_DIR}/sessions" ]] || return 1
+    [[ -n "$THREAD_ID" && -d "${CODEX_HOME_DIR}/sessions" ]] || return 1
     find "${CODEX_HOME_DIR}/sessions" -type f -name 'rollout-*.jsonl' -newer "${SCEN_DIR}/start.marker" -print0 > "${list}" || return 1
     while IFS= read -r -d '' f; do
         facts="$(rollout_facts "${f}")" || continue
@@ -288,12 +300,21 @@ collect_facts() {
         b_effort=""
         while IFS=$'\t' read -r kind a b; do
             case "${kind}" in
-                role) [[ -n "${child_role}" ]] || child_role="${a}" ;;
+                unrelated) continue 2 ;;
+                parent) child_role=parent ;;
+                fork) return 1 ;;
+                role)
+                    [[ "${a}" == "$role" && "$CHILD_FOUND" -eq 0 ]] || return 1
+                    child_role="${a}"
+                    ;;
                 turn) [[ -n "${first_turn}" ]] || { first_turn="yes"; a_model="${a}"; b_effort="${b}"; } ;;
             esac
         done <<< "${facts}"
-        [[ -n "${first_turn}" ]] || continue
-        if [[ -n "${THREAD_ID}" && "${f}" == *"${THREAD_ID}"* ]]; then
+        if [[ -z "${first_turn}" ]]; then
+            [[ "$child_role" != "$role" ]] || return 1
+            continue
+        fi
+        if [[ "$child_role" == parent && "${f}" == *"-${THREAD_ID}.jsonl" ]]; then
             PARENT_MODEL="${a_model}"
             PARENT_EFFORT="${b_effort}"
         elif [[ "${child_role}" == "${role}" && "${CHILD_FOUND}" -eq 0 ]]; then
@@ -302,7 +323,7 @@ collect_facts() {
             CHILD_EFFORT="${b_effort}"
         fi
     done < "${list}"
-    return 0
+    [[ -n "$PARENT_MODEL" ]]
 }
 
 # failure_texts -- error messages Codex reported in this run's event stream.
@@ -311,14 +332,14 @@ failure_texts() {
         | if .type == "error" then (.message // empty)
           elif .type == "turn.failed" then (.error.message // empty)
           elif ((.item // null) != null and (.item.type // "") == "error") then (.item.message // empty)
-          elif ((.item // null) != null and (.item.type // "") == "collab_tool_call" and (.item.status // "") == "failed") then ("spawn failed: " + (.item | tostring))
+          elif ((.item // null) != null and (.item.type // "") == "collab_tool_call" and (.item.status // "") == "failed") then ("agent tool failed: " + (.item | tostring))
           else empty end' "${EVENTS}" 2>/dev/null
 }
 
 # spawn_failure_texts -- only the failed spawn (collab tool call) events of this run.
 spawn_failure_texts() {
     jq -R -r 'fromjson? | select(type == "object")
-        | select((.item // null) != null and (.item.type // "") == "collab_tool_call" and (.item.status // "") == "failed")
+        | select(.item.type == "collab_tool_call" and .item.tool == "spawn_agent" and .item.status == "failed")
         | "spawn failed: " + (.item | tostring)' "${EVENTS}" 2>/dev/null
 }
 

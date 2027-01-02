@@ -411,7 +411,7 @@ applies only to a missing role file. When a spawn fails because the role's confi
 effort is unavailable, the workflow stops and reports the role, the configured value and Codex's
 error. The native evidence is tracked in
 [`codex-native-evidence.md`](codex-native-evidence.md#native-agent-roles-inherit-override-unavailable-model),
-pending the maintainer's native run.
+where the disposable host run remains inconclusive.
 
 Role TOMLs live at `templates/codex/agent-roles/`, not `templates/codex/agents/`
 (#1040). An unscoped directory literally named `agents` sitting inside this Codex
