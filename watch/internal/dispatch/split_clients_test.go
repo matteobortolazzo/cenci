@@ -14,20 +14,23 @@ import (
 // Simulates the client turns while exercising normal dispatch, persisted
 // authorization, board transitions, and execution's approval gate.
 func TestRunOnce_SplitClientsFreshPlanWithoutHumanAnswer(t *testing.T) {
-	for _, worker := range []string{"claude", "codex"} {
-		t.Run(worker, func(t *testing.T) { splitClientHandoff(t, worker, "") })
+	for _, planner := range []string{"claude", "codex"} {
+		for _, worker := range []string{"claude", "codex"} {
+			t.Run(planner+" to "+worker, func(t *testing.T) { splitClientHandoff(t, planner, worker, "") })
+		}
 	}
-	t.Run("policy change", func(t *testing.T) { splitClientHandoff(t, "codex", "policy") })
-	t.Run("plan change", func(t *testing.T) { splitClientHandoff(t, "codex", "plan") })
+	t.Run("policy change", func(t *testing.T) { splitClientHandoff(t, "codex", "codex", "policy") })
+	t.Run("plan change", func(t *testing.T) { splitClientHandoff(t, "codex", "codex", "plan") })
 }
 
-func splitClientHandoff(t *testing.T, worker, change string) {
+func splitClientHandoff(t *testing.T, planner, worker, change string) {
 	t.Helper()
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
 	h.seedPermission("octocat", "admin")
 	h.seedIssue(101, "Small trusted ticket", "body", []string{"Refined", "agent:claude"}, []string{"octocat"})
 	cfg := chainSplitClients(chainConfig(h))
+	cfg.Repos[0].PlanAgent = []byte(fmt.Sprintf("%q", planner))
 	cfg.Repos[0].ImplementAgent = []byte(fmt.Sprintf("%q", worker))
 	path := filepath.Join(t.TempDir(), "fleet.json")
 	writeChainDispatchConfigFile(t, path, cfg)
@@ -37,8 +40,8 @@ func splitClientHandoff(t *testing.T, worker, change string) {
 	}
 
 	launches, decisions, _ := chainCapturePass(t, h, cfg, false)
-	if len(launches) != 1 || launches[0].Agent != "codex" || launches[0].Ticket != "101 --plan-only" || !launches[0].Unattended {
-		t.Fatalf("planning launches = %+v, decisions = %+v, want unattended Codex plan-only", launches, decisions)
+	if len(launches) != 1 || launches[0].Agent != planner || launches[0].Ticket != "101 --plan-only" || !launches[0].Unattended {
+		t.Fatalf("planning launches = %+v, decisions = %+v, want unattended %s plan-only", launches, decisions, planner)
 	}
 	opts := pipeline.Opts{Stage: "prepare", ID: "101", RepoRoot: h.local}
 	if _, err := pipeline.Run(opts); err != nil {
