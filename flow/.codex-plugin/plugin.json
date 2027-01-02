@@ -1,6 +1,6 @@
 {
   "name": "cenci",
-  "version": "1.69.20",
+  "version": "1.69.21",
   "description": "cenci workflow layer: portable conventions, PR supervision, and Codex and Claude Code's gated ticket-to-PR pipeline.",
   "author": {
     "name": "Matteo Bortolazzo",
