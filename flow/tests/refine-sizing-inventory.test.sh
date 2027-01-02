@@ -48,6 +48,18 @@ for filename, drafting in [
     text = (root / filename).read_text()
     assert text.index('**Independent sizing inventory (mandatory before writes).**') < text.index(drafting), filename
 
+# A complete range can cross the tracker's hard M cap without exceeding L.
+codex = (root / 'skills/refine/codex.md').read_text()
+cap = codex.split('**Hard child limits.**', 1)[1].split('**Sizing evidence.**', 1)[0]
+cap = ' '.join(cap.split())
+for phrase in ('complete inventory', 'one correction pass', 'each proposed slice',
+               'Refine parent now', 'never offer Proceed', 'no automatic split',
+               'unresolved evidence still stops publication',
+               'recheck the live limits', 'stop before writes'):
+    assert phrase in cap, phrase
+assert 'The hard child limits take precedence over this menu' in codex
+assert codex.index('**Independent sizing inventory') < codex.index('**Hard child limits.**') < codex.index('**Sizing evidence.**')
+
 # #5329: the supported numeric upper bounds control recovery, even when a
 # legacy issue says L and its rationale admits that the work can be stacked.
 import re

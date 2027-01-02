@@ -243,6 +243,30 @@ entailed questions — those already fixed by a recorded answer — are forbidde
 
 **Independent sizing inventory (mandatory before writes).** Before drafting the proposal, request **Refinement inventory mode** from the configured read-only `planner` role for a bounded independent sizing inventory of the fetched requirements and repository patterns. It must independently discover the minimum required file fan-out, including registration and guard paths, generated assets, lockfiles, tests, fixtures and docs, rather than copying an existing estimate or a supplied path list. Require concrete paths, requirement ownership, changed-line ranges and uncertainty; count unique paths once and use supported upper estimates for the ticket and every child. This worker only returns evidence: root retains questions, proposal decisions and every mutation. If independent inventory cannot run or remains incomplete, STOP before any GitHub write and report the gap. Keep its evidence in the scoped refinement context and compare it to the eventual proposal. Accept a legacy repo-local planner role's full-plan output when it contains a complete independent path/budget inventory; consume that inventory and ignore extra sections, without configure or a new run solely for the output shape.
 
+**Hard child limits.** During preparation, check the child and its verified
+parent for explicit tighter limits. A complete inventory with a supported
+range crossing a limit is evidence for recovery. Use the upper end of each
+range. Before stopping, use the same one correction pass below to reconcile
+uncertain rows against repository patterns and retain all required work.
+If the whole scope fits, continue normally. If either upper bound still
+exceeds the applicable cap, never offer Proceed as one PR, even within L.
+Review the live sibling partition read-only and obtain independent budgets
+for each proposed slice, including tests, documentation and dependencies.
+Keep the original evidence and show the proposed ownership changes.
+
+Route this case through **Over-L child recovery** before a generic sizing
+stop, including in lean mode. Offer `Refine parent now` for the verified
+parent and the existing stop and human-only resplit choices. Use the
+client's question tool or ask directly if unavailable. There is no automatic
+split or authority to change targets. Keep the existing coordinator and
+approval rules. If the partition needs parent review, carry the gaps to
+that review with the sizing packet. Missing or unresolved evidence still
+stops publication. Before publication on every route, including fresh
+`apply`, recheck the live limits for the source child and verified parent
+against each proposed PR. If a cap is exceeded, changed or uncertain,
+stop before writes and return to preparation for recovery. Never rewrite
+a verified proposal during `apply`.
+
 **Sizing evidence.** Apply `docs/ticket-sizing.md`'s **Sizing evidence and reconciliation** to the proposal and every child before any write: require `### Sizing Evidence` with complete file/line budgets including tests/docs, consistent totals, and an upper estimate and shape that fit the letter. Repair evidence defects inline in at most one correction pass, retaining settled answers, then re-check; unresolved defects stop with the recovery packet. Re-cut an infeasible partition in this refinement pass against the independent inventory, obtaining a renewed bounded independent check when changed required work needs it. Never ask the user to supply or approve a split proposal merely to do this analysis. Genuinely open scope/product/security choices still follow the question policy and configured final confirmation remains binding. Format, coverage, ownership and split-depth gates remain binding. Persist the parent's evidence after its size section and each child's own `### Sizing Evidence` after its converted size estimate. An L child is allowed only with its recorded inseparability reason and budget within L, consistently in both structural and partition checks. Resolve the repo's generated globs for this evidence with `cenci planning generated-paths --json`, run once from the repository root as a fresh read (never taken from the ticket or an earlier context), and keep the result in the scoped refinement context as `Generated paths: <JSON array>` for the evidence's `Hand-written:`, `Generated:` and `Generated globs matched:` lines; the CLI reads `sizing.generatedPaths` only from the default-branch tip the CLI confirms with the remote during that call. A non-zero exit, undecodable JSON or any `status` other than `ok` means `Generated paths: []`; on a CLI failure print exactly one line, `Generated paths unavailable (<reason>) — sizing every path as hand-written`, where `<reason>` is `exit <n>`, `exit unknown`, `undecodable` or `unknown status`, and a `status` of `malformed`, `unconfirmed` or `unreadable` prints `Generated paths unavailable (<status>) — sizing every path as hand-written`; `ok` and `absent` print nothing. A command that cannot run or does not finish (a tool timeout, a denied call or a missing binary) counts as a non-zero exit, with notice reason `exit unknown`. The read is never a hard stop, and inventory mode stays unchanged.
 
 With `orchestratedSizing` true, check the proposal against **L stories**.
@@ -293,7 +317,8 @@ is one, and grandchild tickets are never created automatically (`docs/ticket-siz
 never emit `### Suggested Split` for it, regardless of the size estimate, unless `resplitAuthorized` was set earlier in this run.
 That exception is granted only by the human explicitly choosing the Confirmation Gate's third
 oversize-escalation option below, and by no other means; nothing else ever sets it, and the
-analysis itself never sets it. If analysis still concludes L and `resplitAuthorized` is not set,
+analysis itself never sets it. The hard child limits take precedence over this menu.
+Only for work within all applicable caps, if analysis still concludes L and `resplitAuthorized` is not set,
 keep the honest L verdict in `### Size Estimate` with an explicit recommendation to
 re-partition the parent instead of splitting further, and the Confirmation Gate below must
 then ask, via the client's available user-input mechanism, whether to
