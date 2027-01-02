@@ -35,6 +35,8 @@ effort overrides. It cannot see the running client's loaded roles.
   capability. Report the role, configured value and client diagnostic
   where available. Never retry under another model or silently downgrade.
 
+Apply **Spawn names** in `codex-runtime` even for fallback workers. Use
+`context_gatherer` as the task alias for the first gathering delegation.
 Use native spawn and wait for the result before continuing. Pass the
 verified repository and installed plugin paths, scoped inputs and the
 role-specific brief. Use fresh context where available to exclude prior

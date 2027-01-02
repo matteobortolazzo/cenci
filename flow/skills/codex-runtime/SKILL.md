@@ -30,6 +30,16 @@ user-invocable: false
   - `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" digest <plan-path>` is read-only too: it reads the same kind of artifact with the same rules as `verify` and prints its sha256 as 64 lowercase hex characters and a newline.
   - Exit codes: 0 success; 1 unexpected I/O failure, such as `write failed (EIO); the previous checkpoint is unchanged` (the previous file stays readable and no temp file is left); 2 rejection or usage error; 3 missing state. Every error is one stderr line starting `checkpoint: <path>: <problem>; <remedy>`, with no stack trace, and stdout carries the state JSON only after the write succeeded.
 - Native Codex goals follow the single **Goal lifecycle** section below; every companion's `codex.md` references its create, stop and complete steps and never restates them. On execution ambiguity, run `checkpoint.mjs block`, ask exactly one blocking question and stop (the stop step); resume from the checkpoint after the answer.
+- **Spawn names.** Keep the exact registered role in the role selector.
+  Supply a separate unique alias using only lowercase ASCII letters, digits
+  and underscores for `task_name` (called `agent_name` on some clients).
+  For example, use `agent_type=context-gatherer`, `task_name=context_gatherer`.
+  This naming rule also applies to built-in workers and repeated lanes
+  such as `review_2`. A task alias never selects a role. If only a task
+  name is available, use generic delegation solely where the workflow
+  permits a built-in fallback. Stop for an installed but unavailable role.
+  If the client rejects an alias before creating a child, correct only
+  the alias. Never retry a denial, change roles or duplicate a live child.
 - Prefer generated `.codex/agents/*.toml` roles. If the role file is missing, delegate to a built-in
   worker with the same bounded role prompt and report that fallback in the next checkpoint where applicable.
   The only other case is **Acceptance role selection** below. When a role's configured model or effort

@@ -531,6 +531,18 @@ runtime="${ROOT}/skills/codex-runtime/SKILL.md"
 grep -q '.cenci/checkpoints' "$runtime" || fail "checkpoint contract"
 grep -qx '## Goal lifecycle' "$runtime" || fail "goal lifecycle contract"
 grep -q 'built-in' "$runtime" && grep -q 'same bounded role prompt' "$runtime" || fail "agent fallback contract"
+# Codex rejects hyphens in task aliases even for valid hyphenated roles.
+# Check the example against both the actual role and the alias grammar.
+python3 - "$runtime" "$ROOT" <<'PY' || fail "Codex role and spawn name example"
+from pathlib import Path
+import re, sys
+runtime, root = map(Path, sys.argv[1:])
+role = (root / "templates/codex/agent-roles/context-gatherer.toml").read_text()
+name = re.search(r'^name = "([^"]+)"', role, re.M)[1]
+example = re.search(r'`agent_type=([^\x60]+)`, `task_name=([^\x60]+)`', runtime.read_text())
+if not example or example[1] != name or not re.fullmatch('[a-z0-9_]+', example[2]):
+    sys.exit("expected registered context role with a valid task alias")
+PY
 
 # --- Approved-plan handoff (#1234): C2, C3, C5, C6, C7 and C9 contract text ---
 # handoff_artifact <workflow> -> the artifact path literal the companion and docs/codex.md both name
