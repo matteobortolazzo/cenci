@@ -1017,6 +1017,14 @@ implement_dispatcher="${ROOT}/skills/implement/SKILL.md"
 plan_only_gate="$(gate_text "$(cat "$implement_dispatcher")")"
 plan_only_codex="$(section "${ROOT}/skills/implement/codex.md" '## Dispatched plan-only')"
 plan_only_publish="$(section "${ROOT}/skills/implement/phases/phase-1-plan.md" '## Plan-only handoff')"
+direct_implement="$(normalize "${ROOT}/skills/implement/direct.md")"
+order_in "direct tickets precede the generic Plan refusal" "$plan_only_gate" \
+  '**Direct implementation**' 'implement-mode <id>' '1. A planning request'
+order_in "direct implementation checks before execution" "$direct_implement" \
+  'require-runtime.sh' 'Worker assignment' 'direct-implement.mjs" policy' 'checkpoint.mjs" get' \
+  'guard-canary.sh' 'Plan Verification' 'Ticket Ownership' 'direct-implement.mjs" pin' \
+  'unchanged unattended pin' 'pipeline plan <id> --approve' 'execute <id> --use-authorization' 'Then create the worktree'
+forbid_in "no fabricated apply checkpoint" "$direct_implement" 'checkpoint.mjs" init'
 order_in "plan-only routes before the ordinary Codex refusals" "$plan_only_gate" \
   'Evaluated before refusal 1' '`--plan-only`' '1. A planning request'
 order_in "plan-only checks mode, environment, guard and policy" "$plan_only_codex" \
