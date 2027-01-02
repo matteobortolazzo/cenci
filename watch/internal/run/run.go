@@ -465,7 +465,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	var hostProfile string
 	if !sandbox && agent == setupdefaults.AgentCodex && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
-			hostProfile, err = opts.hostCodexProfile(argv[agentAt], adapter)
+			argv[agentAt], hostProfile, err = opts.hostCodexProfile(argv[agentAt], adapter)
 			if err != nil {
 				return err
 			}
@@ -549,6 +549,9 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	}
 	source := request.dryRunSource(opts)
 	shellCommand := shellJoin(argv)
+	if hostProfile != "" {
+		shellCommand = "CODEX_HOME=" + shellQuote(hostProfile) + " " + shellCommand
+	}
 
 	// Pin the attended flag off for an unattended (dispatch or babysit) spawn, as a
 	// shell env assignment scoped to the agent command alone (#1087). It rides

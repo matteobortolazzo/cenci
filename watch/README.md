@@ -1685,12 +1685,11 @@ Codex adapter check does not (see its entry):
   boot-time provisioning of the configured plugins (`provision_codex_plugins` in
   `sandbox/lib/migrate-settings.sh`; the `sandbox.plugins` setting, default both).
   Claude launches and user-defined (config-only) workflows are not probed, and
-  `--dry-run` does not check the installed plugin. Known limitation: the probe asks the
-  Codex binary named by the first token of the configured host command, from the `cenci`
-  process's working directory and environment; it does not apply `--profile`/`-c` flags,
-  a project-scoped `.codex/config.toml`, or a different `CODEX_HOME`/`PATH` set only in
-  the tmux server environment, so it can pass where the session's own Codex configuration
-  would not.
+  `--dry-run` does not check the installed plugin. For a real launch, tmux and
+  Herdr use the Codex executable and `CODEX_HOME` that passed the probe even
+  when the server inherited a different environment. The probe runs in the
+  requested directory using the first word of the configured host command.
+  Additional `--profile` or `-c` flags can still change which settings Codex loads.
 
 `cenci run` exit statuses: `0` launched (a failure to record `@cenci-repo-dir` on the
 new window only prints a warning); `1` refused or failed before the window was
