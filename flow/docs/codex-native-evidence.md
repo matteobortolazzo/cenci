@@ -530,11 +530,12 @@ with that event order. Plan, conflicting and stale evidence use fixtures.
 
 ## Native agent roles: inherit, override, unavailable model
 
-**Status: pending native run.** The runner `codex/native-agent-roles.test.sh` (#1191) exists, but
-no run against a real Codex binary has been recorded. Every result cell below is a placeholder, not
-evidence, until the maintainer commits a sanitized run to the same PR as the runner. The #1191
-acceptance criterion for this section stays unchecked, and the PR is not merged, until then.
-Nothing in `codex.md` may cite this section as verified before then.
+**Status: inconclusive on Codex 0.180.0 (2027-01-02).** The host rejected the original
+fixture path because it parsed a dot in the temporary directory name as part of the project
+configuration key. With a hyphenated path the CLI started. A task named after a role could
+still launch a generic agent with a null role. The runner now requests fresh context and
+`--subagents` where supported, forbids generic substitution, and checks child role and parent
+thread identity. A failed wait cannot prove that a spawn failed.
 
 The runner builds a fixture under `/var/tmp` with `codex/install-agents.sh` itself, then runs
 `codex exec --json` read-only and spawns one role per row. Resolved model and effort are read from
@@ -578,12 +579,24 @@ CENCI_CODEX_NATIVE=1 CENCI_CODEX_NATIVE_OVERRIDE_MODEL=<model your account can u
 
 | Field | Value |
 |---|---|
-| Codex version | pending native run |
-| Flow plugin commit | pending native run |
-| Host or sandbox | pending native run |
+| Codex version | 0.180.0 |
+| Flow plugin commit | 3beea876 with the updated role runner, installed host Flow 1.69.15 |
+| Host or sandbox | Host, read-only `codex exec --json --subagents` |
 
 | Scenario | Result |
 |---|---|
-| `inherit (planner)`: spawned role resolves the parent's model and effort | pending native run |
-| `override (implementer)`: spawned role resolves the overridden model and effort | pending native run |
-| `unavailable model (critical-reviewer)`: Codex reports it and nothing is substituted | pending native run |
+| `inherit (planner)` | Inconclusive, no typed child record |
+| `override (implementer)` | Inconclusive, no typed child record for the requested gpt-6.1-terra / medium override |
+| `unavailable model (critical-reviewer)` | Inconclusive, no failed spawn naming the unavailable model |
+
+All three CLI sessions exited 0. The runner exited 3. In a separate control from an
+already trusted linked checkout, the same read-only CLI with `--subagents` spawned a
+registered planner. The spawn receiver's session metadata named `planner`, and its
+turn used gpt-6.3-astra. That control verifies availability there only. The disposable
+repository's project role loading remains unconfirmed. Keep host trust settings intact
+and check native role registration before relying on model overrides.
+
+Separate read-only host requests using `--model gpt-6.1-terra`
+(medium inherited from the host) and `--model gpt-6-astra --effort high` completed
+with matching model and effort in their turn records. These confirm account access
+for those pairs. They do not prove role resolution inside a consumer session.

@@ -411,7 +411,7 @@ When a spawn fails because the role's configured model or
 effort is unavailable, the workflow stops and reports the role, the configured value and Codex's
 error. The native evidence is tracked in
 [`codex-native-evidence.md`](codex-native-evidence.md#native-agent-roles-inherit-override-unavailable-model),
-pending the maintainer's native run.
+where the disposable host run remains inconclusive.
 
 **Legacy acceptance reviewer.** Before acceptance in implementation, PR review or parent closure,
 Codex runs `node "${PLUGIN_ROOT}/codex/planning-roles.mjs" acceptance-reviewer` at the role source.
