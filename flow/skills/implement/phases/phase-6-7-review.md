@@ -23,15 +23,15 @@ Treat `$RUN_DIR` below as a placeholder for the verified absolute directory, lik
 Gather context once. Target the worktree explicitly with `git -C <worktree-path>` on each `git diff` call so it resolves against the worktree and stays auto-approved; redirect to an absolute temp-file path (never compound `cd <worktree-path>` with the redirect). The `git ls-files` capture below also targets the worktree with `git -C <worktree-path>`.
 
 ```bash
-git -C <worktree-path> diff > "$RUN_DIR/diff.patch"
-git -C <worktree-path> diff --stat > "$RUN_DIR/stat.txt"
 rm -f "$RUN_DIR/files.txt" "$RUN_DIR/files-tracked.txt" "$RUN_DIR/untracked.txt"
-git -C <worktree-path> diff --name-only origin/main > "$RUN_DIR/files-tracked.txt"
+git -C <worktree-path> diff --name-only --merge-base origin/main -- > "$RUN_DIR/files-tracked.txt"
+git -C <worktree-path> diff --merge-base origin/main -- > "$RUN_DIR/diff.patch"
+git -C <worktree-path> diff --stat --merge-base origin/main -- > "$RUN_DIR/stat.txt"
 git -C <worktree-path> ls-files --others --exclude-standard > "$RUN_DIR/untracked.txt"
 sort -u "$RUN_DIR/files-tracked.txt" "$RUN_DIR/untracked.txt" > "$RUN_DIR/files.txt"
 ```
 
-`$RUN_DIR/files.txt` is the changed-file list: the tracked diff against `origin/main` plus the untracked, non-ignored files (nothing is committed before Phase 9's `git add -A`, so every file this run creates is untracked until then). Run each line above as its own command and check its exit status before reading its output.
+Use the common ancestor with `origin/main` for all three tracked captures on every pass. This includes earlier branch commits, staged changes and unstaged edits even on resume, and excludes unrelated upstream changes. `$RUN_DIR/files.txt` also includes untracked, non-ignored files. Run each line above as its own command and check its exit status before reading its output. Any failed patch or stat capture invalidates this pass and takes the same setup stop and cleanup as a failed file list.
 
 If either capture command exits non-zero (for example, `origin/main` cannot be resolved), treat it as an unrecoverable Phase 6 + 7 setup failure, the same handling as a failed `run-artifact-dir.sh`: stop and report, do not run the combine step, and never continue with an empty or partial list. If the combine step itself exits non-zero, run `rm -f "$RUN_DIR/files.txt"` and stop and report the same way, because a redirect creates the file even when the command fails. On a non-zero exit from either capture command or from the combine step, first run `rm -f "$RUN_DIR/files.txt" "$RUN_DIR/files-tracked.txt" "$RUN_DIR/untracked.txt"` (a shell redirect creates its output file even when the command fails, so a failed step can leave an empty or partial list behind), then stop and report.
 
@@ -82,7 +82,7 @@ Classify this diff into one of three review paths before launching any reviewer.
 3. **Small + safe**: if **all** of the following hold → path = **lite-small**:
    - Total changed lines (insertions + deletions, from `$RUN_DIR/stat.txt`) < 20.
    - Every changed file is on the config/data allowlist: `*.json`, `*.yaml`/`*.yml` (excluding `.github/workflows/**`), `*.toml`, `*.txt`, `*.csv`, or another plain data/fixture file. Source/logic file extensions (`.ts`, `.tsx`, `.js`, `.jsx`, `.go`, `.py`, `.rb`, `.cs`, `.sh`, `.java`, `.rs`, or any other language/logic extension) are **never** on this allowlist, no matter how small the diff — a one-line source fix is never lite-small.
-   - `$RUN_DIR/untracked.txt` is empty (it exists and lists no path): `stat.txt` is a bare `git diff --stat` that does not count untracked lines, so a diff containing any untracked file can never be called lite-small.
+   - `$RUN_DIR/untracked.txt` is empty (it exists and lists no path). The tracked diff stat excludes untracked lines, so a diff containing any untracked file can never be called lite-small.
    - The diff does not match the danger check above.
 4. **Otherwise** (ambiguous, over threshold, or any file off the allowlist) → path = **full**. Err toward full when uncertain. Ambiguity includes: `$RUN_DIR/files.txt` or `$RUN_DIR/stat.txt` is missing, empty, or the changed-line count cannot be confidently parsed as a number — resolve any of these to **full** before assuming 0 changed lines. A missing `$RUN_DIR/untracked.txt` is also ambiguous and resolves to **full** (an existing empty one is valid: it means no untracked files).
 
