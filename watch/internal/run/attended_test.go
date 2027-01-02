@@ -35,6 +35,25 @@ func spawnedCommand(t *testing.T, opts Opts) string {
 	return m.windows[0].cmd
 }
 
+func TestRunHostPickupPinsOriginAgainstInheritedTmuxEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	record := "#!/bin/sh\nprintf '%s|%s|%s' \"$CENCI_ATTENDED\" \"$CENCI_ATTENDED_ORIGIN\" \"$1\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(record), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := noConfigOpts(t)
+	opts.Agent, opts.Workflow, opts.Ticket = "codex", "implement", ".plans/42-task.md"
+	opts.Unattended, opts.SandboxSet, opts.Sandbox = true, true, false
+	var calls []probeCall
+	opts.ProbeAdapter = recordingProbe(nil, &calls)
+	cmd := exec.Command("/bin/sh", "-c", spawnedCommand(t, opts))
+	cmd.Env = []string{"PATH=" + dir, "CENCI_ATTENDED=1", "CENCI_ATTENDED_ORIGIN=host-config"}
+	got, err := cmd.CombinedOutput()
+	if err != nil || string(got) != "0|pinned|$cenci:implement .plans/42-task.md" {
+		t.Fatalf("host pickup = %q, err = %v", got, err)
+	}
+}
+
 // TestRunUnattendedPinsAttendedZero covers the AC that a session launched by
 // `cenci dispatch` carries CENCI_ATTENDED=0.
 func TestRunUnattendedPinsAttendedZero(t *testing.T) {

@@ -121,7 +121,7 @@ cenci autonomy setup --plan-agent codex --implement-agent claude --yes
 
 With `--yes` this needs an enrolled repo that already records a valid mode; with none recorded (a legacy entry or an invalid mode) setup exits 2, so pass `--mode` (and `--capacity` or `--agent` as needed).
 
-Either override can be set independently. Use `inherit` to remove one and fall back to the existing agent selection. Without overrides, `--agent` still selects the shared client as before. Status shows the effective planning and implementation defaults (before any per-ticket selection or budget fallback used by legacy dispatch). Codex can plan a split run, but automated Codex implementation of a handed-off plan is unsupported. Client selection grants no permission to merge.
+Either override can be set independently. Use `inherit` to remove one and fall back to the existing agent selection. Without overrides, `--agent` still selects the shared client as before. Status shows the effective planning and implementation defaults (before any per-ticket selection or budget fallback used by legacy dispatch). Codex can plan or implement a split run. See [client selection](../docs/autonomous-loop.md#choose-the-planning-and-implementation-clients) for the base-only Codex hold and authorization requirements. Client selection grants no permission to merge.
 
 The setup command, dispatch config, readiness, local mode policy and `cenci run` (including its built-in default agent) take their defaults from `internal/setupdefaults`; a test fails when any of those files spells a mode, client or stage-client default as a literal of its own. The [setup controls inventory](../docs/configuration-defaults.md) lists every control with its owner, default and disposition. An omitted value takes that default, an explicit denial is kept, and a legacy alias keeps its existing behavior. `dispatch.repos[].session` (and the legacy top-level `dispatch.session`) is never back-filled by these defaults.
 
@@ -902,10 +902,9 @@ the launch later (see **Sandbox orphan reap** below).
 
 In an existing Herdr Core shell, `cn` opens sandboxed Claude in the current
 terminal. Enter `/cenci:refine 42` there. For Codex, start
-`cenci open --agent codex` and enter `/plan $cenci:refine 42`. After approving
-the plan, return to Default mode in the same session and follow the skill's
-`persist` and `apply` instructions. The same handoff applies to
-implementation. [Codex plan handoff](../flow/docs/codex.md#plan-persist-and-apply)
+`cenci open --agent codex` and enter `$cenci:refine 42` or
+`$cenci:implement 42` in Default mode for standalone work. If you choose
+explicit Plan mode, follow the [Codex plan handoff](../flow/docs/codex.md#plan-persist-and-apply).
 
 To resume a sandboxed session in the current Core terminal, run
 `cn -- --resume` for the Claude picker or `cn --agent codex -- resume --last`
@@ -3233,7 +3232,8 @@ content-exact binding are documented in `watch/docs/dispatch-reconcile.md`. Unat
 **Who is unattended.** A session counts as unattended when `CENCI_ATTENDED` is exactly
 `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`. Every dispatched session pins
 `CENCI_ATTENDED=0`, and so does every session `cenci babysit` launches (it passes
-`cenci run --unattended`). The sandbox launcher forwards `CENCI_ATTENDED_ORIGIN` beside it:
+`cenci run --unattended`). Unattended host workers also get
+`CENCI_ATTENDED_ORIGIN=pinned`. The sandbox launcher forwards `CENCI_ATTENDED_ORIGIN` beside it:
 `pinned` when the value came from its own environment (the dispatcher's or babysit's pin),
 `host-config` when it read the fleet's `planning.attended` (a human `cenci open` or a
 `cenci run` session launched without `--unattended`), and `config-unreadable` when it could not read the fleet config and fell

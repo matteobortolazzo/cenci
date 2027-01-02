@@ -6,8 +6,36 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 )
+
+func TestCodexImplementationProbesWorkerAuthorization(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/bin:/usr/bin")
+	cfg := filepath.Join(dir, "host.json")
+	if err := os.WriteFile(cfg, []byte(`{"sandbox":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, current := range []bool{false, true} {
+		usage := "--authorization held|lean"
+		if current {
+			usage += " --use-authorization SHA256"
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cenci"), []byte("#!/bin/sh\necho '"+usage+"'\nexit 2\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var r Report
+		r.stageRuntimeStatus(cfg, dispatch.RepoIdentity{Dir: dir}, "implementation", "codex")
+		if (r.hold == "") != current || !hasCheck(r, "implementation client", "ready") ||
+			!hasCheck(r, "implementation hooks", "unverified") || !hasCheck(r, "implementation adapters", "unverified") {
+			t.Errorf("current = %t, report = %+v", current, r)
+		}
+	}
+}
 
 // sandboxFixture stands in for `<runtime> exec ... <container>`: a script that
 // logs each argv line (before rewriting) and runs the command locally, with the
