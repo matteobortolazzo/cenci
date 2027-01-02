@@ -41,7 +41,7 @@ class Guard(unittest.TestCase):
             "gh": '''case "$*" in
     "repo view --json nameWithOwner --jq .nameWithOwner") echo "$REPO" ;;
     "issue view 42 --repo owner/repo --json id,number") echo "$ISSUE"; exit "${ISSUE_EXIT:-0}" ;;
-    "pr list --repo owner/repo --head feature/42-example --state all --limit 2 --json "*)
+    "pr list --repo owner/repo --head feature/42-example --state ${LOOKUP_STATE:-all} --limit 2 --json "*)
         case "$*" in *closingIssuesReferences*) ;; *) exit 98 ;; esac
         case "$*" in *url*) ;; *) exit 98 ;; esac
         echo "$PULLS"; exit "${PR_EXIT:-0}" ;;
@@ -133,6 +133,21 @@ exit "${RESULT:-0}"''',
             self.check("check", "42", "normal")
             path.unlink()
         self.assertFalse((self.root / self.marker.name).exists())
+
+    def test_normal_publication_requires_a_unique_ready_pr_on_the_verified_head(self):
+        ready = dict(self.pr, isDraft=False)
+        data = dict(LOOKUP_STATE="open", PULLS=json.dumps([ready]))
+        self.check("ready", *target, expected="ready=verified", **data)
+        self.assertNotIn("cenci babysit", (self.root / "calls").read_text())
+        for change in (dict(number=74), dict(isDraft=True), dict(isDraft=None),
+                       dict(state="CLOSED"), dict(isCrossRepository=True), dict(baseRefName="dev"),
+                       dict(headRefName="another"), dict(headRefOid="b" * 40), dict(url=target[6] + "1"),
+                       dict(closingIssuesReferences=[]),
+                       dict(closingIssuesReferences=[dict(number=42, id="ISSUE_other_repo")])):
+            self.check("ready", *target, LOOKUP_STATE="open", PULLS=json.dumps([{**ready, **change}]))
+        self.check("ready", *target, LOOKUP_STATE="open", PULLS=json.dumps([ready, ready]))
+        self.check("ready", *target, PR_EXIT="1", **data)
+        self.check("ready", *target, ISSUE_EXIT="1", **data)
 
     def test_exact_draft_required_on_fresh_recovery_and_transfer(self):
         self.check("worker", *target, expected="draft=verified", CENCI_SANDBOX="1")

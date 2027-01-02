@@ -779,10 +779,36 @@ over the recovery and launch instructions below. Skip the supervision lookup
 and launch for draft handoffs. Any failure blocks the `pr` checkpoint and
 runs the Goal lifecycle stop step. Keep all holds and cleanup on success.
 
+For tickets, include `Fixes #<ticketId>` in both the new commit trailer and
+the PR body's `## Ticket` section. Use the verified implementation issue,
+including on draft handoff. Keep the parent reference non-closing. Follow
+Phase 9's **Commit** step for staging and recovery. If a prior commit
+already contains the work and staging succeeds with no remaining changes,
+skip the commit and keep the verification and reconciliation gates. Never
+ignore a commit failure or create an empty commit.
+
 Prepare the message and its trailers in a private file per `shell-rules` →
 **Commit messages**. The command for this run's commit is
 `git -C "<abs-worktree-path>" commit -F "<message-file>"`.
 Keep `--amend --only` for the earlier message-only correction.
+
+**Normal ticket verification.** After creation and on every recovery,
+before recording the artifact, cleanup or goal completion, and again
+before supervisor launch, reporting existing supervision or coordinator
+transfer, require the following read from the verified worktree.
+
+```bash
+bash "${PLUGIN_ROOT}/skills/implement/scripts/draft-handoff.sh" ready "<owner>/<repo>" "<pr>" "<base>" "<branch>" "<head-sha>" "<ticketId>" "<pr-url>"
+```
+
+Use the same verified inputs as **Draft safeguards**, including the full
+local commit SHA that passed verification. Require exit 0 and exactly
+`ready=verified`. This checks the source issue's immutable ID, open PR,
+URL, branch, base, head and non-draft status. On failure report the PR
+and stop before any further publication or label change. Never create a
+replacement PR. Keep publication-limit checks, both hold rechecks and the
+split-parent checks. Draft handoffs retain their separate worker checks.
+Ticketless runs skip this source verification.
 
 Then commit, push, measure the final diff with
 `bash "${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
