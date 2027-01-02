@@ -20,6 +20,7 @@ confirms the finding holds against the actual code. A finding that does not hold
 as critical or fixed; list it as a one-line `Considered and discarded` entry (what was claimed,
 why it does not hold) so the rejection stays visible. Lower-tier findings are reported as-is.
 
+Apply codex-runtime's **Acceptance role selection** before each acceptance delegation.
 In PR mode, grade acceptance before code: resolve the PR's ticket (`Fixes`/`Closes`/`Resolves`
 `#<n>`, else `Related to #<n>`; none → note `Acceptance: n/a` and review code only), fetch its
 body and locate its design record (`.plans/<n>-*.md` or `.plans/done/<n>-*.md`), then delegate

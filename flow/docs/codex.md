@@ -406,12 +406,20 @@ delete). Exit 1 is an operational failure. The script cleans only the configure 
 tracked `.codex/config.toml`; an untracked config elsewhere is not cleaned.
 
 **Unavailable model or effort.** An override is unverified until a native spawn confirms it; the
-validator never checks model names offline. Nothing is substituted. The built-in-worker fallback
-applies only to a missing role file. When a spawn fails because the role's configured model or
+validator never checks model names offline. Nothing is substituted for an unavailable model.
+When a spawn fails because the role's configured model or
 effort is unavailable, the workflow stops and reports the role, the configured value and Codex's
 error. The native evidence is tracked in
 [`codex-native-evidence.md`](codex-native-evidence.md#native-agent-roles-inherit-override-unavailable-model),
 pending the maintainer's native run.
+
+**Legacy acceptance reviewer.** Before acceptance in implementation, PR review or parent closure,
+Codex runs `node "${PLUGIN_ROOT}/codex/planning-roles.mjs" acceptance-reviewer` at the role source.
+In addition to missing roles, one old generated role needs a built-in worker. The exact unpinned
+pre-#1642 reviewer requires published screenshots before a PR exists and excludes `pending-pr`.
+For that template the worker inherits model and effort, receives the installed acceptance
+instructions and runs the same review. The workflow reports the choice and keeps the original
+role file. An edited or pinned file stays in force. Incompatible custom requirements stop review.
 
 Role TOMLs live at `templates/codex/agent-roles/`, not `templates/codex/agents/`
 (#1040). An unscoped directory literally named `agents` sitting inside this Codex

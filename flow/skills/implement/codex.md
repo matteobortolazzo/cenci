@@ -530,7 +530,8 @@ At review entry apply Phase 6 + 7's **Shared Context** via native-tools.md.
 Use one verified RUN_DIR throughout. Include committed branch changes,
 staged and unstaged edits and untracked files even on resumed reviews.
 Keep commands, scope and output paths explicit. A failed or truncated
-capture stops review. Give the acceptance role the shared table format.
+capture stops review. Apply codex-runtime's **Acceptance role selection** before
+every acceptance delegation. Give the selected reviewer the shared table format.
 
 Then, before any code review, run the acceptance review: at its entry, in ticket mode, run `cenci pipeline review <id>`, then delegate the `acceptance-reviewer`
 role with the ticket body, its design record (the persisted plan) and the diff — never the
@@ -572,7 +573,7 @@ and silent-failure review use a separate native `critical-reviewer` with
 the corresponding scope, evidence and shared action rules. Respect
 reviewConcurrency and available slots. Include Documentation Routing and
 trigger specialist review where required. Keep every required review even
-when serialized. Use the runtime missing-role fallback only for missing
+when serialized. For these code reviews use the runtime missing-role fallback only for missing
 roles, never for a model error. Use a bounded worker for the lessons
 collector when absent, with the installed lessons-collector instructions.
 Report fallbacks without creating a checkpoint on the direct route.

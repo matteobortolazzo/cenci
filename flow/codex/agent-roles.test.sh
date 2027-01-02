@@ -377,6 +377,41 @@ ln -s "$T/snap-legacy" "$ROOT/.codex" || exit 2
 probe_roles
 expect_rc "linked layer cannot be classified as missing" 1
 
+# The pre-#1642 generated reviewer cannot return pending-pr or use local
+# captures. Only the exact inherited template qualifies for compatibility.
+probe_acceptance() {
+  (cd "$ROOT" && node "$FLOW/codex/planning-roles.mjs" acceptance-reviewer) >"$T/out" 2>"$T/err"
+  RC=$?
+  expect_rc "$1" "$2"
+  if [[ "$2" == 0 ]]; then
+    [[ "$(cat "$T/out")" == "acceptance-reviewer=$3" ]] || fail "$1: wrong acceptance role"
+  else
+    [[ ! -s "$T/out" ]] || fail "$1: unexpected route on failure"
+  fi
+}
+fresh_root
+probe_acceptance "missing acceptance role" 0 absent
+install "$ROOT"
+expect_rc "install acceptance role" 0
+probe_acceptance "current acceptance role" 0 current
+reviewer="$AGENTS/acceptance-reviewer.toml"
+cat >"$reviewer" <<'LEGACY'
+name = "acceptance-reviewer"
+description = "Compare a ticket's acceptance criteria, edge cases, boundaries and documentation items item by item against the PR's code, tests, docs and screenshots; report each as covered, partial, missing or unrequested."
+developer_instructions = "Read the ticket body and its design record before the code; refuse a diff-only review. For every acceptance criterion, edge case, boundary and documentation item report exactly one of covered (naming the proving test, screenshot or doc), partial, missing, or unrequested. Make no code-quality comments. A UI ticket requires the gallery and secret-gist screenshots in en-US and it-IT as evidence; a diff-only review of a UI ticket is a failure. Do not mutate project or GitHub state."
+LEGACY
+snapshot "$AGENTS" "$T/snap-reviewer"
+install "$ROOT"
+expect_rc "reinstall old acceptance role" 0
+probe_acceptance "stock legacy reviewer" 0 legacy
+expect_snapshot "role selection leaves files alone" "$AGENTS" "$T/snap-reviewer"
+printf 'model = "custom"\n' >>"$reviewer"
+probe_acceptance "never replace model pin" 0 different
+sed 's/Do not mutate/Never mutate/' "$T/snap-reviewer/acceptance-reviewer.toml" >"$reviewer"
+probe_acceptance "never replace custom instructions" 0 different
+mv "$reviewer" "$T/linked-reviewer" && ln -s "$T/linked-reviewer" "$reviewer" || exit 2
+probe_acceptance "linked reviewer" 1
+
 # ── 9. The native runner is skipped, not failed, in CI ────────────────
 if [[ ! -f "$RUNNER" ]]; then
   fail "runner: $RUNNER is missing"

@@ -15,6 +15,7 @@ name every open child and stop, with no override. Map every closed child to its 
 (`gh pr list --state merged --search "<child>"`, confirmed by
 `gh pr view <n> --json closingIssuesReferences`); a child with no merged PR has no evidence.
 
+Apply codex-runtime's **Acceptance role selection** before each acceptance delegation.
 Delegate the `acceptance-reviewer` role, read-only, with the parent's original acceptance
 criteria, edge cases, documentation items, boundaries and `### Coverage map` numbering, its
 design record (`.plans/done/<parent>-*.md` when present), and the merged child PRs — the merged
