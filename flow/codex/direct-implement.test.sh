@@ -53,10 +53,14 @@ esac
     plan = root/path
     plan.write_text('plan')
     digest = sha256(plan.read_bytes()).hexdigest()
-    result = dict(decision='resume', artifacts=[str(plan)], errors=[], warnings=[], plan=dict(ticketId=42,authorizedSha256=digest))
+    result = dict(decision='resume', artifacts=[str(plan)], errors=[], warnings=[],
+                  pipeline=dict(stage='waiting_for_plan_approval'), plan=dict(ticketId=42,authorizedSha256=digest))
     env['CHECK']=json.dumps(result)
     assert direct('pin','42',path,digest)==result
     for changes in [dict(decision='awaiting-input'),dict(errors=['held']),dict(artifacts=[]),
+                    dict(pipeline=None),dict(pipeline={}),dict(pipeline=dict(stage='unknown')),
+                    dict(pipeline=dict(stage='executed',prUrl='https://example.invalid/pr')),
+                    dict(pipeline=dict(stage='waiting_for_input')),dict(pipeline=dict(stage='prepared')),
                     dict(plan=dict(ticketId=43,authorizedSha256=digest)),dict(plan=dict(ticketId=42))]:
         env['CHECK']=json.dumps(dict(result,**changes))
         direct('pin','42',path,digest,fail=True)

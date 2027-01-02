@@ -57,6 +57,11 @@ function pinPlan(main, id, file, digest) {
   requireValid(/^[a-f0-9]{64}$/.test(digest));
   requireValid(inspect(main, id, file) === digest);
   const check = JSON.parse(read('cenci', 'pipeline', 'plan-check', id, '--require-authorized'));
+  // Authorization survives publication. Recheck lifecycle independently
+  // because another session can finish between discovery and this call.
+  const stage = check.pipeline?.stage;
+  requireValid(['waiting_for_plan_approval', 'plan_approved', 'executed', 'reviewed', 'finalized'].includes(stage)
+    && check.pipeline.prUrl === undefined && check.pipeline.prNumber === undefined);
   requireValid(['resume', 'stale'].includes(check.decision) && String(check.plan.ticketId) === id
     && check.plan.authorizedSha256 === digest && Array.isArray(check.errors) && !check.errors.length
     && Array.isArray(check.warnings) && !check.warnings.length

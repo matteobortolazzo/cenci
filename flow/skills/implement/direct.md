@@ -142,7 +142,12 @@ retain plan, branch, dirty files and stage. Re-enter with the numeric
 ticket attended or the exact saved-plan path unattended. Keep original
 restrictions, reverify authorization and resume from the
 recorded stage. Re-run any review lacking evidence, and report a recorded
-PR without creating another. Verify the plan again before delegation and
-publication. Keep bootstrap, baseline, test-first, lane, visual, acceptance,
+PR without creating another. Repeat the same direct-implement.mjs pin
+from the physical main checkout before implementation delegation and
+immediately before PR creation, including retries. This requires a known
+stage from waiting_for_plan_approval onward and no recorded PR. On failure,
+stop and use read-only plan-check for the Resume Routing diagnostic. Never
+reset or approve to repair a failed pin. Keep the existing PR lookup and
+recovery checks even on success. Keep bootstrap, baseline, test-first, lane, visual, acceptance,
 review, documentation, release, PR holds, draft, recovery, babysit and
 label gates.
