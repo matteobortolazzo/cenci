@@ -118,5 +118,15 @@ Demo.
     assert not run(*pin, rc=1)
     pipeline('execute', '--use-authorization', digest, rc=1)
     assert dirty.read_text() == 'keep on resume'
+    file.write_text(file.read_text().removesuffix('drift\n'))
+    pipeline('review')
+    assert json.loads(run(*pin))['pipeline']['stage'] == 'reviewed'
+    pipeline('finalize')
+    assert json.loads(run(*pin))['pipeline']['stage'] == 'finalized'
+    pipeline('artifact', '--pr', 'https://github.com/cenci-native/fixture/pull/7', '--pr-number', '7')
+    # A concurrent publisher can finish after discovery. The same bytes
+    # remain authorized, but a second run may no longer continue.
+    assert not run(*pin, rc=1)
+    assert dirty.read_text() == 'keep on resume'
     print('PASS: installed pipeline held, released, executed, reattached and rejected drift')
 PY
