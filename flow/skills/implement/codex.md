@@ -1,6 +1,13 @@
 # Codex implement procedure
 
-Planning-request Plan-mode self-check first for interactive requests: before any other interactive planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/<ticket>-<slug>.md`, target `<ticket>`, or the task slug as target in ticketless mode, where the artifact keeps the ticketless plan file name). A validated `--plan-only` dispatch takes the finite branch immediately below instead and never returns to the interactive procedure.
+Planning-request Plan-mode self-check first for explicit Plan and ticketless requests: before any other interactive planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/<ticket>-<slug>.md`, target `<ticket>`, or the task slug as target in ticketless mode, where the artifact keeps the ticketless plan file name). Default-mode standalone tickets instead follow **Direct implementation** in `direct.md`, including saved-plan launches. A validated `--plan-only` dispatch takes the finite branch immediately below instead and never returns to the interactive procedure.
+
+## Direct implementation
+
+Follow `direct.md` for the ticket exception, then join this file only at
+the execution step it names. Use `native-tools.md` and `native-roles.md`
+on all routes before the first shared step. These adapters override Claude
+tool names, scratch commands and file-based planning delegation.
 
 **Worker assignment.** After the applicable dispatcher refusals and runtime
 preflight (including checkpoint verification on apply), before delegation,
@@ -180,6 +187,7 @@ title and requirements to resolve `isUiTicket` and pass that flag to the planner
 unreadable classification input stops planning for repair rather than defaulting false.
 Also before delegating the planner, discover the repository's documentation conventions: run `bash "${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" discover "<abs-repo-root>"` (read-only; prints paths and classification lines only; keep stderr separate in memory) and pass its stdout verbatim to the planner as a `Documentation discovery:` block. Any non-zero exit, or empty stdout, means discovery is unavailable: pass `Documentation discovery: unavailable (<reason>)`, never a hard stop. The planner never runs the script; it fills the plan's `### Documentation Routing` section from the block, and a re-plan after a stale or unknown draft re-runs discovery.
 When `Documentation discovery:` reports `convention: none`, present its `recommend:` block as a recommendation under `### Documentation Routing`, never as a migration step in `### Files to Modify`.
+In explicit Plan mode resolve Phase 1 Steps A–C once, read-only, before planner delegation. Pass the resolved autonomy. In lean ticket planning use the shared self-answer and stop classes, sizing and escalation criteria, showing decisions and unresolved questions in the conversation only. Never persist, self-approve, post evidence, release Working, start refinement or implement in Plan mode, even when a shared step below would write. This overrides all such instructions. For interactive planning use the following rule.
 Apply `agents/planner.md`'s shared question selection in interactive mode: resolve entailed and repo-grounded choices, record them as `auto-adopted:` with rationale (and the main alternative for judgment calls), and ask only unresolved or consequential questions through the client's available user-input mechanism. Allow zero questions; never fill a quota or reopen settled answers. Preserve the planner's security, irreversibility, scope, and acceptance-criterion stop rules. These resolutions do not post GitHub decision comments or change the plan's `approval` value.
 An open native blocking dependency is a hard stop before any mutation: check the ticket's `blockedBy` (`gh issue view <ticket> --json blockedBy`) and, if any entry is `OPEN` or otherwise unresolvable, stop immediately, naming every blocking ref and its state (a `gh` that rejects the field is a capability gap — that case warns once and proceeds instead) — no plan persisted, no ticket claim, no worktree; re-run once the blockers close. `apply` runs the identical check again as its own first step once `verify` has passed, before it persists the plan file, initializes the checkpoint, creates the worktree, or writes any label (the plan file and checkpoint were already written by the persist step, so here those two mean registering the verified plan with `cenci pipeline` and advancing the checkpoint): a blocker linked after `/plan` returned would otherwise sail straight into every mutation this gate exists to prevent, and an approved plan is not evidence the dependency is still clear. On that path report whatever assignee and labels an earlier run already left on the ticket rather than claiming the run stopped before the ticket was claimed, and say that nothing later in the run will reconcile them.
 Split-child provenance for this gate is derived the same way `skills/refine/codex.md`'s
@@ -306,7 +314,7 @@ before presenting the plan if rendering fails. Persist keeps the approved plan
 bytes.
 Then return an approved plan in the conversation; Plan mode writes no file, checkpoint or label.
 Stop before mutations: after approval the next normal-mode turn in this same session runs only `codex-runtime`'s persist step (`$cenci:implement persist <ticket>`), which writes `.plans/<ticket>-<slug>.md` only once it contains all three required headings (`## Ticket Details`, `## Implementation Plan`, `## Architectural Context` — the `requiredPlanSections` list in `watch/internal/pipeline/planfile.go`) and then the checkpoint; if any heading is missing it stops the persist step with no artifact write and leaves any existing checkpoint unchanged, reporting the missing heading(s). The artifact shape is defined only in `codex-runtime`'s Persist step. A missing heading is a hard stop: stop before the checkpoint/label mutations. Then tell the user to continue with `cenci run implement apply <ticket> --agent codex` (or `$cenci:implement apply <ticket>` in the same session), which is also how a saved plan resumes after a crash.
-This interactive procedure has no autonomous approval path: `/plan` always stops before
+This explicit Plan procedure has no autonomous approval path: `/plan` always stops before
 mutations and returns the plan in the conversation for a human to approve, so
 every plan it persists is recorded `held` by the new-plan apply's
 `cenci pipeline plan <id> --authorization held --hold-reason interactive` call and needs no value branch
@@ -360,6 +368,12 @@ Guard canary preflight (ticket and ticketless apply alike; ticketless mode skips
 **Pipeline lifecycle (ticket mode).**
 In ticket mode apply records this `cenci pipeline` lifecycle, in this order, each call at the step that names it below:
 1. `cenci pipeline prepare <id>`
+   After successful prepare, require SKILL.md **Ticket Ownership**, including
+   the draft reservation or normal publication check. Use the digest-verified
+   **Draft handoff** limit even when apply has no live flag. Then run
+   `cenci pipeline label <id> --transition working` to verify exclusive
+   ownership and claim only if unassigned. Stop on failure before plan
+   registration, approval or worktree mutation. Direct runs already did this.
 2. `cenci pipeline plan <id>` (a new-plan apply runs `cenci pipeline plan <id> --authorization held --hold-reason interactive`; a saved-plan apply passes no `--authorization` flag, so the recorded authorization is left unchanged)
 3. `cenci pipeline plan <id> --approve` (takes no `--authorization` kind: an attended apply releases a `held` plan and records `human`, an unattended one refuses a `held`, changed or unrecorded plan and the user is told to run `cenci dispatch approve <id>`)
 4. `cenci pipeline artifact <id> --plan <plan-path>` (the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result (the picked file after a `multiple` choice) on a saved-plan apply); either way the path must equal `resolved.planPath`
@@ -372,7 +386,7 @@ Every one of these calls stops the run on a non-empty `errors[]` and reports the
 A call that exits non-zero, or prints empty or unparseable output, stops the run the same way and reports its stderr; this covers the re-plan `cenci pipeline reset <id>` too.
 On a resume the monotonic `plan --approve` and `execute` calls run unchanged and return no-op `warnings[]`; show them in the status update and never treat them as failures.
 
-In normal apply mode `verify` has already proved the persisted plan: a new-plan apply uses the file the persist step wrote at `resolved.planPath` and apply never rewrites it, while a saved-plan apply registers `plan-check`'s file only when it equals `resolved.planPath` (the identity rule in the resume routing block). The three-heading check ran in the persist step, so apply neither writes the plan nor repeats that check. In ticket mode run `cenci pipeline prepare <id>`, `cenci pipeline plan <id>` (run `cenci pipeline plan <id> --authorization held --hold-reason interactive` on a new-plan apply; a saved-plan apply passes no `--authorization` flag), `cenci pipeline plan <id> --approve` and `cenci pipeline artifact <id> --plan <plan-path>` in that order, where `<plan-path>` is the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result (the picked file after a `multiple` choice) on a saved-plan apply.
+In normal apply mode `verify` has already proved the persisted plan: a new-plan apply uses the file the persist step wrote at `resolved.planPath` and apply never rewrites it, while a saved-plan apply registers `plan-check`'s file only when it equals `resolved.planPath` (the identity rule in the resume routing block). The three-heading check ran in the persist step, so apply neither writes the plan nor repeats that check. In ticket mode run `cenci pipeline prepare <id>`, Ticket Ownership (including `cenci pipeline label <id> --transition working`), `cenci pipeline plan <id>` (run `cenci pipeline plan <id> --authorization held --hold-reason interactive` on a new-plan apply; a saved-plan apply passes no `--authorization` flag), `cenci pipeline plan <id> --approve` and `cenci pipeline artifact <id> --plan <plan-path>` in that order, where `<plan-path>` is the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result (the picked file after a `multiple` choice) on a saved-plan apply.
 If a new-plan apply's `plan` call exits 2 because the installed `cenci` does not know `--hold-reason`, retry it once without that flag so the plan is still recorded `held`; that record reads `reason unrecorded`, and the status update names the refusal.
 Then advance the checkpoint before any worktree call, after running the **Goal lifecycle** create step (`<path>` is `verify`'s repo-relative `planPath`) and passing its outcome as `--goal`: `checkpoint.mjs advance` to `worktree` on a new-plan apply, or to `verify`'s `nextPhase` on an attach route, never `init` (the persist step already initialized it, and a compatible `init` returns the existing state unchanged), so a crash after this point resumes through the attach route.
 Then create the worktree: in ticket mode run `cenci pipeline worktree <id> --slug <slug>` (the `.worktrees/<id>-<slug>` naming), or `cenci pipeline worktree <id> --attach <worktreePath>` instead of `--slug` on an attach route, which applies only when `pipeline.worktreeRegistered` is true; ticketless mode creates it with git directly under `.worktrees/`.
@@ -381,7 +395,7 @@ When `pipeline.worktreePath` is non-empty but `pipeline.worktreeRegistered` is f
 The crashed run's uncommitted changes are never stashed, reset, checked out over or discarded by the root agent or any worker.
 In both modes run **Verify the target checkout** from `worktrees` before bootstrap
 or delegation. On failure, stop at the worktree checkpoint and leave the files intact.
-Then run `cenci pipeline execute <id>` (ticket mode), before the baseline gate.
+Then run `cenci pipeline execute <id>` (ticket mode), before the baseline gate. Direct execution already ran the pinned execute command from `direct.md` and skips this call.
 Before the baseline gate, in both modes, set the shell tool working directory to the verified `<abs-worktree-path>` and bootstrap the worktree with `sh "${PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh"`, which copies the gitignored files `worktreeBootstrap` lists and runs its optional setup command. On an attach route whose `git -C <worktreePath> status --short` is non-empty (a non-zero exit from it counts as non-empty, never as clean), pass `--skip-setup` and print `Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run` (never when the status is `unset`); the script then copies only missing entries and runs no setup. The last stdout line is always `BOOTSTRAP_STATUS=`, and a setup failure also prints `BOOTSTRAP_LOG=<absolute path>` just before it; match it together with the exit code and fail closed. `BOOTSTRAP_STATUS=unset` → proceed silently; `BOOTSTRAP_STATUS=done` → relay the script's notice lines and proceed; `BOOTSTRAP_STATUS=refused` → stop as **bootstrap refused**; `BOOTSTRAP_STATUS=setup-failed` → stop as **bootstrap setup failed**, locating the failing detail in the `BOOTSTRAP_LOG` file with the client's search tool; an exit code that disagrees with the last line, a missing last line, a last line that is not one of the four statuses, or a non-zero exit with no `BOOTSTRAP_STATUS=` line → stop as **bootstrap could not run** (a script/config error, e.g. missing `jq`, malformed `worktreeBootstrap`). Any of the three: run `checkpoint.mjs block`, leave the goal as it is (**Goal lifecycle** stop step), retain the worktree and branch, report the distinct diagnostic plus its captured output, and tell the user to fix the bootstrap and re-run `cenci run implement apply`.
 On an attach route run the baseline gate only when `git -C <worktreePath> status --short` is empty; otherwise print `Baseline gate: skipped — resumed worktree has <m> uncommitted files from the crashed run` and proceed.
 Then run the baseline gate: resolve affected projects
@@ -512,6 +526,12 @@ current callers. This is bounded to new code — never a repo-wide duplication s
 Any consolidation made here is covered by the same Completed-Change Verification run as the rest of the
 phase — it runs once, after this check, never before it — and a reported near-duplicate is recorded for review
 visibility only, never tracked or turned into a Followup ticket.
+At review entry apply Phase 6 + 7's **Shared Context** via native-tools.md.
+Use one verified RUN_DIR throughout. Include committed branch changes,
+staged and unstaged edits and untracked files even on resumed reviews.
+Keep commands, scope and output paths explicit. A failed or truncated
+capture stops review. Give the acceptance role the shared table format.
+
 Then, before any code review, run the acceptance review: at its entry, in ticket mode, run `cenci pipeline review <id>`, then delegate the `acceptance-reviewer`
 role with the ticket body, its design record (the persisted plan) and the diff — never the
 diff alone — and persist its `## Acceptance Review` table; compute the verdict with
@@ -546,6 +566,17 @@ as one neutral line plus the file or area; never file contents, configuration va
 or raw command output, which takes precedence over carrying any finding verbatim. When the
 predicate is false every gate keeps asking through the client's available user-input mechanism.
 The setup failures stay stop-and-report.
+After acceptance passes, apply Phase 6 + 7 **Review Path Classification**,
+including mandatory full review cases. For each required code, security
+and silent-failure review use a separate native `critical-reviewer` with
+the corresponding scope, evidence and shared action rules. Respect
+reviewConcurrency and available slots. Include Documentation Routing and
+trigger specialist review where required. Keep every required review even
+when serialized. Use the runtime missing-role fallback only for missing
+roles, never for a model error. Use a bounded worker for the lessons
+collector when absent, with the installed lessons-collector instructions.
+Report fallbacks without creating a checkpoint on the direct route.
+
 Then run the configured reviews. A reviewer's finding is a claim, not evidence — per Anthropic's
 Opus 5.5 guidance for subagent fan-out, when a subagent reports back, check its evidence before you accept it:
 before delegating or applying any fix for a Must Fix, Critical, or High finding, read the cited
@@ -883,5 +914,5 @@ that does not decode as one object with a known `outcome` (an older `cenci` that
 a missing binary, auth or network trouble) is classified `unknown` and reported the same
 not-watched way, without failing the run; its reason is the exit code and first stderr
 line. The not-watched report is session output only: no PR or issue comment is posted for any
-outcome. Never force-push or bypass
+outcome. After every normal arm outcome, run Phase 9’s **Labels** transition last, verify it and complete the checkpoint. On failure report the open PR and block at `pr`. Never force-push or bypass
 security/design/approval gates.

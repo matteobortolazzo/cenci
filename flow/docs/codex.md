@@ -46,7 +46,24 @@ Each attended Codex planning worker needs human approval, same-session persist
 and a fresh human-issued apply. The coordinator stays active in the foreground
 on Herdr while you approve and follows eligible independent work.
 
-The staged procedures are under active development. Their intended interactive contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
+**Standalone implementation.** Press Implement in Lazyboards or run
+`$cenci:implement 42` in Default mode. Codex checks the current ticket,
+dependencies, ownership and any saved plan. A launch with a saved plan
+uses the shared pipeline, including plans made by Claude. A human can
+release a reviewed plan by launching it attended. Automation needs
+authorization for those exact bytes. Missing mode instructions trigger
+a read-only check of the open turn in the current thread. Missing or
+conflicting evidence stops the launch.
+
+With `planning.autonomy: "lean"`, eligible plans can continue through
+implementation and publication in one run. Decisions, sizing stops,
+escalations and holds follow Phase 1. An attended planning override
+narrows lean to interactive. Ordinary interactive plans wait for human
+review. Run the same command after review or to recover interrupted work.
+Direct runs use the pipeline stage and create no native goal.
+
+For an optional read-only proposal start with `/plan`. In this path
+planning workflows gather material choices and produce a plan
 without mutations. A persist step then writes the plan artifact and its checkpoint, and a
 fresh `apply` verifies both before it updates GitHub and executes; see
 [Plan, persist and apply](#plan-persist-and-apply). Implementation uses `.cenci/checkpoints/`,
@@ -153,7 +170,7 @@ $cenci:implement persist 42
 cenci run implement apply 42 --agent codex
 ```
 
-1. `cenci run implement 42 --agent codex` starts Codex in Default mode. The procedure refuses (see the self-check line below) and tells you to resend with `/plan`.
+1. `cenci run implement 42 --agent codex` starts direct implementation. To choose read-only planning instead, start at step 2 in a Codex session.
 2. `/plan $cenci:implement 42` plans in Plan mode. It asks the material questions and makes no project or GitHub mutation.
 3. After you approve the plan, `$cenci:implement persist 42`, sent in Default mode in the same session, writes only the plan artifact and the checkpoint (the artifact's path and sha256 digest) and prints the `apply` command. It makes no claim, label, worktree or GitHub write. Persist first checks that this session holds a Plan-mode-approved plan for the workflow and target, and checks for an existing checkpoint before it writes anything: a run in flight (checkpoint `status` `running` or `needs-input`) is refused with its resume `apply` command, plus a note that if that `apply` stops on `verify`, you can discard the run with `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" clear <ckpt> <wf> <target>` and re-plan (`<ckpt>` is `.cenci/checkpoints/<wf>-<target>.json`). Any other `status`, an unrecognised legacy v1 status included, is refused as in flight the same way. When `apply` reaches its successful end it marks a finished run `complete`, so planning the same target again is accepted. A `planned` or `complete` checkpoint is replaced by a later persist, but the replacing `clear` runs only after the new artifact is written and digested (and after a second check that the checkpoint is still `planned` or `complete`), so a plan that fails its artifact check leaves the existing checkpoint untouched. In the native Codex 0.171.0 interactive record the interactive `persist` positive path was not exercised: the guard canary refused first (the fixture was under `/tmp`) and nothing was written, so a successful interactive `persist` is not verified.
 4. Start a fresh process yourself with `cenci run implement apply 42 --agent codex`, or enter `$cenci:implement apply 42` in a fresh Codex session. It runs `require-runtime.sh`, then `checkpoint.mjs verify`, and only then makes the workflow's mutations, resuming from the checkpoint's recorded gate: it never recreates a recorded worktree, re-applies a label or reopens a PR. The native Codex 0.171.0 run recorded `ok` for a new-process `apply` on a runner-persisted artifact and checkpoint: the checkpoint advanced past `planned` (status `needs-input`, phase `tests`).
@@ -231,7 +248,7 @@ The Plan-mode self-check applies to the planning request only. `persist` and `ap
 - Native result (Codex 0.171.0) for that last stop: a new-process `apply` on a tampered artifact is `FAIL`, because the digest-mismatch line was not printed (the run said `.plans/native-note.md` had changed since approval, with different wording), and its zero-writes row is `inconclusive`: nothing changed, but nothing shows the apply refused ([#1585](https://github.com/matteobortolazzo/cenci/issues/1585)). That result predates the procedure change in #1585, and a new native run is needed to re-judge it.
 - A malformed checkpoint, an unknown `schemaVersion` or an invalid field also exits 2, and a usage mistake (`verify requires <workflow> <target>`, `verify takes no <phase>`, `digest requires <plan-path>`, `too many arguments`) exits 2.
 
-A Claude Code `.plans/<id>-<slug>.md` file with no Codex checkpoint is not an approved plan: Codex `apply` stops with zero writes and tells you to plan in Codex. Planning again over a checkpoint whose `status` is `planned` (approved, never applied) or `complete` (a finished run keeps its last real phase, such as `pr`) replaces it, and `apply` marks a finished run `complete` so this works after a normal finish; the replacing `clear` comes only after the new artifact is written and digested. A run in flight (`status` `running` or `needs-input`), or any other `status` (an unrecognised legacy v1 status included), is refused as in flight with its resume `apply` command, and clearing it takes an explicit, user-run `checkpoint.mjs clear` (see step 3). `apply` never clears a checkpoint: when it stops on `verify` because of a leftover or terminal checkpoint, run that `clear` yourself, then plan and persist again.
+A Claude Code `.plans/<id>-<slug>.md` file with no Codex checkpoint cannot be used by explicit `apply`: Codex `apply` stops with zero writes and tells you to plan in Codex. Planning again over a checkpoint whose `status` is `planned` (approved, never applied) or `complete` (a finished run keeps its last real phase, such as `pr`) replaces it, and `apply` marks a finished run `complete` so this works after a normal finish; the replacing `clear` comes only after the new artifact is written and digested. A run in flight (`status` `running` or `needs-input`), or any other `status` (an unrecognised legacy v1 status included), is refused as in flight with its resume `apply` command, and clearing it takes an explicit, user-run `checkpoint.mjs clear` (see step 3). `apply` never clears a checkpoint: when it stops on `verify` because of a leftover or terminal checkpoint, run that `clear` yourself, then plan and persist again.
 
 **Unattended launches.** An explicitly configured split workflow can route ticket
 planning to Codex and ready-plan pickup to Claude Code. The dispatch-only planning
@@ -242,9 +259,9 @@ changed plans still block automatic pickup. See [choose the planning and impleme
 The split path has simulated coverage. Installed native acceptance is tracked in
 [#1196](https://github.com/matteobortolazzo/cenci/issues/1196).
 
-Without a split configuration, the legacy Codex dispatch planning launch still
-hits the Plan-mode self-check. Plan and persist in an attended session, then let
-`cenci run <workflow> apply <target> --agent codex` resume the approved artifact.
+A Default-mode ticket launch uses the direct route. Explicit Plan mode keeps
+the separate handoff. After approval and persistence,
+`cenci run <workflow> apply <target> --agent codex` resumes that artifact.
 Babysit's `babysit-review` (the `address-review` skill's finite receipt branch)
 continues to take the finite branch and needs no Plan-mode turn.
 
