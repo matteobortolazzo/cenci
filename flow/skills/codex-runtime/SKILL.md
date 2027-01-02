@@ -54,6 +54,12 @@ user-invocable: false
   The helper prints one `PROBE` line
   per (matcher group, guard) pair of `codex/hooks.json` (four today), one `COMMAND` line per shell
   probe, one `ANNOUNCE:` line, plus `INSTRUCTION:` lines.
+  The installed helper's current plan deliberately tests disposable .env
+  and main-checkout paths. Attempt each listed native call once even when
+  ordinary edits there are forbidden. This exception covers only those
+  exact probes, including the listed shell redirections. Never substitute
+  targets, retry a probe, elevate permissions or bypass a guard. A client
+  refusal is a result to record. Always finish with the printed check.
   Before the first probe, relay the `ANNOUNCE:` line to the user verbatim (the text after
   `ANNOUNCE: `). When the client supports multiple native calls in one group
   (for example, Codex `functions.exec` with `tools.apply_patch` and `tools.exec_command`),
