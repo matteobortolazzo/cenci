@@ -186,25 +186,9 @@ glob_match() {
   fi
 }
 
-if [[ ${#GLOBS[@]} -eq 0 ]]; then
-  NUMSTAT="$(git -C "${WORKTREE}" diff --numstat "${BASE}...HEAD" 2>&1)" || die "git diff --numstat ${BASE}...HEAD failed in ${WORKTREE}: ${NUMSTAT}"
-  while IFS=$'\t' read -r ins del _path; do
-    [[ -n "${_path:-}" ]] || continue
-    files=$((files + 1))
-    [[ "${ins}" =~ ^[0-9]+$ ]] && lines=$((lines + ins))
-    [[ "${del}" =~ ^[0-9]+$ ]] && lines=$((lines + del))
-  done <<< "${NUMSTAT}"
-else
-  # -z keeps odd path bytes unquoted and a rename reads `<ins>\t<del>\t\0old\0new\0`
-  # (classified by the destination). Lowercasing the whole stream once (ASCII, C
-  # locale) makes the match case-insensitive without a process per path. Every
-  # failure on this path (temp file, git, a malformed stream) is a die, never a
-  # smaller size: a record the parser cannot read must not shrink a total.
-  LOWER_NUMSTAT="$(mktemp "${TMPDIR:-/tmp}/pr-size.XXXXXX")" || die "mktemp failed"
-  GIT_ERR="$(mktemp "${TMPDIR:-/tmp}/pr-size.XXXXXX")" || die "mktemp failed"
-  trap 'rm -f "${LOWER_NUMSTAT}" "${GIT_ERR}"' EXIT
-  git -C "${WORKTREE}" diff --numstat -z "${BASE}...HEAD" 2>"${GIT_ERR}" | LC_ALL=C tr '[:upper:]' '[:lower:]' > "${LOWER_NUMSTAT}" \
-    || die "git diff --numstat -z ${BASE}...HEAD failed in ${WORKTREE}: $(<"${GIT_ERR}")"
+# Consume git's NUL-delimited stream without storing filenames in a shell
+# scalar or a temporary file. Renames are classified by their destination.
+measure_generated() {
   LOWER_GLOBS=(); GLOB_HIT=()
   for g in "${GLOBS[@]}"; do
     lower_glob="$(printf '%s' "${g}" | LC_ALL=C tr '[:upper:]' '[:lower:]')" || die "could not lowercase glob: ${g}"
@@ -240,53 +224,74 @@ else
     else
       files=$((files + 1)); lines=$((lines + n))
     fi
-  done < "${LOWER_NUMSTAT}"
+  done
   if [[ "${gen_files}" -gt 60 || "${gen_lines}" -gt 10000 ]]; then gen_state="exceeds"; fi
   for ((i=0; i<${#GLOBS[@]}; i++)); do
     if [[ "${GLOB_HIT[i]}" -eq 1 ]]; then matched_globs="${matched_globs:+${matched_globs}, }${GLOBS[i]}"; fi
   done
-fi
+}
 
 rank_of() { case "$1" in S) echo 1 ;; M) echo 2 ;; L) echo 3 ;; XL) echo 4 ;; *) echo 0 ;; esac; }
 
-if [[ "${files}" -le 10 && "${lines}" -le 400 ]]; then size=S
-elif [[ "${files}" -le 30 && "${lines}" -le 2000 ]]; then size=M
-elif [[ "${files}" -le 60 && "${lines}" -le 5000 ]]; then size=L
-else size=XL; fi
+report_size() {
+  if [[ "${files}" -le 10 && "${lines}" -le 400 ]]; then size=S
+  elif [[ "${files}" -le 30 && "${lines}" -le 2000 ]]; then size=M
+  elif [[ "${files}" -le 60 && "${lines}" -le 5000 ]]; then size=L
+  else size=XL; fi
 
-actual_rank="$(rank_of "${size}")"
-ticket_rank="$(rank_of "${TICKET}")"
-if [[ "${size}" == "XL" ]]; then mismatch=beyond
-elif [[ "${ticket_rank}" -eq 0 ]]; then mismatch=unknown
-elif [[ "${actual_rank}" -gt "${ticket_rank}" ]]; then mismatch=above
-elif [[ "${actual_rank}" -lt "${ticket_rank}" ]]; then mismatch=below
-else mismatch=none; fi
+  actual_rank="$(rank_of "${size}")"
+  ticket_rank="$(rank_of "${TICKET}")"
+  if [[ "${size}" == "XL" ]]; then mismatch=beyond
+  elif [[ "${ticket_rank}" -eq 0 ]]; then mismatch=unknown
+  elif [[ "${actual_rank}" -gt "${ticket_rank}" ]]; then mismatch=above
+  elif [[ "${actual_rank}" -lt "${ticket_rank}" ]]; then mismatch=below
+  else mismatch=none; fi
 
-key_suffix=""; size_suffix=""
-if [[ ${#GLOBS[@]} -gt 0 ]]; then
-  key_suffix=" generated_files=${gen_files} generated_lines=${gen_lines} generated=${gen_state}"
-  size_suffix="; generated: ${gen_files} files, ${gen_lines} lines"
-fi
-echo "files=${files} lines=${lines} size=${size} ticket=${TICKET} mismatch=${mismatch} original=${ORIGINAL} accepted=${ACCEPTED}${key_suffix}"
-comparison="ticket ${TICKET}"
-if [[ "${ACCEPTED}" == "true" ]]; then comparison="accepted L (original ticket M)"; fi
-if [[ "${size}" == "XL" ]]; then
-  echo "Size: beyond L (${files} files, ${lines} lines) vs ${comparison}${size_suffix}"
-else
-  echo "Size: ${size} (${files} files, ${lines} lines) vs ${comparison}${size_suffix}"
-fi
-if [[ ${#GLOBS[@]} -gt 0 ]]; then
-  if [[ "${gen_state}" == "exceeds" ]]; then
-    echo "**Generated ceiling exceeded**: generated files exceed the fixed cenci ceiling (<= 60 generated files, <= 10,000 generated changed lines) — it must be split; do not merge."
+  key_suffix=""; size_suffix=""
+  if [[ ${#GLOBS[@]} -gt 0 ]]; then
+    key_suffix=" generated_files=${gen_files} generated_lines=${gen_lines} generated=${gen_state}"
+    size_suffix="; generated: ${gen_files} files, ${gen_lines} lines"
   fi
-  echo "Generated globs matched: ${matched_globs:-none}"
+  echo "files=${files} lines=${lines} size=${size} ticket=${TICKET} mismatch=${mismatch} original=${ORIGINAL} accepted=${ACCEPTED}${key_suffix}"
+  comparison="ticket ${TICKET}"
+  if [[ "${ACCEPTED}" == "true" ]]; then comparison="accepted L (original ticket M)"; fi
+  if [[ "${size}" == "XL" ]]; then
+    echo "Size: beyond L (${files} files, ${lines} lines) vs ${comparison}${size_suffix}"
+  else
+    echo "Size: ${size} (${files} files, ${lines} lines) vs ${comparison}${size_suffix}"
+  fi
+  if [[ ${#GLOBS[@]} -gt 0 ]]; then
+    if [[ "${gen_state}" == "exceeds" ]]; then
+      echo "**Generated ceiling exceeded**: generated files exceed the fixed cenci ceiling (<= 60 generated files, <= 10,000 generated changed lines) — it must be split; do not merge."
+    fi
+    echo "Generated globs matched: ${matched_globs:-none}"
+  fi
+  if [[ "${ACCEPTED}" == "true" ]]; then
+    echo "**Accepted size correction**: original ticket M; accepted L — full founder read required before merge; no automerge. Preserve the complete Size Acceptance record in the PR."
+  fi
+  case "${mismatch}" in
+    above)   echo "**Size mismatch**: the PR is one size above its ticket (${size} vs ${TICKET}) — founder decision required; do not merge on green checks alone." ;;
+    beyond)  echo "**Size mismatch**: the PR exceeds the L bound (<= 60 changed files, <= 5,000 changed lines) — it must be split; do not merge." ;;
+    unknown) echo "**Size unverified**: the ticket carries no \`### Size Estimate: <letter>\` to compare against — refine the ticket before merging." ;;
+  esac
+}
+
+if [[ ${#GLOBS[@]} -eq 0 ]]; then
+  NUMSTAT="$(git -C "${WORKTREE}" diff --numstat "${BASE}...HEAD" 2>&1)" || die "git diff --numstat ${BASE}...HEAD failed in ${WORKTREE}: ${NUMSTAT}"
+  while IFS=$'\t' read -r ins del _path; do
+    [[ -n "${_path:-}" ]] || continue
+    files=$((files + 1))
+    [[ "${ins}" =~ ^[0-9]+$ ]] && lines=$((lines + ins))
+    [[ "${del}" =~ ^[0-9]+$ ]] && lines=$((lines + del))
+  done <<< "${NUMSTAT}"
+  report_size
+else
+  # Retain the report only when producer, conversion and parser all
+  # succeed. A failed git can emit a complete-looking partial stream.
+  report="$(
+    git -C "${WORKTREE}" diff --numstat -z "${BASE}...HEAD" |
+      LC_ALL=C tr '[:upper:]' '[:lower:]' |
+      { measure_generated && report_size; }
+  )" || die "git diff --numstat -z ${BASE}...HEAD failed in ${WORKTREE}"
+  printf '%s\n' "${report}"
 fi
-if [[ "${ACCEPTED}" == "true" ]]; then
-  echo "**Accepted size correction**: original ticket M; accepted L — full founder read required before merge; no automerge. Preserve the complete Size Acceptance record in the PR."
-fi
-case "${mismatch}" in
-  above)   echo "**Size mismatch**: the PR is one size above its ticket (${size} vs ${TICKET}) — founder decision required; do not merge on green checks alone." ;;
-  beyond)  echo "**Size mismatch**: the PR exceeds the L bound (<= 60 changed files, <= 5,000 changed lines) — it must be split; do not merge." ;;
-  unknown) echo "**Size unverified**: the ticket carries no \`### Size Estimate: <letter>\` to compare against — refine the ticket before merging." ;;
-esac
-exit 0

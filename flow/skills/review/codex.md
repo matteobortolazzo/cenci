@@ -1,5 +1,9 @@
 # Codex review procedure
 
+Resolve `${PLUGIN_ROOT}` two levels above this installed skill directory.
+Substitute its quoted absolute path in every command, including after a
+worktree change. Never rely on an exported variable or the consumer checkout.
+
 Before accepting reviews or acting on findings, apply the security and silent-failure
 triggers in the plugin's `docs/model-escalation.md`. When triggered, delegate a bounded
 second opinion to `domain-specialist` with the existing reviews and source paths;
@@ -21,7 +25,7 @@ In PR mode, grade acceptance before code: resolve the PR's ticket (`Fixes`/`Clos
 body and locate its design record (`.plans/<n>-*.md` or `.plans/done/<n>-*.md`), then delegate
 the `acceptance-reviewer` role with the ticket body, the design record and the PR — never the
 diff alone — and persist its `## Acceptance Review` table. Score it with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]` (`--ui` for a UI
+`bash "${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]` (`--ui` for a UI
 ticket: the required evidence is what `uiEvidence` in the main checkout's `.cenci/config.json`
 configures, so pass the reviewer the resolved sources (default `["gist"]`) and locales (default
 none); with `gallery` configured, gallery screenshots or an `Evidence: no gallery page: <reason>`
