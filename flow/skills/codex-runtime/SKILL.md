@@ -31,10 +31,26 @@ user-invocable: false
   - Exit codes: 0 success; 1 unexpected I/O failure, such as `write failed (EIO); the previous checkpoint is unchanged` (the previous file stays readable and no temp file is left); 2 rejection or usage error; 3 missing state. Every error is one stderr line starting `checkpoint: <path>: <problem>; <remedy>`, with no stack trace, and stdout carries the state JSON only after the write succeeded.
 - Native Codex goals follow the single **Goal lifecycle** section below; every companion's `codex.md` references its create, stop and complete steps and never restates them. On execution ambiguity, run `checkpoint.mjs block`, ask exactly one blocking question and stop (the stop step); resume from the checkpoint after the answer.
 - Prefer generated `.codex/agents/*.toml` roles. If the role file is missing, delegate to a built-in
-  worker with the same bounded role prompt and report that fallback in the checkpoint. This fallback
-  is limited to a missing role file: when a spawn fails because the role's configured model or effort
+  worker with the same bounded role prompt and report that fallback in the next checkpoint where applicable.
+  The only other case is **Acceptance role selection** below. When a role's configured model or effort
   is unavailable, stop the run and report the role, the configured value and Codex's error. Never
   substitute another model or a built-in worker for it.
+- **Acceptance role selection** (implementation, PR review and parent closure, including retries).
+  Before delegating `acceptance-reviewer`, from the verified repository root where Codex loaded its
+  roles run `node "${PLUGIN_ROOT}/codex/planning-roles.mjs" acceptance-reviewer` using this
+  installation's absolute plugin root. Require exit 0 and exactly one `acceptance-reviewer=<status>`
+  line. Stop on errors, ambiguous role sources or conflicts with loaded settings.
+  - `legacy` identifies the exact unpinned pre-#1642 template. It forbids PR-time rows and requires
+    published screenshots even before publication. For this registered, inherited-model role alone,
+    use a fresh built-in `worker` inheriting the same model and effort. Give it the current installed
+    `templates/codex/agent-roles/acceptance-reviewer.toml` developer instructions and the caller's full
+    read-only acceptance brief. Report this compatibility choice and record
+    `--fallback acceptance-reviewer:worker` on the next checkpoint where applicable. Never create a
+    checkpoint for it. Keep every verdict gate, evidence requirement and retry limit.
+  - `current` or `different` uses the configured role, preserving custom instructions and pins.
+    Stop on an incompatible instruction or unregistered installed role. For `absent` prefer any
+    registered role and use the missing-role rule only if genuinely missing. Never rewrite a role
+    file or retry a failed spawn with a different role.
 - Guard canary preflight: Codex skips pending or untrusted plugin hooks, so an installed
   flow plugin does not prove the write guards are watching the session. Every mutating Codex
   workflow runs `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan` at the start of each normal-mode

@@ -155,8 +155,8 @@ an existing agent file; the script skips it.
 - **Truthful diagnostics.** An override stays unverified until a native Codex spawn confirms it,
   and the validator never checks model names. Nothing is substituted. If a spawn later fails because
   the configured model or effort is unavailable, the run stops and reports the role, the configured
-  value and Codex's error. The built-in-worker fallback in `codex-runtime` applies only to a missing
-  role file.
+  value and Codex's error. The built-in-worker fallback in `codex-runtime` covers missing roles and
+  the exact unpinned legacy acceptance template only.
 
 Fleet dispatch enrollment follows `### Fleet Dispatch Enrollment` in `phases/fleet-enrollment.md`.
 In a sandbox print `host-only: run cenci autonomy setup on the host` and the split-client
