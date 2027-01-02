@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,7 +31,7 @@ const (
 )
 
 func probeCodexAdapter(command, workflow, adapter string) error {
-	_, err := (Opts{Workflow: workflow}).hostCodexProfile(command, adapter)
+	_, _, err := (Opts{Workflow: workflow}).hostCodexProfile(command, adapter)
 	return err
 }
 
@@ -102,6 +103,34 @@ func probeEnv(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
 	return home
+}
+
+func TestTmuxUsesProbedCodexAndHome(t *testing.T) {
+	bin := t.TempDir()
+	home := filepath.Join(t.TempDir(), "user's profile")
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("PATH", bin)
+	installAdapter(t, home, testPluginVersion, "skills/implement/codex.md", "# implement\n")
+	program := "#!/bin/sh\n" +
+		"if [ \"$*\" = 'plugin list --json' ]; then echo '" + pluginList(goodEntry()) + "'; exit; fi\n" +
+		"printf '%s|%s|%s' \"$CODEX_HOME\" \"$CENCI_ATTENDED\" \"$1\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(program), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stale, "codex"), []byte("#!/bin/sh\necho stale\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts := noConfigOpts(t)
+	opts.Agent, opts.Workflow, opts.Ticket = "codex", "implement", "42 --plan-only"
+	opts.Unattended, opts.SandboxSet, opts.Sandbox = true, true, false
+	opts.Dir, opts.RequireExecutable = t.TempDir(), true
+	cmd := exec.Command("/bin/sh", "-c", spawnedCommand(t, opts))
+	cmd.Env = []string{"PATH=" + stale, "CODEX_HOME=" + stale, "CENCI_ATTENDED=1"}
+	got, err := cmd.CombinedOutput()
+	if err != nil || string(got) != home+"|0|$cenci:implement 42 --plan-only" {
+		t.Fatalf("tmux client = %q, err = %v", got, err)
+	}
 }
 
 func TestProbeCodexAdapterAcceptsInstalledEnabledPluginWithAdapter(t *testing.T) {

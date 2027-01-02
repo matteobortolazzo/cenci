@@ -58,20 +58,24 @@ func refuseAdapter(workflow, format string, args ...any) error {
 		append(append([]any{ErrAdapterUnavailable}, args...), workflow, codexPluginID, codexPluginID)...)
 }
 
-// hostCodexProfile returns the home checked for a built-in host workflow so
-// a Core server with a different environment can launch the verified profile.
-func (opts Opts) hostCodexProfile(command, adapter string) (string, error) {
+// Return the executable and profile together. A long-lived terminal server
+// may have started with a different PATH and CODEX_HOME.
+func (opts Opts) hostCodexProfile(command, adapter string) (string, string, error) {
 	home, err := codexHome()
 	if err != nil {
-		return "", refuseAdapter(opts.Workflow, "%v", err)
+		return "", "", refuseAdapter(opts.Workflow, "%v", err)
 	}
 	if opts.DryRun {
-		return home, nil
+		return command, home, nil
 	}
 	if opts.ProbeAdapter != nil {
-		return home, opts.ProbeAdapter(command, opts.Workflow, adapter)
+		return command, home, opts.ProbeAdapter(command, opts.Workflow, adapter)
 	}
-	return home, probeCodexAdapterAt(command, opts.Workflow, adapter, strings.TrimSpace(opts.Dir), home)
+	path, err := lookLauncher(command, opts.Dir)
+	if err != nil {
+		return "", "", refuseAdapter(opts.Workflow, "could not run %s", printable(err.Error()))
+	}
+	return path, home, probeCodexAdapterAt(path, opts.Workflow, adapter, strings.TrimSpace(opts.Dir), home)
 }
 
 // probeCodexAdapterAt verifies, before a host Codex launch is spawned, that
