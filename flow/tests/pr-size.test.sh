@@ -23,7 +23,7 @@
 #  14 `Generated globs matched:` lists only matching globs, in argument order
 #  15 renames classify by destination path; unusual path bytes are read via -z
 #  16 line order with a mismatch flag; --generated-glob without a value exits 2
-#  17 the glob path fails closed: git's reason is kept, an unusable TMPDIR and a
+#  17 the glob path fails closed: git's reason is kept, no temp files, and a
 #     malformed `-z` numstat stream (PATH shim) each exit 2 with empty stdout
 set -uo pipefail
 
@@ -399,17 +399,16 @@ assert_eq "${OUT}" "${EXPECT_ORDER}" "case16 matched-globs line sits before the 
 bash "${SCRIPT}" "${R}" main --ticket S --generated-glob >/dev/null 2>"${T}/err"; rc=$?
 assert_eq "${rc}" "2" "case16 --generated-glob without a value exits 2"
 
-# --- 17. the glob path fails closed: a git or temp-file failure never prints a size ----
+# --- 17. the glob path fails closed: a git failure never prints a size ----
 # A bad base ref with a glob exits 2, prints nothing on stdout and keeps git's reason.
 OUT="$(LC_ALL=C bash "${SCRIPT}" "${R}" no-such-ref --ticket S --generated-glob 'gen/' 2>"${T}/err")"; rc=$?
 assert_eq "${rc}" "2" "case17a bad base ref with a glob exits 2"
 assert_eq "${OUT}" "" "case17a bad base ref with a glob prints nothing on stdout"
 assert_contains "$(<"${T}/err")" "unknown revision" "case17a the die message carries git's reason"
-# An unusable temp dir cannot hold the numstat stream: exit 2, empty stdout.
+# No scratch space is needed even with generated globs.
 OUT="$(TMPDIR="${T}/no-such-tmpdir" bash "${SCRIPT}" "${R}" main --ticket S --generated-glob 'gen/' 2>"${T}/err")"; rc=$?
-assert_eq "${rc}" "2" "case17b an unusable TMPDIR with a glob exits 2"
-assert_eq "${OUT}" "" "case17b an unusable TMPDIR with a glob prints nothing on stdout"
-assert_contains "$(<"${T}/err")" "mktemp failed" "case17b the die message names the failed step"
+assert_eq "${rc}" "0" "case17b an unusable TMPDIR needs no fallback"
+assert_eq "${OUT}" "${EXPECT_ORDER}" "case17b the generated counts remain exact"
 OUT="$(TMPDIR="${T}/no-such-tmpdir" bash "${SCRIPT}" "${R}" main --ticket S 2>/dev/null)"; rc=$?
 assert_eq "${rc}" "0" "case17b the no-glob path does not need a temp file"
 
@@ -421,7 +420,7 @@ SHIM_DIR="${T}/shim"; mkdir -p "${SHIM_DIR}"
 cat > "${SHIM_DIR}/git" <<SHIM
 #!/usr/bin/env bash
 for a in "\$@"; do
-  if [[ "\${a}" == "-z" ]]; then cat "${T}/numstat-stream"; exit 0; fi
+  if [[ "\${a}" == "-z" ]]; then cat "${T}/numstat-stream"; exit "\${SHIM_RC:-0}"; fi
 done
 exec "${REAL_GIT}" "\$@"
 SHIM
@@ -437,6 +436,9 @@ shim_run '1\t1\t\0old.txt\0gen/new.txt\0' ; assert_eq "${rc}" "0" "case17c shim 
 assert_eq "$(line_n "${OUT}" 1)" "files=0 lines=0 size=S ticket=S mismatch=none original=unknown accepted=false generated_files=1 generated_lines=2 generated=within" "case17c shim sanity: the rename is classified by its destination"
 shim_run '-\t-\tgen/img.bin\0' ; assert_eq "${rc}" "0" "case17c shim sanity: a binary record (- counts) is accepted"
 assert_eq "$(line_n "${OUT}" 1)" "files=0 lines=0 size=S ticket=S mismatch=none original=unknown accepted=false generated_files=1 generated_lines=0 generated=within" "case17c shim sanity: the binary record counts one generated file, zero lines"
+SHIM_RC=1 shim_run '3\t1\tsrc/a.txt\0'
+assert_eq "${rc}" "2" "case17c failed git after a valid record exits 2"
+assert_eq "${OUT}" "" "case17c partial counts withheld on late failure"
 for malformed in \
   '1\t1\t\0old.txt\0' \
   '1\t1\t\0' \

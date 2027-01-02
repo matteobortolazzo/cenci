@@ -36,7 +36,9 @@ this field. Run it under Claude as:
 sh "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/resolve-babysit-interval.sh"
 ```
 
-(under Codex, `${PLUGIN_ROOT}` replaces `${CLAUDE_PLUGIN_ROOT}`); pass the affected
+In Codex, substitute the quoted absolute plugin root two levels above this
+installed skill directory for both `${PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_ROOT}`.
+Do not rely on an exported variable. For both clients, pass the affected
 project's slug for a monorepo, no slug for a single-repo top-level lookup. Non-empty output →
 use it as `<interval>`; empty output (field unset, or no config file) → omit `--interval`
 entirely and let `cenci babysit` apply its built-in `15m` default. An explicit second argument
