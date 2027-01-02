@@ -16,6 +16,22 @@ filters = re.findall(r"^jq -e -c '([^']+)'", procedure, re.M)
 assert len(filters) == 1, "expected one executable open-parent-blocker selector"
 selector = filters[0]
 
+# Codex streams the same selector. A failed fetch can still emit valid JSON.
+pipeline = next(line for line in procedure.splitlines() if line.startswith("set -o pipefail"))
+assert "rm " not in pipeline and ">" not in re.sub(r"<[^>]+>", "", pipeline)
+pipeline = pipeline.replace("<number>", "42").replace("<owner>/<repo>", "owner/repo").replace("<selector>", selector)
+for status in (0, 1):
+    mock = f"gh() {{ cat; return {status}; }}\n"
+    result = subprocess.run(["bash", "-c", mock + pipeline],
+                            input='{"blockedBy":{"nodes":[],"totalCount":0}}', text=True, capture_output=True)
+    assert (result.returncode == 0) == (status == 0), result.stderr
+    assert result.stdout.strip() == "[]"
+doc = '{"blockedBy":{"nodes":[],"totalCount":0}}'
+for invalid in ("", doc + doc, doc + "{"):
+    result = subprocess.run(["bash", "-c", "gh() { cat; }\n" + pipeline],
+                            input=invalid, text=True, capture_output=True)
+    assert result.returncode != 0, invalid
+
 def node(number, state):
     return {"number": number, "state": state,
             "url": f"https://github.com/owner/repo/issues/{number}"}

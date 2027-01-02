@@ -5,8 +5,19 @@ children. This copies the parent's native `blockedBy` relationships; the parent
 itself is a tracking issue, never an inherited blocker of its own children.
 
 Before rendering the confirmation manifest, fetch the parent's blockers once for
-the whole split. Use this run's existing validated `<number>` and `<token>` for
-scratch paths. Run each command separately and inspect its result:
+the whole split. Use this run's validated ticket number and repository.
+
+**Codex** uses this pipeline for both the initial fetch and revalidation.
+Replace `<selector>` with the exact single-quoted jq expression below,
+keeping one pair of quotes. Accept output only on pipeline exit 0.
+Keep the validated array in memory. Skip the file commands and cleanup.
+
+```bash
+set -o pipefail && gh issue view <number> --repo <owner>/<repo> --json blockedBy | jq -ecs 'if length == 1 then .[0] else error("expected one blocker response") end | <selector>' --arg repo <owner>/<repo>
+```
+
+**Claude Code** uses the existing run token for the scratch file and runs
+the fetch and selector separately, inspecting both results.
 
 ```bash
 gh issue view <number> --repo <owner>/<repo> --json blockedBy > ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-parent-blockers.json || rm -f ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-parent-blockers.json
@@ -22,7 +33,7 @@ issues; it returns `[]` successfully for no blockers or all-closed blockers.
 jq -e -c '.blockedBy | if (.nodes | type) != "array" then error("invalid blocker nodes") elif .totalCount != (.nodes | length) then error("incomplete blocker connection") elif all(.nodes[]; (.number | type) == "number" and .number > 0 and .number == (.number | floor) and (.state == "OPEN" or .state == "CLOSED") and .url == ("https://github.com/" + $repo + "/issues/" + (.number | tostring))) then [.nodes[] | select(.state == "OPEN") | .number] | unique else error("invalid blocker identity or state") end' --arg repo <owner>/<repo> ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-parent-blockers.json
 ```
 
-If the file is absent, the fetch failed, or the selector fails, retry once from
+If the Claude file is absent, the fetch failed, or the selector fails, retry once from
 the fetch; on another failure, STOP with zero writes and report the error.
 Never treat unreadable, malformed, incomplete, or unknown-state data as `[]`.
 Use the selector's actual output as the inherited blocker set in every child's
@@ -57,7 +68,7 @@ the next child or Pass 2. Report existing children and missing blocker links;
 retain the same checkpoint and body files so recovery repairs the same children
 without duplicate creates or duplicate links. A resumed apply repeats parent
 revalidation and the child link-presence check, never trusts a prior success.
-On successful completion, or on a declined confirmation with zero GitHub writes,
+Claude Code only, on successful completion or a declined confirmation with zero GitHub writes,
 remove the scratch file by its explicit path (retain it on write failure):
 
 ```bash

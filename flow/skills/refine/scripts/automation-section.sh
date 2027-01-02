@@ -9,7 +9,7 @@
 #       --key parent|K/N [--title-file <file>] --out <file>
 #   automation-section.sh insert --body <file> --section <file>
 #   automation-section.sh count --body <file>
-#   automation-section.sh revoked --comments <file>
+#   automation-section.sh revoked --comments <file|->  (- reads stdin)
 #
 # render -- carries out the refine skill's effective-grant formula for ONE
 # ticket. <registry> holds the refiner's `### Automation` registry block
@@ -123,7 +123,7 @@ usage() {
   echo "       (--title-file is required for a K/N key and rejected for parent; --child-size is allowed only with --key parent)" >&2
   echo "       automation-section.sh insert --body <file> --section <file>" >&2
   echo "       automation-section.sh count --body <file>" >&2
-  echo "       automation-section.sh revoked --comments <file>" >&2
+  echo "       automation-section.sh revoked --comments <file|->" >&2
   exit 2
 }
 
@@ -643,7 +643,7 @@ cmd_revoked() {
       *) usage ;;
     esac
   done
-  [[ -n "${comments}" && -f "${comments}" && -r "${comments}" ]] || die "comments file is not readable: ${comments:-<missing>}"
+  [[ "${comments}" == - || ( -f "${comments}" && -r "${comments}" ) ]] || die "comments file is not readable: ${comments:-<missing>}"
   command -v jq > /dev/null 2>&1 || die "jq is required to read ${comments}"
   result="$(jq -rs --arg marker "${REVOKED_MARKER}" "${JQ_REVOKED}" "${comments}" 2> /dev/null)" || die "not a valid issue comments document: ${comments}"
   case "${result}" in
