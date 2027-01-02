@@ -1673,7 +1673,13 @@ Codex adapter check does not (see its entry):
   (`${CODEX_HOME:-$HOME/.codex}/plugins/cache/cenci/cenci/<version>`) holds the
   workflow's declared adapter (`skills/<workflow>/codex.md`, or the portable
   `skills/<workflow>/SKILL.md` for Codex `babysit`) as a non-empty file. The refusal
-  names the plugin, the workflow and the remedy. Cases: `cenci@cenci` is not
+  names the plugin, the workflow and the remedy. Built-in host Implement
+  prompts for a ticket number or its saved plan also require nonempty
+  `skills/implement/direct.md` and `codex/direct-implement.mjs` in the same
+  installation. Update Flow to 1.69.21 or later if either file is missing.
+  Plan-only dispatch, explicit persist and apply, ticketless requests and
+  custom host arguments keep the ordinary adapter check.
+  Cases: `cenci@cenci` is not
   installed; it is disabled; the installed plugin lacks the declared adapter; or the
   probe cannot resolve these facts (Codex missing, failing or timing out, unparseable
   or ambiguous output, an unsafe version, a relative `CODEX_HOME`) — it fails closed.

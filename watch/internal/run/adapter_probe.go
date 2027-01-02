@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -58,9 +59,30 @@ func refuseAdapter(workflow, format string, args ...any) error {
 		append(append([]any{ErrAdapterUnavailable}, args...), workflow, codexPluginID, codexPluginID)...)
 }
 
+// Only the built-in host prompt routes ticket launches to direct.md.
+// The final plan-only token instead selects the finite dispatch adapter.
+func (opts Opts) directCodexTicket(cfg FileConfig) bool {
+	if opts.Workflow != "implement" || !slices.Equal(cfg.Agents["codex"].Workflows["implement"].Args,
+		builtinConfig().Agents["codex"].Workflows["implement"].Args) {
+		return false
+	}
+	fields := strings.Fields(opts.Ticket)
+	if len(fields) == 0 || fields[len(fields)-1] == "--plan-only" {
+		return false
+	}
+	id := strings.TrimPrefix(fields[0], "#")
+	if plan, ok := strings.CutPrefix(fields[0], ".plans/"); ok {
+		if !strings.HasSuffix(plan, ".md") || !strings.Contains(plan, "-") {
+			return false
+		}
+		id, _, _ = strings.Cut(plan, "-")
+	}
+	return isNumeric(id) && strings.Trim(id, "0") != ""
+}
+
 // Return the executable and profile together. A long-lived terminal server
 // may have started with a different PATH and CODEX_HOME.
-func (opts Opts) hostCodexProfile(command, adapter string) (string, string, error) {
+func (opts Opts) hostCodexProfile(command, adapter string, direct bool) (string, string, error) {
 	home, err := codexHome()
 	if err != nil {
 		return "", "", refuseAdapter(opts.Workflow, "%v", err)
@@ -75,14 +97,14 @@ func (opts Opts) hostCodexProfile(command, adapter string) (string, string, erro
 	if err != nil {
 		return "", "", refuseAdapter(opts.Workflow, "could not run %s", printable(err.Error()))
 	}
-	return path, home, probeCodexAdapterAt(path, opts.Workflow, adapter, strings.TrimSpace(opts.Dir), home)
+	return path, home, probeCodexAdapterAt(path, opts.Workflow, adapter, strings.TrimSpace(opts.Dir), home, direct)
 }
 
 // probeCodexAdapterAt verifies, before a host Codex launch is spawned, that
 // cenci@cenci is installed and enabled in the Codex that `command` runs and
 // that its installed plugin root holds adapter (a non-empty regular file). It
 // fails closed: every unresolvable fact refuses with ErrAdapterUnavailable.
-func probeCodexAdapterAt(command, workflow, adapter, dir, home string) error {
+func probeCodexAdapterAt(command, workflow, adapter, dir, home string, direct bool) error {
 	list, err := listCodexPlugins(command, workflow, dir, home)
 	if err != nil {
 		return err
@@ -131,8 +153,22 @@ func probeCodexAdapterAt(command, workflow, adapter, dir, home string) error {
 	if err != nil {
 		return refuseAdapter(workflow, "the installed plugin root %s is not readable (%v)", root, err)
 	}
+	if err := checkAdapterFile(root, adapter, workflow); err != nil {
+		return err
+	}
+	if direct {
+		for _, file := range []string{"skills/implement/direct.md", "codex/direct-implement.mjs"} {
+			if err := checkAdapterFile(root, file, workflow); err != nil {
+				return fmt.Errorf("update Cenci Flow for direct Codex implementation (installed %s): %w", entry.Version, err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkAdapterFile(root, adapter, workflow string) error {
 	path := filepath.Join(root, adapter)
-	info, err = os.Stat(path)
+	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return refuseAdapter(workflow, "adapter %s is missing from the installed plugin root %s", adapter, root)
 	}

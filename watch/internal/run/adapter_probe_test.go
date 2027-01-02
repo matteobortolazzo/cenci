@@ -31,7 +31,7 @@ const (
 )
 
 func probeCodexAdapter(command, workflow, adapter string) error {
-	_, _, err := (Opts{Workflow: workflow}).hostCodexProfile(command, adapter)
+	_, _, err := (Opts{Workflow: workflow}).hostCodexProfile(command, adapter, false)
 	return err
 }
 
@@ -103,6 +103,43 @@ func probeEnv(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
 	return home
+}
+
+func TestHostCodexDirectRequiresInstalledProcedureAndHelper(t *testing.T) {
+	home := probeEnv(t)
+	f := newFakeCodex(t, pluginList(goodEntry()), "", 0)
+	installAdapter(t, home, testPluginVersion, "skills/implement/codex.md", "old adapter")
+	launch := func(ticket, args, missing string) {
+		t.Helper()
+		cfg := `{"agents":{"codex":{"command":"` + f.command + `","workflows":{"implement":{` + args + `}}}}}`
+		o := runCase(t, cfg, false, func(o *Opts) {
+			o.Agent, o.Workflow, o.Ticket = "codex", "implement", ticket
+			o.SandboxSet, o.Sandbox = true, false
+		})
+		if missing == "" {
+			if o.err != nil || len(o.ctrl.windows) != 1 {
+				t.Fatalf("ticket %q: expected launch, got %v", ticket, o.err)
+			}
+			return
+		}
+		if !errors.Is(o.err, ErrAdapterUnavailable) || !strings.Contains(o.err.Error(), missing) || !strings.Contains(o.err.Error(), "update") {
+			t.Errorf("ticket %q: expected update guidance for %s, got %v", ticket, missing, o.err)
+		}
+		assertNothingSpawned(t, o)
+	}
+	const procedure, helper = "skills/implement/direct.md", "codex/direct-implement.mjs"
+	for _, ticket := range []string{"42", "#42 replan", "42 --draft-handoff", ".plans/42-task.md", ".plans/42-task.md answer-comment=23"} {
+		launch(ticket, "", procedure)
+	}
+	for _, ticket := range []string{"42 --plan-only", ".plans/42-task.md answer-comment=23 --plan-only", "persist 42", "apply 42", ".plans/task.md", "ticketless task"} {
+		launch(ticket, "", "")
+	}
+	launch("42", `"args":["custom {ticket}"]`, "")
+	installAdapter(t, home, testPluginVersion, procedure, "# direct")
+	installAdapter(t, home, testPluginVersion, helper, " \n")
+	launch("42", "", helper)
+	installAdapter(t, home, testPluginVersion, helper, "export {}")
+	launch("42", "", "")
 }
 
 func TestTmuxUsesProbedCodexAndHome(t *testing.T) {

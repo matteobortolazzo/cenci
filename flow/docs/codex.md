@@ -324,12 +324,15 @@ workflows cannot run.
   advance ci-repair attempts or mark feedback as launched, and never switches agents.
   `--dry-run` does not run the check. Sandbox launches skip it and rely on boot-time
   provisioning of the configured plugins (`provision_codex_plugins` in
-  `sandbox/lib/migrate-settings.sh`; the `sandbox.plugins` setting, default both). Known
-  limitation: the probe asks the Codex binary named by the first token of the configured
-  host command, from the `cenci` process's working directory and environment; it does not
-  apply `--profile`/`-c` flags, a project-scoped `.codex/config.toml`, or a different
-  `CODEX_HOME`/`PATH` set only in the tmux server environment, so it can pass where the
-  session's own Codex configuration would not.
+  `sandbox/lib/migrate-settings.sh`; the `sandbox.plugins` setting, default both).
+  Built-in host Implement launches for a numbered ticket or its saved plan also
+  check for nonempty `skills/implement/direct.md` and `codex/direct-implement.mjs`
+  in that installation. Update Flow to 1.69.21 or later if either is missing.
+  Plan-only dispatch, explicit persist and apply, ticketless requests and custom
+  host arguments keep the ordinary adapter check. Both tmux and Herdr launch
+  the executable and `CODEX_HOME` checked by the probe. The probe runs in the
+  requested directory using the first word of the configured host command.
+  Extra `--profile` or `-c` arguments can still change which settings Codex loads.
 - **Checkpoint contract.** The schema-v2 checkpoint (fields, phase tables, transitions,
   `init` retry-safety, legacy v1 handling, `get` and `clear`, exit codes 0/1/2/3, and the
   `.cenci/checkpoints` containment rules) is specified in

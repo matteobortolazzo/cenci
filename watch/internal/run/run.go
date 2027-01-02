@@ -465,7 +465,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	var hostProfile string
 	if !sandbox && agent == setupdefaults.AgentCodex && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
-			argv[agentAt], hostProfile, err = opts.hostCodexProfile(argv[agentAt], adapter)
+			argv[agentAt], hostProfile, err = opts.hostCodexProfile(argv[agentAt], adapter, opts.directCodexTicket(cfg))
 			if err != nil {
 				return err
 			}
