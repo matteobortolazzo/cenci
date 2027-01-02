@@ -49,8 +49,9 @@ case "${1:-}" in
     fi
     echo "publication=$mode"
     exit 0 ;;
-  worker|host) ;;
-  *) stop 'expected reserve, check, worker or host' ;;
+  worker|host) kind=draft; draft=true; state=all ;;
+  ready) kind=ready; draft=false; state=open ;;
+  *) stop 'expected reserve, check, worker, host or ready' ;;
 esac
 
 [[ $# == 8 ]] || stop 'expected <owner/repo> <pr> <base> <branch> <head-sha> <ticket> <pr-url>'
@@ -83,16 +84,17 @@ node="$(jq -ser --arg ticket "$ticket" '
   | .id | select(type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not))
 ' <<<"$issue")" || stop 'source issue identity unavailable'
 
-# Read the head *after* supervision. Refuse ambiguous branch reuse, even closed PRs.
-pulls="$(gh pr list --repo "$repo" --head "$branch" --state all --limit 2 --json number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,closingIssuesReferences)" ||
+# A draft handoff also refuses branch reuse across closed PRs. Ordinary
+# publication needs exactly one open PR on the branch.
+pulls="$(gh pr list --repo "$repo" --head "$branch" --state "$state" --limit 2 --json number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,closingIssuesReferences)" ||
   stop 'PR lookup failed'
 jq -se --arg pr "$pr" --arg base "$base" --arg branch "$branch" --arg sha "$sha" \
-  --arg url "$url" --arg ticket "$ticket" --arg node "$node" '
+  --arg url "$url" --arg ticket "$ticket" --arg node "$node" --argjson draft "$draft" '
   length == 1 and (.[0] | type == "array" and length == 1 and (.[0] |
-  (.number | type == "number" and tostring == $pr) and .state == "OPEN" and .isDraft == true
+  (.number | type == "number" and tostring == $pr) and .state == "OPEN" and .isDraft == $draft
   and .isCrossRepository == false and .baseRefName == $base
   and .headRefName == $branch and .headRefOid == $sha and .url == $url
   and (.closingIssuesReferences | type == "array")
   and any(.closingIssuesReferences[]; (.number | type == "number" and tostring == $ticket) and .id == $node)))
-' <<<"$pulls" >/dev/null || stop 'expected one source-linked open draft on the verified head'
-echo 'draft=verified'
+' <<<"$pulls" >/dev/null || stop "expected one source-linked open $kind PR on the verified head"
+echo "$kind=verified"
