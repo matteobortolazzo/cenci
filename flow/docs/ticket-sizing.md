@@ -279,6 +279,13 @@ all settled answers, before any writes. If still unresolved, report the specific
 do not create apparently M-sized children to defer the problem to planning. An honest L or
 over-L result follows the existing split and split-child escalation rules.
 
+For Codex refinement, an explicit tighter child limit also triggers recovery.
+For example, a supported range of 29–32 files and 1,445–2,193 lines exceeds
+a hard M cap of 30 files and 2,000 lines. Reconcile the uncertain rows once.
+If either upper bound remains over the cap, budget the proposed slices and
+offer parent recovery. Keep the child unchanged until the user or authorized
+coordinator chooses a route. The cap still applies to each behavioral slice.
+
 Planning copies the refinement evidence into its comparison and updates it from the
 minimum-sufficient implementation. Legacy tickets without evidence get a reconstructed
 baseline from their body and the codebase during planning; do not send them back to refinement just to add the missing section.
