@@ -8,6 +8,9 @@ canary or writes, check every numeric ticket in planning, persist, apply
 and dispatched plan-only. Use the actual client even if an attachment names
 another implementer.
 
+Before any delegation read `native-roles.md` for context gathering and role
+compatibility on every route, including read-only Plan and plan-only dispatch.
+
 ```bash
 node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> implement codex
 ```
