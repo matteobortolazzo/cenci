@@ -613,10 +613,19 @@ require_in "C7 configure/codex.md" "$configure_all" 'cenci run configure apply r
 require_in "C7 configure/codex.md" "$configure_all" 'travel in the approved-plan artifact'
 forbid_in "C7 configure/codex.md" "$configure_all" 'plan/apply checkpoint'
 forbid_in "C7 fleet-enrollment.md" "$(normalize "${ROOT}/skills/configure/phases/fleet-enrollment.md")" 'carry answers through the checkpoint'
-# Q1 (#1234): refine joins the handoff; the #1316 one-invocation procedure is gone.
+# Standalone Default mode and explicit Plan mode have distinct write boundaries.
 refine_all="$(normalize "${ROOT}/skills/refine/codex.md")"
-forbid_in "C7 refine/codex.md" "$refine_all" 'do not require a separate `/plan`'
-forbid_in "C7 refine/codex.md" "$refine_all" 'continues through preparation and apply in the same run'
+order_in "standalone refinement before the planning refusal" "$(normalize "${ROOT}/skills/refine/SKILL.md")" \
+  '**Standalone refinement**' 'standalone-mode <target>' '1. A planning request'
+require_in "standalone runtime exception" "$(normalize "$runtime")" '**Standalone refinement**'
+direct_refine="$(section "${ROOT}/skills/refine/codex.md" '## Standalone refinement')"
+order_in "standalone continuation revalidates before writes" "$direct_refine" \
+  'On every continuation' 'standalone-mode <id>' 'repeat steps 1–3' 'before any write'
+order_in "standalone refinement checks before publication" "$direct_refine" \
+  'require-runtime.sh' 'worker <id> refine codex' 'checkpoint.mjs' 'guard-canary.sh' 'Confirmation Gate'
+for phrase in 'require exactly `standalone`' 'same invocation' 'refinementConfirmBeforeApply' 'no GitHub writes' 'repeat the worker and checkpoint checks'; do
+  require_in "standalone refinement" "$direct_refine" "$phrase"
+done
 require_in "C7 refine/codex.md" "$refine_all" 'Explicit Plan mode remains read-only'
 require_in "C7 refine/codex.md" "$refine_all" '`apply` re-fetches'
 require_in "C7 refine/codex.md" "$refine_all" '`refinementConfirmBeforeApply`'

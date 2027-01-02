@@ -221,6 +221,10 @@ function cli([op, ...args]) {
     case 'revise-refine':
       count(4);
       return reviseRefinement(main, worker(a, 'refine', 'codex'), b, c, d);
+    case 'standalone-mode':
+      count(1);
+      requireValid(worker(a, 'refine', 'codex', false) === 'standalone');
+      return delegatedMode();
     case 'delegated-mode':
       count(2);
       delegatedHeader(main, a, b);

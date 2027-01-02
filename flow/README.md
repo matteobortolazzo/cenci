@@ -45,6 +45,11 @@ error handling.” If Claude receives the command as chat, it may ask for
 permission to use the skill. Approve it to continue with the same ticket,
 extra context and configured confirmation steps. No retyping is needed.
 
+In Codex Default mode, run `$cenci:refine 42` or press **R** in Lazyboards
+when Codex is the configured refiner. Standalone refinement uses the same
+question and confirmation settings as Claude Code and updates the ticket
+in the same run. Use `/plan $cenci:refine 42` for a read-only preview.
+
 The complete interactive workflow is Claude Code-only today. Codex has the portable
 engineering conventions and native workflow foundations described in
 [the Codex guide](docs/codex.md).
@@ -165,7 +170,7 @@ the issue in the same tab. You can leave the tab alone unless a decision
 requires you. The worker stages recovery packets in the shared checkout so
 terminal wrapping and scrollback limits cannot truncate the transfer.
 
-For attended Codex refinement, check the `CENCI-HANDOFF` line and use explicit
+For attended Codex refinement assigned by the coordinator, check the `CENCI-HANDOFF` line and use explicit
 `$cenci:refine persist 42` in the same session. Approval only saves the plan
 and checkpoint. In a fresh assigned Codex worker issue
 `$cenci:refine apply 42` yourself to update GitHub. Once the coordinator

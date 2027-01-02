@@ -53,12 +53,23 @@ fresh `apply` verifies both before it updates GitHub and executes; see
 generated `.codex/agents/*.toml`, and a native goal created only by a human-issued `apply` (see [Native goals](#native-goals)).
 A missing role file falls back to a built-in worker with the same bounded role prompt; an unavailable model or effort at spawn does not (see [Agent role templates](#agent-role-templates)).
 
-Attended refinement follows the same handoff. Plan mode asks the material questions, validates the
-proposal and renders it; `apply` re-fetches the ticket, runs the pre-write checks and
-writes. `refinement.confirmBeforeApply: true` restores final review in `apply`, and false
-or absent does not ask again there. Explicit `/plan` remains read-only. Automerge grants
-are separately controlled by `refinement.automerge: "off" | "eligible"`, regardless of
-planning autonomy.
+**Standalone refinement.** Run `$cenci:refine 42` in Default mode, launch
+`cenci run refine 42 --agent codex`, or press **R** in Lazyboards when Codex
+is the configured refiner. Codex asks any necessary questions, shows the
+proposal, checks the live ticket and updates GitHub in the same run.
+You can stay in Default mode throughout.
+
+As in Claude Code, `refinement.autonomy: "lean"` reduces questions.
+Unresolved decisions can still require your input. Set
+`refinement.confirmBeforeApply: true` for a final review. When false or
+absent, Codex applies the settled proposal once the checks pass.
+`refinement.automerge: "off" | "eligible"` controls automerge separately.
+
+For a read-only preview, use `/plan $cenci:refine 42`. To publish that
+proposal after approval, return to Default mode and run
+`$cenci:refine persist 42` in the same session, then `$cenci:refine apply 42`
+in a fresh session. Attended workers assigned by a coordinator still use
+this [handoff](#plan-persist-and-apply).
 
 In ticket mode, Codex implement records `cenci pipeline` stages and resumes a crashed `apply` from its recorded stage, the same table the Claude Code procedure follows. Beyond holding Codex's local goal and phase record, the checkpoint selects first-apply vs saved-plan apply only; the pipeline stage still picks the resume route.
 
@@ -133,7 +144,7 @@ and Codex adapters both have to satisfy.
 
 ## Plan, persist and apply
 
-The planning workflows (`configure`, `refine`, `implement`, `address-review`, `refactor`, `maintain`) share one handoff, specified in [`skills/codex-runtime/SKILL.md`](../skills/codex-runtime/SKILL.md) under **Approved-plan handoff**. `cenci run` no longer adds `/plan` to the prompt: Codex has no config key or flag that starts a session in Plan mode, so the workflow checks the active collaboration mode itself and does nothing outside Plan mode. A plan moves from Plan mode to a new process in three turns, with `implement` and ticket 42 as the example:
+The planning workflows (`configure`, `refine`, `implement`, `address-review`, `refactor`, `maintain`) share one handoff, specified in [`skills/codex-runtime/SKILL.md`](../skills/codex-runtime/SKILL.md) under **Approved-plan handoff**. For `refine`, this section covers explicit Plan mode and attended coordinator assignments. Standalone and delegated Default-mode refinement use their own entry checks. `cenci run` leaves the mode selection to Codex. The following example shows the three turns for `implement` and ticket 42.
 
 ```
 cenci run implement 42 --agent codex
@@ -178,8 +189,9 @@ verified evidence in a new Plan-mode proposal if approval context was lost.
 An attachment, recovery packet or artifact without a matching checkpoint
 cannot replace same-session approval or authorize `apply`.
 
-When Codex omits the mode instruction, only the registered delegated refiner
-can query `delegated-mode`. It reads its own local rollout under the Codex
+When Codex omits the mode instruction, a direct standalone refinement can
+check `standalone-mode <id>`. Only the registered delegated refiner can query
+`delegated-mode`. Each read-only check reads its own local rollout under the Codex
 sessions directory and emits only `default` for an active turn with explicit
 Default evidence. Plan, missing or conflicting evidence stops this route.
 The rollout format is covered by fixtures. It requires a client that records

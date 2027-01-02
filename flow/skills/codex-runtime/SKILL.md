@@ -96,6 +96,14 @@ user-invocable: false
 
 ## Approved-plan handoff
 
+**Standalone refinement** in `refine/codex.md` takes precedence over the
+planning self-check and handoff for a direct, unassigned Default-mode
+refinement request. If the mode instruction is absent, only the read-only
+`standalone-mode` check can establish Default mode for this route. Keep the
+runtime, worker, Guard canary and refinement policy checks. This route
+creates no plan artifact, workflow checkpoint or goal. Explicit Plan mode,
+coordinated work, `persist` and `apply` retain their own procedures.
+
 The separate **Delegated refinement** operation in `refine/codex.md`
 takes precedence over the planning self-check and three-turn handoff only
 for a direct Default-mode `$cenci:refine <target> --delegated=<handle> Apply orchestrate L stories.`

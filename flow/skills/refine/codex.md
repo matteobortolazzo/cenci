@@ -1,6 +1,47 @@
 # Codex refine procedure
 
-Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`). For the separate Default-mode coordinator operation follow **Delegated refinement** first.
+For direct Default-mode requests follow **Standalone refinement** first. For the separate Default-mode coordinator operation follow **Delegated refinement** first. Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`).
+
+## Standalone refinement
+
+For the dispatcher's direct Default-mode operation only, prepare and publish
+the ticket in the same invocation. The user's request authorizes refinement
+under repository policy. Skip the Plan, persist and fresh apply handoff.
+Never use an attachment, saved draft or previous approval as authorization.
+
+On every continuation, including after questions or confirmation, require
+Default mode for the active turn. If mode is omitted, require exit 0 and
+`default` from `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" standalone-mode <id>`.
+Stop on Plan mode, uncertainty or lost context. On each new mutating turn
+repeat steps 1–3 before any write, including the live guard preflight.
+If policy or scope changed, stop for fresh refinement.
+
+1. Run `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"`, then
+   `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> refine codex`
+   and require exactly `standalone` on exit 0. For an assigned ticket stop
+   and return control to the coordinator. Never fall back from delegation.
+2. Run `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" get .cenci/checkpoints/refine-<id>.json refine <id>`.
+   Continue only on exit 3 (absent) or exit 0 with status `complete`.
+   Preserve existing state. For pending work direct the user to the existing
+   handoff, and stop on any error or ambiguity.
+3. Read `project-core` and require a configured repository. Before any
+   writes run `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`
+   and follow the runtime Guard canary preflight through `CANARY_STATUS=active`.
+   On error or on any refusal stop and report the helper's text and any `LEFTOVER:` path.
+   Keep the same config snapshot.
+4. Follow the shared refinement checks below with the live ticket and current
+   answers. Keep state confirmations, attachment selection, independent sizing,
+   interactive or lean questions and required human decisions. Ask directly
+   if the client lacks a question tool. Re-fetch the ticket and run the same
+   pre-write checks and **Confirmation Gate** as apply. Render the proposal
+   and manifest once. With `refinementConfirmBeforeApply` false continue
+   directly, with true require confirmation. Decline or unresolved decisions
+   mean no GitHub writes.
+5. Before each write batch and on any target change repeat the worker and checkpoint checks.
+   Revalidate the live scope and permissions before publication. Use the shared
+   write order, split recovery checkpoint and live verification. Report the
+   verified issue and stop. Never start implementation or write a Codex plan
+   artifact, workflow checkpoint or goal.
 
 ## Delegated refinement
 
@@ -171,7 +212,7 @@ triggers in the plugin's `docs/model-escalation.md`. When triggered, delegate a
 bounded second opinion to `domain-specialist`; validate its evidence and reconcile
 the proposal without reopening settled decisions. Carry the result across Q&A rounds.
 
-Read `project-core` and `codex-runtime`. Preparation runs in Plan mode: gather ticket context, classify frontend scope, ask the material questions and render the refined ticket proposal. Explicit Plan mode remains read-only: it renders the proposal, then stops without GitHub mutations. After approval the persist step records the proposal and the choices in the artifact; `apply` re-fetches the ticket, runs the pre-write checks below and the `refinementConfirmBeforeApply` gate, then writes. Apply the shared question policy below in both modes — everything with an obvious recommended answer must be
+Use `project-core` and `codex-runtime`. During preparation gather ticket context, classify frontend scope, ask the material questions and render the refined ticket proposal. Default-mode operations follow their respective publication rules above. Explicit Plan mode remains read-only and stops after rendering the proposal. For that handoff, after approval the persist step records the proposal and choices in the artifact. Then `apply` re-fetches the ticket, runs the pre-write checks below and the `refinementConfirmBeforeApply` gate, then writes. Apply the shared question policy below in both modes — everything with an obvious recommended answer must be
 auto-adopted, never asked, into the proposal's `### Assumptions (auto-adopted)` section
 (plain `-` bullets, never task-list checkboxes: `- <assumption> — <adopted answer and why
 it is obvious>`).
