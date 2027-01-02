@@ -351,6 +351,18 @@ the triggers, bounded read-only dispatch, evidence validation, and unavailable-m
 repository's installed roles mirror their templates byte for byte. A pin is configuration, not a
 guarantee of account-level access.
 
+**Planning with existing roles.** The implementation workflow compares the
+repository's generated planner and context-gatherer against installed
+templates with `node "${PLUGIN_ROOT}/codex/planning-roles.mjs"` from the
+repository root. Installer model overrides alone still count as `current`.
+`different` includes both older instructions and user edits. The workflow
+keeps compatible roles and supplies the [current planning brief](../skills/implement/native-roles.md).
+Both workers return evidence inline, even when an older description mentions a
+bundle file. Only root can persist a plan after the workflow permits it.
+If the role cannot follow the brief or its configured model fails to load,
+the workflow stops and names the problem. The comparison never rewrites roles
+or checks account access.
+
 **Overrides.** `install-agents.sh --role-override <role>=<model>[:<effort>]` (repeatable) writes
 `model`, and `model_reasoning_effort` when given, into a newly created role file only, right after
 `description`. The role must be a known role name, the model must match `[A-Za-z0-9._-]+` and the

@@ -1,5 +1,9 @@
 # Codex close procedure
 
+Resolve `${PLUGIN_ROOT}` two levels above this installed skill directory.
+Substitute its quoted absolute path in every command, including after a
+worktree change. Never rely on an exported variable or the consumer checkout.
+
 Read `project-core`, `codex-runtime`, `shell-rules` and `subagent-safety`. The parent ticket ID
 is the first argument (digits only; `#` stripped); derive and validate `owner/repo` from
 `git remote get-url origin` exactly as `skills/refine/codex.md` does.
@@ -27,7 +31,7 @@ checkout's `.cenci/config.json` configures it, so pass the reviewer the resolved
 `gallery` configured also gallery screenshots, or an `Evidence: no gallery page: <reason>` line when
 the gallery has no page for the component. Persist its `## Acceptance Review` table together with its
 `Evidence:` lines and score it with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]`, passing `--ui` for a
+`bash "${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]`, passing `--ui` for a
 UI parent. Keep the `ui-evidence-missing:` lines.
 Exit 2 is never a pass: re-delegate once with the script's message;
 a second exit 2 is an error gate: stop and ask, and never run `close-parent.sh`. Render the
@@ -43,7 +47,7 @@ On Confirm, before any GitHub write, run the guard canary preflight, `bash "${PL
 as `codex-runtime` describes; on any refusal stop with nothing changed, reporting the helper's text and any
 `LEFTOVER:` path. Only after `CANARY_STATUS=active` continue:
 
-Run `"${PLUGIN_ROOT}/skills/close/scripts/close-parent.sh" --repo <owner>/<repo>
+Run `bash "${PLUGIN_ROOT}/skills/close/scripts/close-parent.sh" --repo <owner>/<repo>
 --parent <parent> --review <table> [--ui]`, passing `--ui` for a UI parent: it re-checks every child is closed, posts the review on the
 parent (banner, table verbatim, `<!-- cenci-parent-close-review -->` marker; verified by the
 created comment's id), then either creates one new child under the same parent per

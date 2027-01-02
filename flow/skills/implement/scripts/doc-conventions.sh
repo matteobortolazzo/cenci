@@ -39,7 +39,7 @@
 #
 # Exit codes: 0 on success (including "no match" for mentions); 2 with exactly
 # one stderr line and nothing on stdout on a usage error or any failed external
-# command (stdout is buffered in the work directory and printed only after the
+# command (stdout is buffered in memory and printed only after the
 # whole run succeeded). The script never writes inside the repository, and uses
 # no bash-reserved variable names.
 
@@ -85,46 +85,18 @@ ROOT="$(pwd -P)" || die "cannot resolve repo root"
 # Every path below the root starts with ROOT_PREFIX (root "/" yields "/").
 ROOT_PREFIX="${ROOT%/}/"
 
-# The work directory is created after `cd` into the repository, so a relative
-# TMPDIR would land inside it: only an absolute TMPDIR is honoured.
-case "${TMPDIR:-}" in
-  /*) TMP_BASE="${TMPDIR%/}" ;;
-  *) TMP_BASE="/tmp" ;;
-esac
-WORK="$(mktemp -d "${TMP_BASE}/cenci-doc-conventions.XXXXXX" 2>/dev/null)" || die "cannot create a temporary directory"
-[ -n "${WORK}" ] && [ -d "${WORK}" ] || die "cannot create a temporary directory"
-cleanup() {
-  rm -rf -- "${WORK}"
-}
-trap cleanup EXIT
-trap 'exit 2' HUP INT TERM
+# Paths with control characters are excluded before entering these arrays.
+set -o pipefail
+KEPT=()
+SKIPPED=()
 
-OUTF="${WORK}/stdout"
-FOUND="${WORK}/found"
-KEPT="${WORK}/kept"
-SKIPPED="${WORK}/skipped"
+add_kept() { KEPT+=("$1"); }
+add_skipped() { SKIPPED+=("skipped: $1 ($2)"); }
 
-# new_list <file> -- create or empty a temporary list file.
-new_list() {
-  : > "$1" || die "cannot write a temporary file"
-}
-
-# append_line <file> <line> -- append one line to a temporary list file.
-append_line() {
-  printf '%s\n' "$2" >> "$1" || die "cannot write a temporary file"
-}
-
-# add_kept <rel> / add_skipped <rel> <reason> -- record a usable or skipped path.
-add_kept() {
-  append_line "${KEPT}" "$1"
-}
-add_skipped() {
-  append_line "${SKIPPED}" "skipped: $1 ($2)"
-}
-
-# kept_has <exact line> -- true when KEPT lists it; dies when grep itself fails.
 kept_has() {
-  grep -qxF -e "$1" "${KEPT}" 2>/dev/null && return 0
+  # Consume all input, even on a hit, so pipefail cannot mistake SIGPIPE
+  # for a failed scan.
+  printf '%s\n' "${KEPT[@]}" | grep -xF -e "$1" >/dev/null 2>&1 && return 0
   [ "$?" -eq 1 ] || die "failed to scan the Markdown list"
   return 1
 }
@@ -197,15 +169,8 @@ resolve_link() {
 }
 
 # enumerate -- fills KEPT (repo-relative Markdown paths that may be used) and
-# SKIPPED (`skipped:` lines). Enumeration goes through an exit-checked temp file
-# rather than process substitution so a find failure is observable.
+# SKIPPED (`skipped:` lines) from find's NUL-delimited stdout.
 enumerate() {
-  new_list "${KEPT}"
-  new_list "${SKIPPED}"
-  find -P . \( -name .git -o -name .worktrees -o -name node_modules -o -name .plans \) -prune \
-    -o \( \( -type f -name '*.md' \) -o -type l \) -print0 > "${FOUND}" 2>/dev/null \
-    || die "failed to enumerate the repository"
-
   local entry rel is_md final_dir
   while IFS= read -r -d '' entry; do
     rel="${entry#./}"
@@ -250,14 +215,13 @@ enumerate() {
     else
       add_skipped "${rel}" "not a regular file"
     fi
-  done < "${FOUND}"
+  done
   return 0
 }
 
-# print_sorted <file> -- the file's lines, sorted and de-duplicated.
 print_sorted() {
-  sort -u "$1" > "$1.sorted" 2>/dev/null || die "failed to sort results"
-  cat "$1.sorted" 2>/dev/null || die "failed to print results"
+  [ "$#" -gt 0 ] || return 0
+  printf '%s\n' "$@" | sort -u 2>/dev/null || die "failed to sort results"
 }
 
 # lesson_dir_of <repo-relative path> -- prints the docs/lessons/ or
@@ -273,14 +237,9 @@ lesson_dir_of() {
 
 discover() {
   enumerate
-  local AGENTS_F="${WORK}/agents" INDEX_F="${WORK}/index" OWNER_F="${WORK}/owner" LDIRS="${WORK}/ldirs"
-  new_list "${AGENTS_F}"
-  new_list "${INDEX_F}"
-  new_list "${OWNER_F}"
-  new_list "${LDIRS}"
-
+  local -a agents=() indexes=() owners=() lesson_dirs=()
   local rel base dir sibling ldir
-  while IFS= read -r rel; do
+  for rel in "${KEPT[@]}"; do
     base="${rel##*/}"
     dir=""
     case "${rel}" in
@@ -288,11 +247,11 @@ discover() {
     esac
     ldir="$(lesson_dir_of "${rel}")" || die "failed to classify a path"
     if [ -n "${ldir}" ]; then
-      append_line "${LDIRS}" "${ldir}"
+      lesson_dirs+=("${ldir}")
     fi
     case "${base}" in
       AGENTS.md)
-        append_line "${AGENTS_F}" "agents: ${rel}"
+        agents+=("agents: ${rel}")
         continue
         ;;
       CLAUDE.md)
@@ -301,7 +260,7 @@ discover() {
         # Hidden only when the sibling AGENTS.md was actually kept: a dangling or
         # outside-repository AGENTS.md symlink is skipped, so it routes nothing.
         if ! kept_has "${sibling}"; then
-          append_line "${AGENTS_F}" "agents: ${rel}"
+          agents+=("agents: ${rel}")
         fi
         continue
         ;;
@@ -315,23 +274,29 @@ discover() {
       index.md | README.md)
         case "/${dir}" in
           */docs)
-            append_line "${INDEX_F}" "index: ${rel}"
+            indexes+=("index: ${rel}")
             continue
             ;;
         esac
         ;;
     esac
-    append_line "${OWNER_F}" "owner: ${rel}"
-  done < "${KEPT}"
+    owners+=("owner: ${rel}")
+  done
 
-  print_sorted "${AGENTS_F}"
-  print_sorted "${INDEX_F}"
-  print_sorted "${OWNER_F}"
+  print_sorted "${agents[@]}"
+  print_sorted "${indexes[@]}"
+  print_sorted "${owners[@]}"
 
   # Exactly one lessons: line; the first (sorted) structured lesson tree wins.
-  local lessons_line="lessons: fallback" candidate admission records
-  sort -u "${LDIRS}" > "${LDIRS}.sorted" 2>/dev/null || die "failed to sort results"
-  while IFS= read -r candidate; do
+  local lessons_line="lessons: fallback" candidate admission records sorted
+  sorted="$(print_sorted "${lesson_dirs[@]}")" || exit 2
+  while [ -n "${sorted}" ]; do
+    candidate="${sorted%%$'\n'*}"
+    if [[ "${sorted}" == *$'\n'* ]]; then
+      sorted="${sorted#*$'\n'}"
+    else
+      sorted=""
+    fi
     admission=""
     if kept_has "${candidate}README.md"; then
       admission="${candidate}README.md"
@@ -340,7 +305,7 @@ discover() {
     fi
     [ -n "${admission}" ] || continue
     records=0
-    while IFS= read -r rel; do
+    for rel in "${KEPT[@]}"; do
       case "${rel}" in
         "${candidate}"*)
           case "${rel#"${candidate}"}" in
@@ -349,22 +314,22 @@ discover() {
           esac
           ;;
       esac
-    done < "${KEPT}"
+    done
     if [ "${records}" -eq 1 ]; then
       lessons_line="lessons: structured admission=${admission} records=${candidate}"
       break
     fi
-  done < "${LDIRS}.sorted"
+  done
   printf '%s\n' "${lessons_line}"
 
-  print_sorted "${SKIPPED}"
+  print_sorted "${SKIPPED[@]}"
 
-  if [ ! -s "${AGENTS_F}" ] && [ ! -s "${INDEX_F}" ] && [ ! -s "${OWNER_F}" ] \
+  if [ "${#agents[@]}" -eq 0 ] && [ "${#indexes[@]}" -eq 0 ] && [ "${#owners[@]}" -eq 0 ] \
     && [ "${lessons_line}" = "lessons: fallback" ]; then
     # Skipped entries mean something may exist that could not be used, so the
     # evidence must not claim the repository has no router or owner docs at all.
     local usable="" note=""
-    if [ -s "${SKIPPED}" ]; then
+    if [ "${#SKIPPED[@]}" -gt 0 ]; then
       usable="usable "
       note=" (skipped: entries exist and were not used)"
     fi
@@ -379,23 +344,29 @@ discover() {
 mentions() {
   enumerate
   local rel rc
-  sort -u "${KEPT}" > "${KEPT}.sorted" 2>/dev/null || die "failed to sort results"
-  while IFS= read -r rel; do
+  local -a matches=()
+  for rel in "${KEPT[@]}"; do
     grep -qF -e "${TERM_ARG}" -- "${rel}" 2>/dev/null
     rc=$?
     case "${rc}" in
-      0) printf '%s\n' "${rel}" ;;
+      0) matches+=("${rel}") ;;
       1) ;;
       *) die "failed to search a Markdown file" ;;
     esac
-  done < "${KEPT}.sorted"
+  done
+  print_sorted "${matches[@]}"
 }
 
-# stdout is buffered in the work directory and printed only once the whole run
-# succeeded, so an exit 2 never leaves partial output.
-case "${SUBCOMMAND}" in
-  discover) discover > "${OUTF}" ;;
-  mentions) mentions > "${OUTF}" ;;
-esac
-cat -- "${OUTF}" 2>/dev/null || die "failed to print results"
-exit 0
+# Capture only the classified output. A failed find (even after valid
+# records), grep or sort must never allow partial results through.
+output="$(
+  find -P . \( -name .git -o -name .worktrees -o -name node_modules -o -name .plans \) -prune \
+    -o \( \( -type f -name '*.md' \) -o -type l \) -print0 2>/dev/null |
+    "${SUBCOMMAND}"
+  statuses=("${PIPESTATUS[@]}")
+  [ "${statuses[1]}" -eq 0 ] || exit 2
+  [ "${statuses[0]}" -eq 0 ] || die "failed to enumerate the repository"
+)" || exit 2
+if [ -n "${output}" ]; then
+  printf '%s\n' "${output}" || die "failed to print results"
+fi

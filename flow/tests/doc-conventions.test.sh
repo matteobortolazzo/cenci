@@ -430,7 +430,7 @@ REAL_MKTEMP="$(command -v mktemp)" || fail "mktemp not found"
 [[ "${REAL_GREP}" == /* && "${REAL_SORT}" == /* && "${REAL_MKTEMP}" == /* ]] || fail "the stubbed commands must resolve to absolute paths"
 
 SHIM_FIND="${T}/shim-find"
-make_shim "${SHIM_FIND}" find 'exit 2'
+make_shim "${SHIM_FIND}" find 'printf "./AGENTS.md\000"; exit 2'
 SHIM_GREP_ONCE="${T}/shim-grep-once"
 GREP_MARK="${T}/grep-mark"
 make_shim "${SHIM_GREP_ONCE}" grep "if [ -e \"${GREP_MARK}\" ]; then exit 2; fi
@@ -439,8 +439,9 @@ exec \"${REAL_GREP}\" \"\$@\""
 SHIM_GREP_ALWAYS="${T}/shim-grep-always"
 make_shim "${SHIM_GREP_ALWAYS}" grep 'exit 2'
 SHIM_SORT_LDIRS="${T}/shim-sort-ldirs"
-make_shim "${SHIM_SORT_LDIRS}" sort "case \"\$*\" in *ldirs*) exit 2 ;; esac
-exec \"${REAL_SORT}\" \"\$@\""
+make_shim "${SHIM_SORT_LDIRS}" sort "data=\$(cat) || exit 2
+case \"\$data\" in *docs/lessons/*) exit 2 ;; esac
+printf '%s\\n' \"\$data\" | \"${REAL_SORT}\" \"\$@\""
 SHIM_MKTEMP="${T}/shim-mktemp"
 MKTEMP_LOG="${T}/mktemp-log"
 make_shim "${SHIM_MKTEMP}" mktemp "printf '%s\\n' \"\$@\" >> \"${MKTEMP_LOG}\"
@@ -453,8 +454,6 @@ RUN_SHIM="${SHIM_GREP_ALWAYS}" expect_usage_error "grep failure after agents/ind
 rm -f "${GREP_MARK}" || fail "could not reset the grep shim marker"
 RUN_SHIM="${SHIM_GREP_ONCE}" expect_usage_error "grep failure after a first match in mentions" mentions "$N" "${SENTINEL}"
 RUN_SHIM="${SHIM_SORT_LDIRS}" expect_usage_error "sort failure after agents/index/owner lines in discover" discover "$N"
-TMPDIR="${T}/no-such-tmpdir" expect_usage_error "mktemp failure in discover" discover "$N"
-TMPDIR="${T}/no-such-tmpdir" expect_usage_error "mktemp failure in mentions" mentions "$N" "${SENTINEL}"
 
 # B: CDPATH must not redirect `cd` (and print a stray stdout line); a relative
 # TMPDIR must not put the work directory inside the repository.
@@ -471,26 +470,11 @@ CDPATH="${CDP}/decoy" RUN_CWD="${CDP}" expect_mentions "CDPATH with a relative r
 
 : > "${MKTEMP_LOG}" || fail "could not reset the mktemp log"
 TMPDIR="relative-tmp" RUN_CWD="${CDP}" RUN_SHIM="${SHIM_MKTEMP}" run_dc discover repo
-assert_eq "${RC}" "0" "relative TMPDIR falls back to an absolute temp directory (exit)"
-assert_eq "${ERR}" "" "relative TMPDIR falls back to an absolute temp directory (stderr)"
-if MKTEMP_ARGS="$(cat "${MKTEMP_LOG}")"; then
-  assert_contains "${MKTEMP_ARGS}" "/cenci-doc-conventions." "relative TMPDIR: mktemp was invoked"
-  assert_not_contains "${MKTEMP_ARGS}" "relative-tmp" "relative TMPDIR is never used for the work directory"
-  case "${MKTEMP_ARGS}" in
-    *$'\n'/*) checks=$((checks+1)) ;;
-    *) fail "relative TMPDIR: the mktemp template is not absolute: [${MKTEMP_ARGS}]" ;;
-  esac
-else
-  fail "could not read the mktemp log"
-fi
-: > "${MKTEMP_LOG}" || fail "could not reset the mktemp log"
-TMPDIR="." RUN_CWD="${CDP}/repo" RUN_SHIM="${SHIM_MKTEMP}" run_dc discover "${CDP}/repo"
-assert_eq "${RC}" "0" "TMPDIR=. is not used as the work directory base (exit)"
-if MKTEMP_ARGS="$(cat "${MKTEMP_LOG}")"; then
-  assert_not_contains "${MKTEMP_ARGS}" $'\n./' "TMPDIR=. is never used for the work directory"
-else
-  fail "could not read the mktemp log"
-fi
+assert_eq "${RC}" "0" "relative TMPDIR success"
+assert_eq "${ERR}" "" "relative TMPDIR silent"
+TMPDIR="${T}/no-such-tmpdir" RUN_SHIM="${SHIM_MKTEMP}" expect_mentions "no scratch for mentions" "${CDP}/repo" "${SENTINEL}" "$(lines 'AGENTS.md' 'docs/real.md')"
+TMPDIR="${T}/no-such-tmpdir" RUN_SHIM="${SHIM_MKTEMP}" expect_discover "no scratch for discovery" "${CDP}/repo" "$(lines 'agents: AGENTS.md' 'owner: docs/real.md' 'lessons: fallback')"
+assert_eq "$(<"${MKTEMP_LOG}")" "" "no temp files"
 
 # F: a CLAUDE.md is a legacy router unless the AGENTS.md beside it was KEPT.
 SIB="${T}/siblings"

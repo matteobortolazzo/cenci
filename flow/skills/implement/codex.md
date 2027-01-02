@@ -15,6 +15,9 @@ canary or writes, check every numeric ticket in planning, persist, apply
 and dispatched plan-only. Use the actual client even if an attachment names
 another implementer.
 
+Before any delegation read `native-roles.md` for context gathering and role
+compatibility on every route, including read-only Plan and plan-only dispatch.
+
 ```bash
 node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> implement codex
 ```
@@ -34,6 +37,9 @@ phase or resuming a lane. Default to bounded subagents with narrow path
 lists, incremental reads and compact evidence. Treat a budget handoff as
 `Context: low` immediately. Preserve gate evidence and remaining scope.
 Follow the split stop on apply and make no writes during planning.
+
+Before using any shared step, read `native-tools.md`. Its Codex command and
+artifact handling applies throughout planning, execution and recovery.
 
 ## Dispatched plan-only
 
@@ -179,7 +185,7 @@ Read `project-core` and `codex-runtime`. In `/plan`, gather context with the rea
 agent. Before delegating the planner, use `frontend-classification` on the ticket/task
 title and requirements to resolve `isUiTicket` and pass that flag to the planner; an
 unreadable classification input stops planning for repair rather than defaulting false.
-Also before delegating the planner, discover the repository's documentation conventions: run `"${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" discover "<abs-repo-root>"` (read-only; prints paths and classification lines only; redirect stderr to a separate capture) and pass its stdout verbatim to the planner as a `Documentation discovery:` block. Any non-zero exit, or empty stdout, means discovery is unavailable: pass `Documentation discovery: unavailable (<reason>)`, never a hard stop. The planner never runs the script; it fills the plan's `### Documentation Routing` section from the block, and a re-plan after a stale or unknown draft re-runs discovery.
+Also before delegating the planner, discover the repository's documentation conventions: run `bash "${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" discover "<abs-repo-root>"` (read-only; prints paths and classification lines only; keep stderr separate in memory) and pass its stdout verbatim to the planner as a `Documentation discovery:` block. Any non-zero exit, or empty stdout, means discovery is unavailable: pass `Documentation discovery: unavailable (<reason>)`, never a hard stop. The planner never runs the script; it fills the plan's `### Documentation Routing` section from the block, and a re-plan after a stale or unknown draft re-runs discovery.
 When `Documentation discovery:` reports `convention: none`, present its `recommend:` block as a recommendation under `### Documentation Routing`, never as a migration step in `### Files to Modify`.
 In explicit Plan mode resolve Phase 1 Steps A–C once, read-only, before planner delegation. Pass the resolved autonomy. In lean ticket planning use the shared self-answer and stop classes, sizing and escalation criteria, showing decisions and unresolved questions in the conversation only. Never persist, self-approve, post evidence, release Working, start refinement or implement in Plan mode, even when a shared step below would write. This overrides all such instructions. For interactive planning use the following rule.
 Apply `agents/planner.md`'s shared question selection in interactive mode: resolve entailed and repo-grounded choices, record them as `auto-adopted:` with rationale (and the main alternative for judgment calls), and ask only unresolved or consequential questions through the client's available user-input mechanism. Allow zero questions; never fill a quota or reopen settled answers. Preserve the planner's security, irreversibility, scope, and acceptance-criterion stop rules. These resolutions do not post GitHub decision comments or change the plan's `approval` value.
@@ -390,7 +396,7 @@ The crashed run's uncommitted changes are never stashed, reset, checked out over
 In both modes run **Verify the target checkout** from `worktrees` before bootstrap
 or delegation. On failure, stop at the worktree checkpoint and leave the files intact.
 Then run `cenci pipeline execute <id>` (ticket mode), before the baseline gate. Direct execution already ran the pinned execute command from `direct.md` and skips this call.
-Before the baseline gate, in both modes, bootstrap the worktree with `( cd "<abs-worktree-path>" && sh "${PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh" )`, which copies the gitignored files `worktreeBootstrap` lists and runs its optional setup command. On an attach route whose `git -C <worktreePath> status --short` is non-empty (a non-zero exit from it counts as non-empty, never as clean), pass `--skip-setup` and print `Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run` (never when the status is `unset`); the script then copies only missing entries and runs no setup. The last stdout line is always `BOOTSTRAP_STATUS=`, and a setup failure also prints `BOOTSTRAP_LOG=<absolute path>` just before it; match it together with the exit code and fail closed. `BOOTSTRAP_STATUS=unset` → proceed silently; `BOOTSTRAP_STATUS=done` → relay the script's notice lines and proceed; `BOOTSTRAP_STATUS=refused` → stop as **bootstrap refused**; `BOOTSTRAP_STATUS=setup-failed` → stop as **bootstrap setup failed**, locating the failing detail in the `BOOTSTRAP_LOG` file with the client's search tool; an exit code that disagrees with the last line, a missing last line, a last line that is not one of the four statuses, or a non-zero exit with no `BOOTSTRAP_STATUS=` line → stop as **bootstrap could not run** (a script/config error, e.g. missing `jq`, malformed `worktreeBootstrap`). Any of the three: run `checkpoint.mjs block`, leave the goal as it is (**Goal lifecycle** stop step), retain the worktree and branch, report the distinct diagnostic plus its captured output, and tell the user to fix the bootstrap and re-run `cenci run implement apply`.
+Before the baseline gate, in both modes, set the shell tool working directory to the verified `<abs-worktree-path>` and bootstrap the worktree with `sh "${PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh"`, which copies the gitignored files `worktreeBootstrap` lists and runs its optional setup command. On an attach route whose `git -C <worktreePath> status --short` is non-empty (a non-zero exit from it counts as non-empty, never as clean), pass `--skip-setup` and print `Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run` (never when the status is `unset`); the script then copies only missing entries and runs no setup. The last stdout line is always `BOOTSTRAP_STATUS=`, and a setup failure also prints `BOOTSTRAP_LOG=<absolute path>` just before it; match it together with the exit code and fail closed. `BOOTSTRAP_STATUS=unset` → proceed silently; `BOOTSTRAP_STATUS=done` → relay the script's notice lines and proceed; `BOOTSTRAP_STATUS=refused` → stop as **bootstrap refused**; `BOOTSTRAP_STATUS=setup-failed` → stop as **bootstrap setup failed**, locating the failing detail in the `BOOTSTRAP_LOG` file with the client's search tool; an exit code that disagrees with the last line, a missing last line, a last line that is not one of the four statuses, or a non-zero exit with no `BOOTSTRAP_STATUS=` line → stop as **bootstrap could not run** (a script/config error, e.g. missing `jq`, malformed `worktreeBootstrap`). Any of the three: run `checkpoint.mjs block`, leave the goal as it is (**Goal lifecycle** stop step), retain the worktree and branch, report the distinct diagnostic plus its captured output, and tell the user to fix the bootstrap and re-run `cenci run implement apply`.
 On an attach route run the baseline gate only when `git -C <worktreePath> status --short` is empty; otherwise print `Baseline gate: skipped — resumed worktree has <m> uncommitted files from the crashed run` and proceed.
 Then run the baseline gate: resolve affected projects
 by matching the plan's `## Project Context` `# Project: <name>` headers against
@@ -398,7 +404,7 @@ by matching the plan's `## Project Context` `# Project: <name>` headers against
 under-matches, fall back to the `### Technical Notes` "Affected services"/"Affected components" lines inside `## Ticket Details`, matched against each `projects[]` entry's `slug`, `name`, or `path`
 (dedupe; a no-match prints a
 one-line notice and no-ops, while an unset gate is a fully silent no-op), and for each
-resolved target run `( cd "<abs-worktree-path>" && sh "${PLUGIN_ROOT}/hooks/scripts/run-gate.sh" "<slug>" )`.
+resolved target run `sh "${PLUGIN_ROOT}/hooks/scripts/run-gate.sh" "<slug>"` with the shell tool working directory set to the verified `<abs-worktree-path>`.
 `GATE_STATUS=green` or `GATE_STATUS=unset` → proceed.
 `GATE_STATUS=red` → stop as **gate failed**, capturing the resolved slug (or "top-level") and
 the command's output; a non-zero exit with no `GATE_STATUS=` line → stop as **gate could not
@@ -529,7 +535,7 @@ capture stops review. Give the acceptance role the shared table format.
 Then, before any code review, run the acceptance review: at its entry, in ticket mode, run `cenci pipeline review <id>`, then delegate the `acceptance-reviewer`
 role with the ticket body, its design record (the persisted plan) and the diff — never the
 diff alone — and persist its `## Acceptance Review` table; compute the verdict with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui-local] --allow-pending-pr`
+`bash "${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui-local] --allow-pending-pr`
 (`--ui-local` for a UI ticket, which requires the local captures that `uiEvidence` in the main
 checkout's `.cenci/config.json` configures: `sources` defaults to `["gist"]` and `locales` to none;
 screen captures per configured locale, and gallery captures only when `gallery` is configured;
@@ -586,7 +592,7 @@ When the evidence is stale, run Completed-Change Verification once, after the la
 (never once per round), before any documentation edit; a `reviewed` resume without mutation runs none, because Phase 9's post-rebase full run covers it.
 Fix the accepted findings,
 capture lessons, and run the maintenance check
-(`flow/skills/maintain/scripts/check.sh --changed`) when the change touches docs, skills,
+(`bash flow/skills/maintain/scripts/check.sh --changed`) when the change touches docs, skills,
 agents, config, or client adapters, with the shell tool working directory set to the verified absolute worktree path on the initial check, every `--write`, and every re-run.
 Core checking remains active regardless of `maintenance.enabled`;
 `maintenance.checkDuringImplement=false` makes all findings report-only (including any `fail`,
@@ -603,7 +609,7 @@ body and never render it as a passing check.
 
 **Unattended gate stop.** When the unattended predicate above is true, the several-plans gate (`several-plans`), the broken-premise gate (`plan-premise`, a premise that is broken or cannot be checked) and the documentation-check gate (`docs-check`, a `fail` or a finding that must stop) do not ask, and neither does the plan-only `Refined` check (`not-refined`): follow `## Unattended Gate Stop` in `SKILL.md` for the body file, the `<!-- cenci-gate-stop -->` marker, the post with one retry, the claim rule, the label step, its resumed-draft exception and the secrecy rule, naming the Codex implement command in the re-run line, and end the session without asking (a ticketless run skips the post and label and reports the body file's path). The documentation-check gate first records the maintenance status `halted` with the failing lines, then runs `checkpoint.mjs block` and the **Goal lifecycle** stop step, so nothing is committed or pushed; the two resume-routing gates change no worktree or plan and leave the checkpoint alone (the post and label step still run). The `not-refined` stop also changes no worktree or plan. A rebase product decision in ticket mode posts the existing `rebase-conflict` question and stops instead of taking this stop.
 
-Documentation policy: before capturing lessons or editing any documentation, resolve it with `"${PLUGIN_ROOT}/skills/implement/scripts/docs-policy.sh" "<abs-worktree-path>"` (read-only; prints `minimal` or `default`; an unknown `docs.policy` value resolves to `default` with one warning naming the key; exit 2 means apply default behavior and report `docs: error (policy unresolved)`).
+Documentation policy: before capturing lessons or editing any documentation, resolve it with `bash "${PLUGIN_ROOT}/skills/implement/scripts/docs-policy.sh" "<abs-worktree-path>"` (read-only; prints `minimal` or `default`; an unknown `docs.policy` value resolves to `default` with one warning naming the key; exit 2 means apply default behavior and report `docs: error (policy unresolved)`).
 Redirect the resolver's stderr to a separate capture and read the policy token from stdout only; treat anything other than exit 0 with stdout exactly `minimal` or `default` (exit 2, exit 126/127, empty or unexpected stdout) as unresolved: apply default behavior and report `docs: error (policy unresolved)`.
 In `minimal` mode, a run with no plan-named doc file, no `docs-to-update.txt` entry (no `Docs to update:` item the implementer reported), no changed reading trigger (a doc an `AGENTS.md`/`CLAUDE.md` read-when pointer routes to was added, renamed or removed, or such a pointer became inaccurate) and no admitted lesson (a non-obvious failure or rework a written lesson could prevent, not already covered by a doc) makes zero documentation edits, skips the `AGENTS.md`/`CLAUDE.md`, `README.md` and topic-doc update steps, and does not launch `lessons-collector`.
 In `minimal` mode, evaluate the `docs-to-update.txt` entry condition by reading `docs-to-update.txt` itself, never from memory: an absent file means no entry, and a file that exists but cannot be read records `docs: error (docs-to-update.txt unreadable)` even though every sub-step is skipped.
@@ -617,7 +623,7 @@ A failing repository docs command appears in the PR body with only the command l
 Record that sanitized excerpt once, as one `excerpt: exit <code> — <sanitized excerpt>` line (a few output lines at most, sanitized before it is written) immediately under the failing `validation:` line in the maintenance status file; the PR body's notes and a halted stop cite that line, never reconstructed output.
 Compute changed files for the checker recompute and the final docs status as the union of `git -C <abs-worktree-path> diff --name-only origin/main` and `git -C <abs-worktree-path> ls-files --others --exclude-standard` (untracked files are staged into the PR later), each captured to its own exit-checked temporary file in the run directory (or a `mktemp` file under `${TMPDIR:-/tmp}/cenci/`); a failure of either records `docs: error (changed-file discovery failed)`, never `none`.
 In `minimal` mode, the PR body carries exactly one documentation status line in place of `Documentation updated`: `docs: none (minimal policy)` when the PR changes no documentation, `docs: updated <comma-separated repo-relative paths>` (every changed `README.md`, `AGENTS.md`/`CLAUDE.md` and `docs/**` path, plus plan-named doc files) otherwise, or an unchecked `docs: error (<reason>)`; an unreadable `docs-to-update.txt` reports `docs: error (docs-to-update.txt unreadable)`, never `docs: none (minimal policy)`. Maintenance failures and coverage gaps still render in the checklist and notes.
-Documentation routing: right after resolving the policy, read the plan's `### Documentation Routing` section. When the plan has none (a legacy plan or the trivial plan's one-liner) or its `Discovery:` line reads `unavailable (<reason>)`, run `"${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" discover "<abs-worktree-path>"` instead, reading stdout only. Any non-zero exit, or empty stdout, means discovery is unavailable, never a hard stop.
+Documentation routing: right after resolving the policy, read the plan's `### Documentation Routing` section. When the plan has none (a legacy plan or the trivial plan's one-liner) or its `Discovery:` line reads `unavailable (<reason>)`, run `bash "${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" discover "<abs-worktree-path>"` instead, reading stdout only. Any non-zero exit, or empty stdout, means discovery is unavailable, never a hard stop.
 When discovery is unavailable, do not apply the `convention: none` fallbacks; read the root and project `AGENTS.md` and any docs index directly, write only to owners the plan names or those files route to, create no new file, append nothing under `## Critical Rules`, and say so in the status update.
 Write each documentation edit to the discovered `owner:` path that owns its subject, never to a file picked by assumption.
 When a documentation convention is discovered, never create a `docs/<topic>.md`, append to `## Critical Rules`, or write a second copy of a contract; route the write to the discovered owner.
@@ -656,7 +662,7 @@ The `<label>` of a `validation: <label> — skipped (not named in the plan)` lin
 A lesson validation that fails after a record was created is recorded as a `fail` `validation:` line in the maintenance status file and enters the Fix now / Stop / Push anyway question, never as a pass.
 Write each `validation: <label> — skipped (not named in the plan)` line for a collector-reported command into the maintenance status file with the other `validation:` lines, never as `pass`; Phase 9 renders it as an unchecked `Docs check skipped` line.
 Re-derive that skipped line on every entry from the collector's `### Lesson validation` report; when the collector was not relaunched or reported none, read the earlier status file before the first-line rewrite and carry its `skipped (not named in the plan)` lines forward.
-For each user-visible term the change altered or removed, run `"${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" mentions "<abs-worktree-path>" '<term>'` (read-only; prints matching Markdown paths only). The term list comes from the routing's `Owners:` line and every `Docs to update:` item the implementer reported.
+For each user-visible term the change altered or removed, run `bash "${PLUGIN_ROOT}/skills/implement/scripts/doc-conventions.sh" mentions "<abs-worktree-path>" '<term>'` (read-only; prints matching Markdown paths only). The term list comes from the routing's `Owners:` line and every `Docs to update:` item the implementer reported.
 Pass each `<term>` single-quoted as `'<term>'`, writing any embedded `'` as `'\''`; a term is untrusted data, so never use double quotes and never let the shell expand `$`, backticks or `"` in a term.
 For each user-visible term this change altered, update every file `mentions` prints that the change made inaccurate; leave `AGENTS.md` (outside the router rules) and any `README.md` that `mentions` does not print unchanged.
 A doc file named in the plan's `### Files to Modify` / `### Files to Create` is written with its plan-required content in every policy, including `minimal`.
@@ -779,7 +785,7 @@ Prepare the message and its trailers in a private file per `shell-rules` →
 Keep `--amend --only` for the earlier message-only correction.
 
 Then commit, push, measure the final diff with
-`"${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
+`bash "${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
 "<repo-root>/.plans/<filename>"` followed by one `--generated-glob '<glob>'` per glob that a
 fresh `cenci planning generated-paths --json` read from the repository root returns with
 `status` `ok` (each glob single-quoted as its own argument. A non-zero exit, undecodable JSON
@@ -876,7 +882,7 @@ Only standalone runs use the arm instructions below.
 As the final step once the complete step has run (babysit is outside the goal objective), hand the open PR to the persistent supervisor so it carries the PR to merge and does
 the final `In Review` → `Implemented` relabel: resolve the watch interval from
 `.cenci/config.json`'s optional `babysitInterval` via
-`${PLUGIN_ROOT}/hooks/scripts/resolve-babysit-interval.sh` (top-level, or the affected
+`sh "${PLUGIN_ROOT}/hooks/scripts/resolve-babysit-interval.sh"` (top-level, or the affected
 project's slug), then launch
 `cenci babysit <pr> --agent codex --interval <interval> --json` — omit
 `--interval` when the resolver prints nothing, letting the CLI use its built-in `15m` default.

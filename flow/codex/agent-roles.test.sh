@@ -343,6 +343,40 @@ install "$ROOT" --migrate-apply planner
 expect_rc "apply with no agents dir" 2
 expect_no_agents_dir "apply with no agents dir"
 
+# A consumer can have older, valid roles that a reinstall will never replace.
+# Exercise the probe as shipped, outside its plugin tree and with no executable bit.
+fresh_root
+install "$ROOT" --role-override context-gatherer=example-model:medium
+expect_rc "install planning role fixture" 0
+probe_roles() {
+  (cd "$ROOT" && node "$FLOW/codex/planning-roles.mjs") >"$T/out" 2>"$T/err"
+  RC=$?
+}
+probe_roles
+expect_rc "probe installed planning roles" 0
+expect_stdout_has "model pin alone is not drift" 'context-gatherer=current'
+expect_stdout_has "current planner" 'planner=current'
+write_role "$AGENTS" planner ""
+write_role "$AGENTS" context-gatherer 'model = "example-model"
+model_reasoning_effort = "medium"'
+snapshot "$AGENTS" "$T/snap-legacy"
+install "$ROOT"
+expect_rc "reinstall with stale planning roles" 0
+probe_roles
+expect_rc "legacy or custom instructions remain usable" 0
+expect_stdout_has "planner instruction drift" 'planner=different'
+expect_stdout_has "gatherer instruction drift" 'context-gatherer=different'
+expect_snapshot "drift check preserves overrides" "$AGENTS" "$T/snap-legacy"
+fresh_root
+probe_roles
+expect_rc "probe without generated roles" 0
+expect_stdout_has "missing planner" 'planner=absent'
+expect_stdout_has "missing gatherer" 'context-gatherer=absent'
+[[ "$ROOT" == "$T/root$n" && ! -e "$ROOT/.codex" && ! -L "$ROOT/.codex" ]] || exit 2
+ln -s "$T/snap-legacy" "$ROOT/.codex" || exit 2
+probe_roles
+expect_rc "linked layer cannot be classified as missing" 1
+
 # ── 9. The native runner is skipped, not failed, in CI ────────────────
 if [[ ! -f "$RUNNER" ]]; then
   fail "runner: $RUNNER is missing"
