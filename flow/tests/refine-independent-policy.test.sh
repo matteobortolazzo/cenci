@@ -233,6 +233,12 @@ assert "Steps 11-12 consume that already-computed value; they never re-derive it
 assert "each child's own earned `automerge:ok`/`Browser`/`ui:visual-check`" in skill
 
 codex = (root / "codex.md").read_text()
+for helper, actions in (("automation-section", ("render", "count", "insert", "revoked")),
+                        ("coverage-map", ("check",))):
+    for action in actions:
+        assert f'bash "${{PLUGIN_ROOT}}/skills/refine/scripts/{helper}.sh" {action}' in codex, action
+assert 'installed skill directory' in (root / "SKILL.md").read_text()
+assert '--json milestone,labels > <parent-meta-file>' in codex
 assert 'bash "${PLUGIN_ROOT}/skills/refine/scripts/resolve-policy.sh" --project-core' in codex
 assert "-policy-config.json" not in codex and "If scratch cleanup fails" not in codex
 assert "use the returned `autonomy` as `refinementAutonomy`" in codex
