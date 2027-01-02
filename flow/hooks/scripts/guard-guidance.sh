@@ -62,10 +62,10 @@ if same_location; then
     elif common=$(git rev-parse --git-common-dir 2>/dev/null) &&
          [ -n "$common" ] && common=$(CDPATH='' cd -P -- "$common" 2>/dev/null && pwd -P); then
         if [ "$1" = codex ]; then
-            preflight=' Mutating cenci workflows must pass their own live canary where required. For cenci approved-plan.md follow codex-runtime. Persist only with verified context. Never implement from the attachment.'
+            preflight=' Mutating cenci workflows must pass live canary. For guard-canary.sh plan only, attempt each listed test .env or main probe once. Expect denial. approved-plan.md: codex-runtime, persist only with verified context. Never implement from the attachment.'
         fi
         case "$common" in
-            "$root/.git") scope='Configured main checkout. Edit only in a linked feature worktree under .worktrees/.' ;;
+            "$root/.git") scope='Configured main checkout. Edit only in linked .worktrees/ feature branches.' ;;
             */.git)
                 case "$root" in
                     "${common%/.git}"/.worktrees/*)
@@ -74,7 +74,7 @@ if same_location; then
         esac
     fi
 fi
-context="Cenci guards installed, verification unknown.$preflight $scope Protect sensitive files. Read with $read_tool. For edits use $edit_tool on a verified absolute path. After a directory change recheck git worktree list. Never retry a blocked command unchanged or move it to a script."
+context="Cenci guards installed, verification unknown. $scope Protect sensitive files. Read via $read_tool. Use $edit_tool with verified absolute paths. After cd recheck git worktree list. Never retry blocks unchanged or via script.$preflight"
 if [ "$event" = summary ]; then
     printf '%s\n' "$context"
 else

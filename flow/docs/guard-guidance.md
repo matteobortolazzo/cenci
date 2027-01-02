@@ -71,6 +71,12 @@ always apply.
   [canary checker](adapter-contract.md#codex-hook-activation-precondition)
   returned `CANARY_STATUS=active` for that run. It checks all four probes,
   receipts and absence of writes. A single expected refusal is insufficient.
+  The live check deliberately targets disposable test `.env` files and
+  main-checkout paths. Attempt each native probe from the installed
+  `guard-canary.sh plan` output once, even in a linked checkout. This
+  exception applies only to the exact listed attempts. The guards must
+  still deny them. Record any client block and finish the check without
+  retries or escalation. A skipped probe cannot establish protection.
   Within one Codex thread, a `plan` that prints `CANARY_STATUS=active` with
   `CANARY_SOURCE=session-cache` stands for a receipt-backed live check made in
   that thread within the last 4 hours; the session still runs `plan` every turn
