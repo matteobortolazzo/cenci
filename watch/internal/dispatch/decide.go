@@ -334,9 +334,8 @@ const (
 // "implement" workflow, so a primary agent without that capability skips the
 // ticket with an explicit reason that names the agent as trimmed.
 const (
-	dispatchWorkflow                     = "implement"
-	reasonAgentNoBuiltinWorkflowFmt      = "agent %q has no built-in %q workflow"
-	reasonCodexImplementationUnsupported = "implementation client \"codex\" does not support unattended plan pickup"
+	dispatchWorkflow                = "implement"
+	reasonAgentNoBuiltinWorkflowFmt = "agent %q has no built-in %q workflow"
 )
 
 // Inputs is the full, explicit input to Decide. Now is an injected clock value
@@ -948,9 +947,6 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		primary = stageAgent
 		preferences = []string{stageAgent}
 	}
-	if splitClients && !planningStage && primary == "codex" {
-		return skip(reasonCodexImplementationUnsupported)
-	}
 	if reason := sandbox.AgentDisabledReason(primary); reason != "" {
 		return skip(reason)
 	}
@@ -964,8 +960,16 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	if agent == "" {
 		return skip(reasonTokenBudgetExhausted)
 	}
-	if splitClients && !planningStage && agent == "codex" {
-		return skip(reasonCodexImplementationUnsupported)
+	// Codex consumes --require-authorized even on recovery. The ordinary
+	// authorization gate above permits legacy or edited post-approval plans
+	// for other clients. Avoid claiming a ticket Codex can only refuse.
+	if !planningStage && strings.TrimSpace(agent) == "codex" {
+		if t.AuthorizationProbe == AuthorizationProbeAbsent {
+			return skip(reasonAuthorizationUnrecorded)
+		}
+		if plan == nil || t.Authorization.PlanSHA256 != plan.Sha256 {
+			return skip(reasonAuthorizationChanged)
+		}
 	}
 	planOnly := splitClients && planningStage
 

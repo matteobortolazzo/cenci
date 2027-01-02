@@ -880,6 +880,13 @@ allows. An attended re-run or `cenci dispatch approve <id>` releases it.
 | Any other kind, below `plan_approved`, hash differs | skip `plan changed since approval` |
 | Any other kind, below `plan_approved`, hash matches | admitted |
 
+After agent selection, Codex saved-plan pickup also requires a matching
+record at or past `plan_approved`. Its worker rechecks with
+`plan-check --require-authorized`, uses the ordinary unattended
+`plan --approve` policy gate, and consumes the digest at execution with
+`--use-authorization`. Dispatch skips legacy and changed recoveries before
+claiming the ticket, using the same reasons as below `plan_approved`.
+
 Every skip makes zero launches and zero label edits. A held ticket also takes no
 concurrency slot, because the gate runs before the cap check (see the ordering below).
 The release is the human, never GitHub: no comment, label or answered escalation can
@@ -949,10 +956,9 @@ planning.attended ...` line (`warnAttendedConfigUnreadable`), silent when
   classified as unattended and a session that follows the procedure is refused by
   `cenci dispatch approve <id>` and `plan --approve`. This is a classification, not a
   boundary against a session that deliberately changes its own environment (see the first
-  bullet). A host (`--no-sandbox`) launch carries `CENCI_ATTENDED=0` with no origin
-  marker, which `pipeline.Unattended()` also reads as unattended. It relies on the tmux
-  server and session environment not carrying `CENCI_ATTENDED_ORIGIN=host-config`, which
-  is normally set only inside containers.
+  bullet). An unattended host (`--no-sandbox`) launch pins
+  `CENCI_ATTENDED_ORIGIN=pinned` alongside `CENCI_ATTENDED=0` so that
+  an inherited tmux origin cannot make the launch count as attended.
 
 **Version skew.** An old binary drops the unknown `authorization` field when it saves a
 state file (plain `json.Unmarshal`), and an old flow plugin calls `plan` without
@@ -1762,8 +1768,9 @@ authorized answer. Dispatch names it; the session re-verifies it.
   depend on the planning trust gate (#847) or on a human being present at that time; the
   scoping above covers only comments posted after the escalation anchor.
 
-`flow/skills/implement/codex.md` is unchanged: the Codex surface still stops at
-`awaiting-input`.
+Dispatched Codex draft resumes use the same answer-comment verification.
+With stage overrides, the planning client finishes at the plan-only handoff.
+Only a subsequent authorized pickup launches the implementation client.
 
 A carried ID that fails the session-time checks consumes nothing: the session restores
 `Input Needed`, and the next pass probes the thread fresh and carries whatever ID it

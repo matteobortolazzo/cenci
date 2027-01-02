@@ -22,12 +22,8 @@ func launchesInSandbox(host *bool) bool { return setupdefaults.LaunchInSandbox(h
 // Probe the environment run.Run would select. A missing sandbox is never
 // started for a status query, and a host installation cannot vouch for it.
 func (r *Report) stageRuntimeStatus(configPath string, id dispatch.RepoIdentity, stage, agent string) {
-	if stage == "implementation" && agent == setupdefaults.AgentCodex {
-		r.check(stage+" client", "unsupported", "dispatch agent", "codex automated saved-plan implementation unsupported", true, false)
-		return
-	}
 	stageReport := Report{Agent: agent}
-	stageReport.runtimeStatus(configPath, id, stage == "planning")
+	stageReport.runtimeStatus(configPath, id, stage)
 	for _, check := range stageReport.Checks {
 		check.Name = stage + " " + check.Name
 		r.Checks = append(r.Checks, check)
@@ -38,7 +34,7 @@ func (r *Report) stageRuntimeStatus(configPath string, id dispatch.RepoIdentity,
 	r.ProbeError = r.ProbeError || stageReport.ProbeError
 }
 
-func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, splitPlanning bool) {
+func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, stage string) {
 	// When one probe cannot run, preserve each dependent prerequisite in
 	// both output formats and name the upstream reason.
 	start := len(r.Checks)
@@ -112,14 +108,16 @@ func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, spli
 	usage, usageErr := target.read("sh", "-c", `cenci pipeline 2>&1; [ "$?" -eq 2 ]`)
 	if usageErr != nil || !strings.Contains(string(usage), "--authorization held|") {
 		r.check("approval holds", "unverified", where+" worker cenci", "worker cenci lacks verified plan authorization", true, false)
+	} else if r.Agent == setupdefaults.AgentCodex && stage == "implementation" && !strings.Contains(string(usage), "--use-authorization SHA256") {
+		r.check("approval holds", "unverified", where+" worker cenci", "worker cenci lacks verified authorization by digest", true, false)
 	} else {
 		r.check("approval holds", "configured", where+" worker cenci", "plan authorization supported", false, false)
 	}
 	if r.Agent == setupdefaults.AgentCodex {
-		if splitPlanning {
-			r.check("adapters", "unverified", "Codex session", "plan-only adapter loading is verified at launch", false, false)
-			r.check("hooks", "unverified", "Codex session", "Codex must pass the guard canary before writing a plan", false, false)
-			r.check("unattended handoff", "unverified", "#1196", "native Codex-to-Claude handoff not yet verified end to end", false, false)
+		if stage != "" {
+			r.check("adapters", "unverified", "Codex session", "check the installed workflow plugin at launch", false, false)
+			r.check("hooks", "unverified", "Codex session", "Codex must pass the guard canary before writes", false, false)
+			r.check("unattended handoff", "unverified", "#1196", "native Codex handoff not yet verified end to end", false, false)
 		} else {
 			r.check("unattended handoff", "unverified", "#1196", "codex unattended handoff unverified", true, false)
 		}

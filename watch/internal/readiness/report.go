@@ -220,7 +220,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.stageRuntimeStatus(configPath, id, "planning", r.PlanAgent)
 		r.stageRuntimeStatus(configPath, id, "implementation", r.ImplementAgent)
 	} else {
-		r.runtimeStatus(configPath, id, false)
+		r.runtimeStatus(configPath, id, "")
 	}
 	snap, snapshotErr := worktreeclean.ReadSnapshotWithin(watch.DefaultSocketPath(), probeTimeout)
 	var loop watch.DispatchState

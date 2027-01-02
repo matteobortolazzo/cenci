@@ -574,10 +574,9 @@ func (w *ciRepairWorld) clientArgv(t *testing.T) []string {
 // babysit-launched window carries the unattended pin: the supervisor's
 // `cenci run ci-repair ... --unattended` put `CENCI_ATTENDED=0 ` on the agent
 // command, after the `cd <dir> &&` prefix (so the assignment scopes to the
-// agent, not the `cd`), exactly once, and with no CENCI_ATTENDED_ORIGIN: a host
-// launch carries only the bare `0`, which pipeline.Unattended() reads as
-// unattended (covered by TestUnattended_Matrix in internal/pipeline).
-func assertWindowCommandPinsUnattended(t *testing.T, shellCommand string) {
+// agent, not the `cd`), exactly once. Host launches pin their own origin.
+// The sandbox launcher derives the origin when it assembles the exec env.
+func assertWindowCommandPinsUnattended(t *testing.T, shellCommand string, sandbox bool) {
 	t.Helper()
 	const pin = "CENCI_ATTENDED=0 "
 	if !strings.Contains(shellCommand, " && "+pin) {
@@ -589,8 +588,12 @@ func assertWindowCommandPinsUnattended(t *testing.T, shellCommand string) {
 	if n := strings.Count(shellCommand, pin); n != 1 {
 		t.Errorf("window command %q carries %d %q assignments, want exactly 1", shellCommand, n, pin)
 	}
-	if strings.Contains(shellCommand, "CENCI_ATTENDED_ORIGIN") {
-		t.Errorf("window command %q must not carry CENCI_ATTENDED_ORIGIN on a host launch", shellCommand)
+	if sandbox {
+		if strings.Contains(shellCommand, "CENCI_ATTENDED_ORIGIN") {
+			t.Errorf("window command %q must leave origin to the sandbox launcher", shellCommand)
+		}
+	} else if !strings.Contains(shellCommand, pin+"CENCI_ATTENDED_ORIGIN=pinned ") || strings.Count(shellCommand, "CENCI_ATTENDED_ORIGIN=") != 1 {
+		t.Errorf("host window command %q must pin the unattended origin once", shellCommand)
 	}
 }
 
@@ -612,7 +615,7 @@ func TestCIRepairMatrix_WorkerExits(t *testing.T) {
 					t.Fatalf("cenci babysit --once exit = %d, want 0; output:\n%s", code, out)
 				}
 				shellCommand := w.onlyWindowCommand(t)
-				assertWindowCommandPinsUnattended(t, shellCommand)
+				assertWindowCommandPinsUnattended(t, shellCommand, cell.sandbox)
 				w.assertWindowOptions(t)
 				if got, want := w.repairFields(t), (ciRepairFields{FixAttempts: 2, RepairPending: true, LastRepairedSHA: ciRepairHead}); got != want {
 					t.Errorf("state after dispatch = %+v, want %+v", got, want)

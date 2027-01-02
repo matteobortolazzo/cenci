@@ -14,11 +14,21 @@ import (
 // Simulates the client turns while exercising normal dispatch, persisted
 // authorization, board transitions, and execution's approval gate.
 func TestRunOnce_SplitClientsFreshPlanWithoutHumanAnswer(t *testing.T) {
+	for _, worker := range []string{"claude", "codex"} {
+		t.Run(worker, func(t *testing.T) { splitClientHandoff(t, worker, "") })
+	}
+	t.Run("policy change", func(t *testing.T) { splitClientHandoff(t, "codex", "policy") })
+	t.Run("plan change", func(t *testing.T) { splitClientHandoff(t, "codex", "plan") })
+}
+
+func splitClientHandoff(t *testing.T, worker, change string) {
+	t.Helper()
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
 	h.seedPermission("octocat", "admin")
 	h.seedIssue(101, "Small trusted ticket", "body", []string{"Refined", "agent:claude"}, []string{"octocat"})
 	cfg := chainSplitClients(chainConfig(h))
+	cfg.Repos[0].ImplementAgent = []byte(fmt.Sprintf("%q", worker))
 	path := filepath.Join(t.TempDir(), "fleet.json")
 	writeChainDispatchConfigFile(t, path, cfg)
 	cfg, err := LoadConfig(path)
@@ -35,6 +45,7 @@ func TestRunOnce_SplitClientsFreshPlanWithoutHumanAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	planPath := writeChainPlan(t, h.local, 101, [][2]string{
+		{"createdAt", h.world().Issues[101].UpdatedAt},
 		{"status", "planned"}, {"approval", "lean"}, {"planCommitSha", gitTest(t, h.local, "rev-parse", "HEAD")},
 	})
 	if _, err := pipeline.Run(h.authorizeOpts("101", pipeline.AuthorizationLean)); err != nil {
@@ -58,8 +69,79 @@ func TestRunOnce_SplitClientsFreshPlanWithoutHumanAnswer(t *testing.T) {
 
 	launches, decisions, _ = chainCapturePass(t, h, cfg, false)
 	chainAssertSingleLaunch(t, launches, decisions, 101, planPath)
-	if launches[0].Agent != "claude" || !launches[0].Unattended {
-		t.Fatalf("implementation launched %+v, want unattended Claude", launches[0])
+	if launches[0].Agent != worker || !launches[0].Unattended || !launches[0].RequireExecutable {
+		t.Fatalf("implementation launched %+v, want unattended %s", launches[0], worker)
+	}
+	if worker != "codex" {
+		return
+	}
+
+	// Simulate the worker's strict pickup and drift between gates.
+	_, check, err := pipeline.CheckPlan(pipeline.PlanCheckOpts{ID: "101", RepoRoot: h.local, RepoSlug: h.repo, RequireAuthorized: true})
+	if err != nil || check.Plan == nil || check.Plan.AuthorizedSHA256 != auth.PlanSHA256 ||
+		check.Plan.TicketID != 101 || len(check.Paths) != 1 || check.Paths[0] != planPath || len(check.PipelineWarnings) != 0 {
+		t.Fatalf("pickup = %+v, err = %v", check, err)
+	}
+	t.Setenv(pipeline.AttendedEnv, "0")
+	// Ordinary unattended --approve rechecks policy before transition.
+	opts.Stage, opts.Approve = "plan", true
+	opts.Policy = h.planPolicy
+	if change == "policy" {
+		h.commitAndPushConfig(`{"planning":{"autonomy":"lean"},"security":{"sensitivePaths":["feature.txt"]}}`)
+		if _, err := pipeline.Run(opts); err == nil || !strings.Contains(err.Error(), pipeline.ErrAuthorizationHeld.Error()) {
+			t.Fatalf("approval with newly sensitive path = %v, want hold", err)
+		}
+		return
+	}
+	if _, err := pipeline.Run(opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Stage, opts.Approve, opts.UseAuthorization = "execute", false, check.Plan.AuthorizedSHA256
+	if change == "plan" {
+		if err := os.WriteFile(planPath, append(chainReadFile(t, planPath), '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pipeline.Run(opts); err == nil || !strings.Contains(err.Error(), pipeline.ErrAuthorizationChanged.Error()) {
+			t.Fatalf("execute after plan edit = %v, want changed-plan refusal", err)
+		}
+		return
+	}
+	if _, err := pipeline.Run(opts); err != nil {
+		t.Fatalf("execute unchanged plan: %v", err)
+	}
+}
+
+func TestCodexPickupRequiresCurrentAuthorizationEvenOnResume(t *testing.T) {
+	in := baseInputs()
+	in.Config = dispatchTestConfig()
+	in.Config.Repos[0].ImplementAgent = []byte(`"codex"`)
+	withStage(&in, 0, pipeline.StageExecuted)
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionDispatch, "dispatch", "codex"}})
+	in.Plans[0].Sha256 = pipeline.PlanFingerprint("edited")
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, reasonAuthorizationChanged, ""}})
+	in.Tickets[0].AuthorizationProbe = AuthorizationProbeAbsent
+	in.Tickets[0].Authorization = pipeline.Authorization{}
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, reasonAuthorizationUnrecorded, ""}})
+	// Legacy client preferences can have whitespace. Run trims the name.
+	in.Config = dispatchTestConfig()
+	in.Config.DefaultAgent = " codex "
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, reasonAuthorizationUnrecorded, ""}})
+}
+
+func TestCodexPickupWaitsForRelease(t *testing.T) {
+	h := newChainHarness(t)
+	h.commitAndPushConfig(chainRepoConfigLean)
+	h.seedPermission("octocat", "admin")
+	cfg := chainConfig(h)
+	cfg.Repos[0].Agent = []byte(`"codex"`)
+	cfg.Repos[0].ImplementAgent = []byte(`"codex"`)
+	path := chainNewPlanFallback(t, h, 101, "pending-human", chainOpenQuestionsPlanBody, chainOpenQuestionHold)
+	chainHeldPass(t, h, cfg, 101, chainOpenQuestionHeldReason)
+	chainApproveAsHuman(t, h, 101)
+	launches, decisions, _ := chainCapturePass(t, h, cfg, false)
+	chainAssertSingleLaunch(t, launches, decisions, 101, path)
+	if launches[0].Agent != "codex" {
+		t.Fatalf("wanted Codex after human release, got %+v", launches[0])
 	}
 }
 

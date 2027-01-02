@@ -580,6 +580,11 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		if opts.StopQuestionsPane {
 			prefix += StopQuestionsEnv + "=" + StopQuestionsPaneValue + " "
 		}
+		// Sandbox launchers derive the origin from the pin. A host worker
+		// would otherwise inherit tmux's origin and could count as attended.
+		if !sandbox {
+			prefix += "CENCI_ATTENDED_ORIGIN=pinned "
+		}
 		shellCommand = prefix + shellCommand
 	} else if remoteName != "" && opts.Workflow == refinerun.WorkflowImplement {
 		shellCommand = "CENCI_ATTENDED=1 " + shellCommand

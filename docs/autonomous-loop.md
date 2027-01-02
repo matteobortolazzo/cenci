@@ -78,9 +78,22 @@ host enrollment, not the committed project config. On the host, `/cenci:configur
 offers both choices during setup, and `/cenci:configure --all` lets you revisit them.
 In a sandbox, configure prints the host command instead.
 
+For a direct Lazyboards Implement launch, Codex runs `$cenci:implement <id>`
+in Default mode. On a fresh ticket the repository's lean setting and the
+attended override determine how it plans. Eligible lean work can continue
+in the same session. A held plan still needs human review. Explicit Plan mode
+stays read-only and retains the separate persist and apply handoff.
+
 Dispatch uses the planning client for new plans, stale replans, and drafts resumed
 after an authorized answer. It uses the implementation client to pick up completed
-plans. Codex does not currently pick up shared ready plans as the split implementer.
+plans. To have Codex pick them up, select `--implement-agent codex` in the
+setup command above. This also works with a Codex planner. A base-only
+`--agent codex` enrollment without stage overrides retains its existing
+unattended hold. Adding a stage override removes that hold across dispatch
+and babysit, so check the enrollment's mode before enabling it.
+Codex requires a current authorization for the exact saved bytes even when
+recovering after execution started. Review a changed or legacy plan before
+releasing it with `cenci dispatch approve <id>`.
 If an explicitly selected client cannot run its stage, dispatch reports the
 problem without silently switching clients. With Codex planning and Claude Code
 implementation, the existing lean and unattended policy still decides when Codex
