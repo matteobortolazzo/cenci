@@ -7,13 +7,38 @@ FLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)" || exit 2
 python3 - "$FLOW_DIR" <<'PY'
 import pathlib
 import re
+import shlex
+import subprocess
 import sys
+import tempfile
 
 flow = pathlib.Path(sys.argv[1])
 failures = []
 
 def read(path):
     return (flow / path).read_text()
+
+# The shared fast path must produce a schedulable plan before binding it.
+# Exercise the exact scoped verification from the documented example.
+trivial = read("skills/implement/phases/phase-1-plan.md").split("\n## Trivial Fast Path\n")[1].split("\n## Lean Approval Path")[0]
+assembly = trivial.split("\n4. If")[0]
+columns = next(line.strip() for line in read("agents/planner.md").splitlines() if "| Lane | Delegated to" in line)
+assert columns in assembly, "trivial plan lacks the planner's lane schema"
+assert assembly.index("### Files to Modify") < assembly.index("### Files to Create") < assembly.index("### Delegation Preflight")
+assert "### Parallelism Assessment" in assembly and "Decision: sequential" in assembly
+row, = [line for line in assembly.splitlines() if line.strip().startswith("| 1 |")]
+lane, role, files, command, scope, wave, dependencies, size, reason = [cell.strip() for cell in row.strip().strip("|").split("|")]
+assert role.startswith("implementer") and files == "README.md" and scope
+assert (wave, dependencies, size) == ("1", "None", "S")
+args = shlex.split(command)
+assert args == ["git", "grep", "-F", "The description goes here.", "--", files]
+with tempfile.TemporaryDirectory() as repo:
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    for word, expected in (("descrption", 1), ("description", 0)):
+        (pathlib.Path(repo) / files).write_text(f"The {word} goes here.\n")
+        if expected == 1:
+            subprocess.run(["git", "add", files], cwd=repo, check=True)
+        assert subprocess.run(args, cwd=repo, capture_output=True).returncode == expected
 
 def requires(path, needles, case):
     text = read(path)
