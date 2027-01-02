@@ -170,6 +170,44 @@ with tempfile.TemporaryDirectory(prefix="refine-policy-") as directory:
                             capture_output=True, text=True)
     assert result.returncode != 0 and not result.stdout
 
+with tempfile.TemporaryDirectory(prefix="refine-project-policy-") as directory:
+    repo = pathlib.Path(directory)
+    def project(ok=True):
+        before = {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+        result = subprocess.run(["bash", str(resolver.resolve()), "--project-core"],
+                                cwd=repo, capture_output=True, text=True)
+        assert before == {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+        assert "PRIVATE_MARKER" not in result.stdout + result.stderr
+        if not ok:
+            assert result.returncode != 0 and not result.stdout
+            return
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout), result.stderr
+
+    project(ok=False)
+    legacy = repo / ".claude/config.json"
+    legacy.parent.mkdir()
+    legacy.write_text('{"ignored":"PRIVATE_MARKER"}')
+    assert project() == (dict(defaults, autonomy="interactive"), "")
+    primary = repo / ".cenci/config.json"
+    primary.parent.mkdir()
+    primary.write_text(json.dumps({
+        "refinement": {"confirmBeforeApply": True, "automerge": "eligible", "autonomy": "lean"},
+        "projects": [{"automerge": {"maxSize": "M"}}], "ignored": "PRIVATE_MARKER"}))
+    assert project() == (dict(confirmBeforeApply=True, automerge="eligible",
+                              automergeMaxSize="M", autonomy="lean"), "")
+    primary.write_text('{"refinement":{"autonomy":"Lean","confirmBeforeApply":0}}')
+    policy, notice = project()
+    assert policy == dict(defaults, confirmBeforeApply=True, autonomy="interactive")
+    assert 'refinement.autonomy "Lean" unrecognized; running interactive' in notice
+    assert "refinement.confirmBeforeApply invalid; using true" in notice
+    for payload in ("", "null", "{", "{} {}"):
+        primary.write_text(payload)
+        project(ok=False)
+    primary.unlink()
+    primary.symlink_to(legacy)
+    project(ok=False)
+
 for name in ("SKILL.md", "codex.md"):
     doc = (root / name).read_text()
     flat = " ".join(doc.split())
@@ -195,6 +233,15 @@ assert "Steps 11-12 consume that already-computed value; they never re-derive it
 assert "each child's own earned `automerge:ok`/`Browser`/`ui:visual-check`" in skill
 
 codex = (root / "codex.md").read_text()
+for helper, actions in (("automation-section", ("render", "count", "insert", "revoked")),
+                        ("coverage-map", ("check",))):
+    for action in actions:
+        assert f'bash "${{PLUGIN_ROOT}}/skills/refine/scripts/{helper}.sh" {action}' in codex, action
+assert 'installed skill directory' in (root / "SKILL.md").read_text()
+assert '--json milestone,labels > <parent-meta-file>' in codex
+assert 'bash "${PLUGIN_ROOT}/skills/refine/scripts/resolve-policy.sh" --project-core' in codex
+assert "-policy-config.json" not in codex and "If scratch cleanup fails" not in codex
+assert "use the returned `autonomy` as `refinementAutonomy`" in codex
 assert '`refinementAutomerge is exactly "eligible"` AND `### Automation` verdict is' in codex
 assert "Require `/plan`" not in codex
 codex_flat = " ".join(codex.split())

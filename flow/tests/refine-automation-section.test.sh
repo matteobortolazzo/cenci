@@ -1378,7 +1378,7 @@ PARENT_COMMENTS_FETCH_MARKER='gh issue view <number> --repo <owner>/<repo> --jso
 SOURCE_COMMENTS_FETCH_MARKER='gh issue view <source-child-number> --repo <owner>/<repo> --json comments > ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json || rm -f ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json'
 PARENT_REVOKED_CALL_MARKER='automation-section.sh" revoked --comments ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-comments.json'
 SOURCE_REVOKED_CALL_MARKER='automation-section.sh" revoked --comments ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json'
-CODEX_REVOKED_CALL_MARKER='"${PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh" revoked --comments <comments-file>'
+CODEX_REVOKED_CALL_MARKER='bash "${PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh" revoked --comments -'
 REVOKED_STOP_MARKER='A comments fetch or `revoked` call that still fails after one retry is a STOP with zero GitHub writes'
 REVOKED_RETRY_FETCH_MARKER='The one retry repeats the fetch and then the `revoked` call, never the `revoked` call alone.'
 REVOKED_NO_LINE_MARKER='A `revoked` call that prints no `revoked=` line (exit 2) is never read as `false`: after the one retry the run STOPs with zero GitHub writes, and `--revoked false` is never typed by hand to get past it.'
@@ -1394,8 +1394,8 @@ CLEANUP_COMMENTS_MARKER='${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-comments.j
 SOURCE_DRIFT_MARKER='A change in the narrowed source child'"'"'s `automerge:ok` label since the gate is authorization-sensitive drift: STOP with zero GitHub writes and re-run from scratch.'
 SOURCE_REFETCH_WIRING_MARKER='Re-fetch the parent membership and every affected child before the first write'
 CODEX_FORMULA_REVOKED_MARKER='`size(T) <= automergeMaxSize` AND NOT `revoked`'
-CODEX_CLEANUP_MARKER='Remove the registry, section, child title, comments and live-body scratch files with the other scratch files, on Decline too.'
-CODEX_STALE_CLEANUP_MARKER='Remove the registry, section, child title and live-body scratch files'
+CODEX_CLEANUP_MARKER='Remove the registry, section, child title and live-body scratch files with the other scratch files, on Decline too.'
+CODEX_STALE_CLEANUP_MARKER='comments.json'
 
 # SKILL.md, step 4: the formula, the detection paragraph and its wired commands.
 assert_file_contains "${REFINE_SKILL}" "${STEP4_REVOKED_FORMULA_MARKER}" "step 4 formula must carry AND NOT revoked"
@@ -1426,9 +1426,24 @@ assert_count "${REFINE_SKILL}" "${CLEANUP_COMMENTS_MARKER}" 2 "both cleanup list
 # codex.md mirror: the same formula, render argument, detection, STOP, drift and cleanup.
 assert_file_contains "${REFINE_CODEX}" "${CODEX_FORMULA_REVOKED_MARKER}" "Codex gate formula must carry AND NOT revoked"
 assert_file_contains "${REFINE_CODEX}" "${DETECT_MARKER}" "Codex must carry the Phase 9 revocation detection sentence"
-assert_file_contains "${REFINE_CODEX}" "${PARENT_COMMENTS_FETCH_MARKER}" "Codex must fetch the parent's comment thread with failure cleanup"
-assert_file_contains "${REFINE_CODEX}" "${SOURCE_COMMENTS_FETCH_MARKER}" "Codex must fetch the narrowed source child's comment thread with failure cleanup"
-assert_file_contains "${REFINE_CODEX}" "${CODEX_REVOKED_CALL_MARKER}" "Codex must run revoked on each comments file"
+for issue in '<number>' '<source-child-number>'; do
+  assert_file_contains "${REFINE_CODEX}" "set -o pipefail && gh issue view $issue --repo <owner>/<repo> --json comments | $CODEX_REVOKED_CALL_MARKER" "Codex must stream comments with pipefail"
+done
+assert_file_contains "${REFINE_CODEX}" 'Discard all output on any nonzero pipeline status' "Codex must reject output after a failed fetch"
+# A failed fetch can still emit a valid document. Only trust the pipeline's status.
+check_stream() {
+  local input="$1" status="$2" expected="$3" result
+  if result="$( (printf '%s' "$input"; exit "$status") | bash "$HELPER" revoked --comments - 2>/dev/null)"; then
+    [[ -n "$expected" && "$result" == "$expected" ]] || fail "unexpected streamed verdict: $result"
+  else
+    [[ -z "$expected" ]] || fail "stream did not produce $expected"
+  fi
+}
+check_stream '{"comments":[]}' 0 revoked=false
+check_stream '{"comments":[{"body":"<!-- cenci-automerge-revoked -->"}]}' 0 revoked=true
+check_stream '{"comments":[]}' 1 ''
+check_stream '' 0 ''
+check_stream '{"comments":null}' 0 ''
 assert_file_contains "${REFINE_CODEX}" "${REVOKED_STOP_MARKER}" "Codex: a failed comments fetch or revoked call must STOP with zero writes"
 assert_count "${REFINE_CODEX}" "${REVOKED_RETRY_FETCH_MARKER}" 1 "Codex: the single retry must cover the fetch and the revoked call together"
 assert_count "${REFINE_CODEX}" "${REVOKED_NO_LINE_MARKER}" 1 "Codex: a revoked call with no revoked= line must STOP, never be bypassed with a typed --revoked false"
@@ -1438,8 +1453,8 @@ assert_file_contains "${REFINE_CODEX}" "${REVOKED_AUTHOR_MARKER}" "Codex: the ma
 assert_file_contains "${REFINE_CODEX}" "${REVOKED_VALUE_MARKER}" "Codex must say which revoked value each render receives"
 assert_count "${REFINE_CODEX}" "${RENDER_REVOKED_ARGS_MARKER}" 1 "the Codex render template must pass --revoked after --visual-check"
 assert_file_contains "${REFINE_CODEX}" "${SOURCE_DRIFT_MARKER}" "Codex: the source child's automerge:ok change must be authorization-sensitive drift"
-assert_file_contains "${REFINE_CODEX}" "${CODEX_CLEANUP_MARKER}" "Codex cleanup sentence must name the comments scratch files"
-assert_file_lacks "${REFINE_CODEX}" "${CODEX_STALE_CLEANUP_MARKER}" "Codex must drop the cleanup sentence that omits the comments files"
+assert_file_contains "${REFINE_CODEX}" "${CODEX_CLEANUP_MARKER}" "Codex cleans up remaining scratch files"
+assert_file_lacks "${REFINE_CODEX}" "${CODEX_STALE_CLEANUP_MARKER}" "Codex must not stage comments files"
 
 # flow/docs/comment-attribution.md: the `automerge-revoked` row lists the refine
 # Confirmation Gate as a consumer and no longer says nothing reads it back. The
